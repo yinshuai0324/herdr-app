@@ -1,7 +1,9 @@
+import { execFile } from 'node:child_process'
 import { access, realpath, rm, stat } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { setTimeout as delay } from 'node:timers/promises'
+import { promisify } from 'node:util'
 import { LanSmbMount } from './lan-smb-mount.mjs'
 import { RemoteHcTerminal } from './remote-hc.mjs'
 import { connectSsh, endpoint, runRemote } from './ssh.mjs'
@@ -9,6 +11,28 @@ import { forgetSession, liveSessionIds, projectKey, readSession, saveSession, se
 
 const input = process.stdin
 const output = process.stdout
+const exec = promisify(execFile)
+
+// Report over the local core, outside the remote PTY stream. Serialize
+// changes so a delayed connect cannot take precedence over a disconnect.
+function connectionLabel() {
+  const terminal = process.env.HC_TERMINAL_ID
+  let current = false
+  let pending = Promise.resolve()
+  return connected => {
+    if (!/^t[0-9]+$/.test(terminal ?? '') || connected === current) return pending
+    current = connected
+    pending = pending.then(async () => {
+      if (current !== connected) return
+      const args = ['label', terminal, `duodian.lan.connected=${connected ? '1' : ''}`]
+      const write = () => exec('hc', args, { timeout: 2500 }).then(() => true, () => false)
+      if (await write()) return
+      await delay(500)
+      if (current === connected) await write()
+    })
+    return pending
+  }
+}
 
 async function projectDirectory(path) {
   if (!isAbsolute(path)) throw new Error('请选择本机项目目录。')
@@ -146,6 +170,7 @@ export async function runWorkspace(config) {
   let registered = false
   const terminal = new RemoteHcTerminal({ id: session?.id, resume: config.resume })
   const progress = connectionProgress()
+  const setConnected = connectionLabel()
   const raw = input.isRaw
   let attached = false
   let prompting = false
@@ -223,9 +248,11 @@ export async function runWorkspace(config) {
             attached = true
             leftRemoteTerminal = true
             progress.clear()
+            void setConnected(true)
           })
         } finally {
           attached = false
+          void setConnected(false)
         }
         const last = await terminal.get(client, attempt)
         if (last?.state !== 'live') {
@@ -267,6 +294,7 @@ export async function runWorkspace(config) {
     input.setRawMode(raw)
     input.pause()
     mount?.close()
+    await setConnected(false)
     for (const name of ['SIGHUP', 'SIGTERM', 'SIGINT']) process.off(name, cancel)
   }
 }

@@ -610,8 +610,9 @@ The main ones:
   The sidebar always shows the local group. Its plus button creates a local workspace.
 - On the Mac LAN workbench, “添加主机” opens “公司内部登录” by default. The optional host
   name appears in Settings and the workspace sidebar. Each saved host has a
-  group in the sidebar. Click its plus button to create another
-  session in the shared project. The optional password in the host
+  group in the sidebar. Its dot is green while at least one terminal is
+  connected and gray while none are connected. Click its plus button to
+  create another session in the shared project. The optional password in the host
   form is kept in the Mac Keychain and used after SSH host verification.
   Use `space.new {machine: "lan:<id>"}`
   from scripts, with the host ID from shared `lan-workspace.hosts`.

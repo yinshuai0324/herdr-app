@@ -1214,6 +1214,34 @@ fn long_space_names_use_the_sidebar_width(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn company_host_dot_requires_a_live_connected_terminal(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    for sidebar in [120, 260] {
+        for (state, signal, connected) in [("live", "1", true), ("live", "", false), ("finished", "1", false)] {
+            let mut values = fixture(false, props(), updates("current", "current"));
+            values.insert("layout".into(), json!({"id":"sidebar", "size":{"px":sidebar}}));
+            values.insert("shared".into(), json!({
+                "lan-workspace.hosts":[{"id":"office","name":"公司开发机"},{"id":"saved","name":"已保存主机"}]
+            }));
+            values.insert("spaces".into(), json!([
+                {"id":"office-space","lanHost":"office","name":"终端 1","folder":"/fixture/project","tabs":[]}
+            ]));
+            values.insert("terminals".into(), json!([
+                {"address":"t1","state":state,"labels":{"herdr.space":"office-space","duodian.lan.connected":signal}}
+            ]));
+            let expected_color = values["theme"][if connected { "ansi2" } else { "dim" }].as_str().unwrap().to_owned();
+            let tree = describe_with_values(cx, &staged, "mods/spaces", values, None).unwrap();
+            let dot = tree.lines().find(|line| line.contains("machine-state-lan:office"))
+                .expect("company host should have a status dot");
+            assert!(dot.contains(&expected_color), "{dot}");
+            assert!(tree.contains(if connected { "公司开发机 · 已连接" } else { "公司开发机 · 未连接" }), "{tree}");
+            assert!(tree.contains("已保存主机 · 未连接"), "{tree}");
+        }
+    }
+}
+
+#[gpui::test]
 fn rebuilt_machine_offers_connect_only_for_identity_mismatch(cx: &mut TestAppContext) {
     cx.update(herdr_shell::init);
     let staged = Staged::new();
