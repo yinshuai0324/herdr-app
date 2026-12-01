@@ -5310,7 +5310,7 @@ impl AppWindow {
         let update_error = core.error.filter(|error| core.managed.is_none() && self.core_update_error_dismissed.as_ref() != Some(error)).map(|error| {
             div().flex_none()
                 .max_w(settings::z(540.0)).p(settings::z(12.0)).rounded_lg().bg(c("popover"))
-                .border_1().border_color(c("border")).text_size(settings::z(13.0)).text_color(c("foreground"))
+                .border_1().border_color(c("border")).text_size(px(settings::ui_font_size())).text_color(c("foreground"))
                 .occlude().flex().items_center().gap(settings::z(8.0))
                 .child(div().id("core-update-error").flex_1().min_w_0().cursor_pointer()
                     .on_click(cx.listener(|this, _, w, cx| this.run("app.settings", json!({ "section": "updates" }), w, cx)))
@@ -5463,7 +5463,7 @@ impl AppWindow {
             .rounded_full()
             .shadow_lg()
             .occlude()
-            .text_size(settings::z(13.0))
+            .text_size(px(settings::ui_font_size()))
             .child(div().text_color(c("foreground")).child(label.clone()))
             .when(app_ready, |pill| pill.child(
                 div()

@@ -365,8 +365,8 @@ layout's look and a block can differ:
 - `terminal_scroll_speed`: wheel and trackpad multiplier (default 1, clamped
   to 0.1..5), including mouse reports to programs. Small moves accumulate.
 - `font` / `font_size`: the terminals', the Files preview's and the Changes
-  diff's (px at zoom 1); `ui_font`: the mods' (their text sizes are their own,
-  in px, and follow zoom). Optional: without them a layout uses settings.json's,
+  diff's (px at zoom 1); `ui_font`: the mods' (their text follows the interface size
+  in settings.json and the overall zoom). Optional: without them a layout uses settings.json's,
   else Herdr's (JetBrains Mono 14, Geist).
   亮色 (main) leaves these unset; 深色 sets text size 15, and Windows98
   brings its own fonts.
@@ -806,6 +806,7 @@ What's about the user, never a look:
   layout leaves them unset.
 - `font`, `font_size`, `font_weight`, `font_weight_bold`, `ui_font`: used where
   the layout doesn't set its own. Herdr (main) leaves these unset. Bigger panels: `zoom`.
+- `ui_font_size`: base interface text size in logical pixels at 100% zoom (default 13, range 10..20). Set it independently of terminal `font_size` in Settings → Appearance.
 - `font_ligatures`: programming ligatures are off by default; set `true` to
   enable them in terminal fonts such as JetBrains Mono and Fira Code. The cursor
   and background changes (including selections) break ligatures so individual cells stay clear.

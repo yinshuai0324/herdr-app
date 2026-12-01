@@ -7,6 +7,7 @@
 
 use crate::error::{Result as ShellResult, ShellError};
 use gpui::{Hsla, Pixels, px, rgba};
+use std::cell::Cell;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 // HERDR: one app-wide zoom applied to every pixel length a script writes, so
@@ -20,6 +21,19 @@ pub fn set_pixel_scale(scale: f32) {
 
 pub(crate) fn pixel_scale() -> f32 {
     f32::from_bits(PIXEL_SCALE.load(Ordering::Relaxed))
+}
+
+thread_local! {
+    static UI_FONT_SCALE: Cell<f32> = const { Cell::new(1.) };
+}
+
+/// Scales script UI typography independently of display zoom and layout geometry.
+pub fn set_ui_font_scale(scale: f32) {
+    UI_FONT_SCALE.set(scale);
+}
+
+pub(crate) fn ui_font_scale() -> f32 {
+    UI_FONT_SCALE.get()
 }
 
 pub(crate) fn scaled_px(value: f32) -> Pixels {

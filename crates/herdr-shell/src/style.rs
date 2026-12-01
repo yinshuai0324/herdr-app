@@ -488,7 +488,17 @@ pub fn apply_param(
         "bg" => refinement.bg(color!()),
         "text_color" => refinement.text_color(color!()),
         "text_bg" => refinement.text_bg(color!()),
-        "text_size" => refinement.text_size(absolute!()),
+        "text_size" => {
+            let value = arg(args, 0, name)?;
+            // Bare sizes follow the interface preference. Explicit px keeps code panes
+            // on their own font size, and rem already follows the window's base font.
+            let size = if let Bridged::Number(_) = value {
+                (value.as_pixels()? * crate::value::ui_font_scale()).into()
+            } else {
+                absolute_length(&value, name)?
+            };
+            refinement.text_size(size)
+        }
         "font_family" => refinement.font_family(arg(args, 0, name)?.as_str()?.to_owned()),
         "font_weight" => refinement.font_weight(font_weight(number!(), name)?),
         // Line height is the one length whose bare number is a multiplier, not
@@ -631,7 +641,10 @@ fn length(value: &Bridged, method: &str) -> ShellResult<Length> {
 fn line_height(value: &Bridged, method: &str) -> ShellResult<DefiniteLength> {
     match value {
         Bridged::Number(multiplier) => Ok(relative(*multiplier as f32)),
-        other => definite_length(other, method),
+        other => match definite_length(other, method)? {
+            DefiniteLength::Absolute(AbsoluteLength::Pixels(px)) => Ok((px * crate::value::ui_font_scale()).into()),
+            length => Ok(length),
+        },
     }
 }
 

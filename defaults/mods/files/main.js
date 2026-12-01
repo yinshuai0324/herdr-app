@@ -279,7 +279,7 @@ export default class Files extends View {
         .when(Boolean(this.error) || !this.entries.get("")?.length, el => el.child(div().p(8).text_size(12).text_color(t.dim).child(this.error || (this.loading ? "正在加载文件…" : this.root ? "没有文件" : "未选择文件夹"))))
         .when(this.limited, el => el.child(div().p(8).text_size(11).text_color(t.dim).child("每个文件夹最多显示 500 项，总计最多显示 5,000 项。")))))
       .when(Boolean(this.file), el => el.child(this.code
-        ? Editor.new(this.code).font_family(font.font_family).text_size(font.font_size).flex_1().min_h(0)
+        ? Editor.new(this.code).font_family(font.font_family).text_size(`${font.font_size}px`).flex_1().min_h(0)
         : div().p(12).text_color(t.dim).child(this.fileError || "正在加载文件…")));
   }
 }

@@ -392,9 +392,11 @@ pub struct Person {
     pub terminal_cell_width: f32,
     /// Wheel and trackpad scroll multiplier, 0.1..5.
     pub terminal_scroll_speed: f32,
-    /// The panels' font (their sizes follow zoom).
+    /// The panels' font family.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ui_font: Option<String>,
+    /// Base interface font size in logical pixels at 100% zoom.
+    pub ui_font_size: f32,
     /// Anonymous usage data (telemetry.rs). On unless set to false.
     #[serde(skip_serializing_if = "is_true")]
     pub telemetry: bool,
@@ -472,6 +474,7 @@ impl Default for Person {
             terminal_cell_width: 1.0,
             terminal_scroll_speed: 1.0,
             ui_font: None,
+            ui_font_size: DEFAULT_UI_FONT_SIZE,
             telemetry: true,
             clipboard_write: true,
             copy_on_select: true,
@@ -560,7 +563,7 @@ impl Default for Settings {
             terminal_cell_width: 1.0,
             terminal_scroll_speed: 1.0,
             ui_font_family: "Geist".into(),
-            ui_font_size: 13.0,
+            ui_font_size: DEFAULT_UI_FONT_SIZE,
             zoom: 1.0,
             theme: DEFAULT_DARK.into(),
             theme_light: DEFAULT_LIGHT.into(),
@@ -604,7 +607,7 @@ impl Settings {
             terminal_cell_width: look.terminal_cell_width.unwrap_or(person.terminal_cell_width).clamp(0.8, 2.0),
             terminal_scroll_speed: look.terminal_scroll_speed.unwrap_or(person.terminal_scroll_speed).clamp(0.1, 5.0),
             ui_font_family: look.ui_font.clone().or(person.ui_font.clone()).unwrap_or(d.ui_font_family),
-            ui_font_size: d.ui_font_size,
+            ui_font_size: person.ui_font_size.clamp(10.0, 20.0),
             zoom: person.zoom,
             theme: if dark { theme_dark.clone() } else { theme_light.clone() },
             theme_light,
@@ -780,6 +783,7 @@ pub fn set(s: Settings) -> bool {
             return false;
         }
         herdr_shell::set_pixel_scale(s.zoom);
+        herdr_shell::set_ui_font_scale(s.ui_font_size / DEFAULT_UI_FONT_SIZE);
         *c.borrow_mut() = (Rc::new(s), Rc::new(theme));
         true
     })
@@ -907,6 +911,8 @@ pub const SYMBOLS_FONT_FILE: &[u8] = include_bytes!("../assets/fonts/SymbolsNerd
 /// Nerd Font icons for terminals, under any font (MIT, nerd-fonts).
 pub const SYMBOLS_FONT: &str = "Symbols Nerd Font";
 
+const DEFAULT_UI_FONT_SIZE: f32 = 13.0;
+
 /// Terminals' font unless a layout or settings.json picks another.
 pub const DEFAULT_FONT: &str = "JetBrains Mono";
 
@@ -962,6 +968,19 @@ mod tests {
         let person = Person { terminal_line_height: 5.0, terminal_scroll_speed: 0.0, ..default };
         let s = Settings::compose(&person, &crate::layout::Look::default(), true);
         assert_eq!((s.terminal_line_height, s.terminal_scroll_speed), (2.0, 0.1));
+    }
+
+    #[test]
+    fn ui_font_size_is_independent_of_terminal_text_and_zoom() {
+        let mut person: Person = serde_json::from_str(r#"{"font_size":17,"zoom":1.2}"#).unwrap();
+        let look = crate::layout::Look::default();
+        assert_eq!(Settings::compose(&person, &look, true).ui_font_size, 13.0);
+        for (requested, expected) in [(5.0, 10.0), (16.0, 16.0), (24.0, 20.0)] {
+            person.ui_font_size = requested;
+            let saved = person_text(&person, "{}").unwrap();
+            let effective = Settings::compose(&serde_json::from_str(&saved).unwrap(), &look, true);
+            assert_eq!((effective.ui_font_size, effective.font_size, effective.zoom), (expected, 17.0, 1.2));
+        }
     }
 
     #[test]

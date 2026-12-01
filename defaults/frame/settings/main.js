@@ -504,9 +504,8 @@ export default class Settings extends View {
     // Numbers come back from the host as 32-bit floats: 1.1 reads as 1.100000023841858.
     const same = (a, b) => (typeof a === "number" && typeof b === "number" ? Math.abs(a - b) < 1e-4 : a === b);
     const own = (key, composed, def) => !same(p[key] ?? def, composed);
-    const size = (key, value, d, cx) => this.change((q) => (q[key] = Math.max(8, Math.min(32, (q[key] ?? value) + d))), cx);
     const step = (key, value, d, lo, hi, cx) => this.change((q) => (q[key] = Math.round(Math.max(lo, Math.min(hi, (q[key] ?? value) + d)) * 100) / 100), cx);
-    const fontRow = (which, sizeKey, title, family, def, sizeNow) =>
+    const fontRow = (which, sizeKey, title, family, def, sizeNow, min, max) =>
       v_flex()
         .w_full()
         .child(
@@ -518,8 +517,9 @@ export default class Settings extends View {
               .gap(8)
               .items_center()
               .child(this.fontButton(t, which, family, def))
-              // The panels' text follows zoom: they size their rows to it.
-              .when(Boolean(sizeKey), (el) => el.child(this.stepper(t, `st-${sizeKey}`, `${Math.round(sizeNow)}`, (_e, cx) => size(sizeKey, sizeNow, -1, cx), (_e, cx) => size(sizeKey, sizeNow, 1, cx)))),
+              .child(this.stepper(t, `st-${sizeKey}`, `${Math.round(sizeNow)}`,
+                (_e, cx) => step(sizeKey, sizeNow, -1, min, max, cx),
+                (_e, cx) => step(sizeKey, sizeNow, 1, min, max, cx))),
           ),
         );
     return v_flex()
@@ -548,7 +548,8 @@ export default class Settings extends View {
             .child(this.button(t, "st-zoom-reset", "重置", () => run("app.zoom_reset"))),
         ),
       )
-      .child(fontRow("font", "font_size", "终端字体", s.font_family, DEFAULT_FONT, s.font_size))
+      .child(fontRow("font", "font_size", "终端字体", s.font_family, DEFAULT_FONT, s.font_size, 8, 32))
+      .child(fontRow("ui_font", "ui_font_size", "界面字体", s.ui_font_family, DEFAULT_UI_FONT, s.ui_font_size, 10, 20))
       .child(
         this.row(
           t,
@@ -568,8 +569,7 @@ export default class Settings extends View {
           own(key, s[key], 1) ? "此布局使用自己的样式，你的选择将在其他布局中生效。" : null,
           this.stepper(t, `st-${key}`, `${Math.round(s[key] * 100)}%`, by(-step), by(step)),
         );
-      }))
-      .child(fontRow("ui_font", null, "界面字体", s.ui_font_family, DEFAULT_UI_FONT));
+      }));
   }
 
   keyboard(t) {

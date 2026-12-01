@@ -1110,6 +1110,20 @@ export default class Demo extends View {
 }
 
 #[gpui::test]
+fn ui_font_size_and_terminal_size_have_separate_appearance_controls(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let mut p = props();
+    p["section"] = json!("look");
+    let tree = describe(cx, &staged, "frame/settings", true, p, updates("current", "current"), None).unwrap();
+    for key in ["font_size", "ui_font_size"] {
+        for button in ["minus", "plus"] {
+            assert!(tree.contains(&format!("st-{key}-{button}")), "{tree}");
+        }
+    }
+}
+
+#[gpui::test]
 fn long_theme_names_stay_inside_their_card(cx: &mut TestAppContext) {
     cx.update(herdr_shell::init);
     let staged = Staged::new();
