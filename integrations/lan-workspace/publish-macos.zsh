@@ -71,7 +71,7 @@ mkdir -p "$app/Contents/MacOS" "$resources" "$pending/version"
 /usr/bin/install -m 700 "$integration/duodian-launch.zsh" "$resources/duodian-launch.zsh"
 cp -- "$work/public.pem" "$resources/duodian-update.pem"
 cp -- "$integration/CHANGELOG.md" "$resources/duodian-changelog.md"
-cp -- LICENSE THIRD-PARTY-NOTICES assets/icons/Herdr.icns "$resources/"
+cp -- LICENSE THIRD-PARTY-NOTICES assets/icons/Duodian.icns "$resources/"
 /usr/bin/ditto "$inputs/runtime" "$resources/lan-runtime"
 /usr/bin/ditto "$integration/mod" "$resources/lan-mod"
 "$node_binary" -e 'require("node:fs").writeFileSync(process.argv[1], JSON.stringify({feed:process.argv[2]}))' "$resources/duodian-update.json" "$feed_url"
@@ -85,7 +85,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>CFBundleDisplayName</key><string>多点终端</string>
   <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleIconFile</key><string>Herdr</string>
+  <key>CFBundleIconFile</key><string>Duodian</string>
   <key>CFBundleShortVersionString</key><string>$version</string>
   <key>CFBundleVersion</key><string>$version</string>
   <key>NSHighResolutionCapable</key><true/>

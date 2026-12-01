@@ -117,15 +117,21 @@ if [[ -n "${HERDR_LAN_BINARY:-}" ]]; then
   source_digest="$(/usr/bin/shasum -a 256 "$HERDR_LAN_BINARY" | cut -d' ' -f1)"
   build_stamp="$application/Contents/Resources/lan-source.sha256"
   plist="$application/Contents/Info.plist"
+  icon_source="$integration/../../assets/icons/Duodian.icns"
+  icon_target="$application/Contents/Resources/Duodian.icns"
   if [[ "$(cat "$build_stamp" 2>/dev/null || true)" != "$source_digest" ]] ||
     [[ "$(/usr/bin/plutil -extract CFBundleName raw -o - "$plist" 2>/dev/null || true)" != "$product_name" ]] ||
     [[ "$(/usr/bin/plutil -extract CFBundleDisplayName raw -o - "$plist" 2>/dev/null || true)" != "$product_name" ]] ||
+    [[ "$(/usr/bin/plutil -extract CFBundleIconFile raw -o - "$plist" 2>/dev/null || true)" != "Duodian" ]] ||
+    ! cmp -s "$icon_source" "$icon_target" ||
     ! /usr/bin/codesign --verify "$application" 2>/dev/null; then
     /usr/bin/install -m 755 "$HERDR_LAN_BINARY" "$application/Contents/MacOS/Herdr.new"
     mv -f "$application/Contents/MacOS/Herdr.new" "$application/Contents/MacOS/Herdr"
     /usr/bin/plutil -replace CFBundleIdentifier -string dev.herdr.lan.zh "$plist"
     /usr/bin/plutil -replace CFBundleName -string "$product_name" "$plist"
     /usr/bin/plutil -replace CFBundleDisplayName -string "$product_name" "$plist"
+    /usr/bin/install -m 644 "$icon_source" "$icon_target"
+    /usr/bin/plutil -replace CFBundleIconFile -string Duodian "$plist"
     /usr/bin/plutil -replace CFBundleDevelopmentRegion -string zh_CN "$plist"
     /usr/bin/plutil -replace NSMicrophoneUsageDescription -string "$product_name 的终端程序可使用麦克风进行语音输入。" "$plist"
     /usr/bin/plutil -replace NSCameraUsageDescription -string "$product_name 的终端程序可使用摄像头。" "$plist"
