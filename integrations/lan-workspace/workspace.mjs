@@ -2,7 +2,7 @@ import { realpath, stat } from 'node:fs/promises'
 import { isAbsolute } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { LanSmbMount } from './lan-smb-mount.mjs'
-import { quoteShell } from './shell.mjs'
+import { workspaceTerminalCommand } from './shell.mjs'
 import { connectSsh, endpoint } from './ssh.mjs'
 
 const input = process.stdin
@@ -50,8 +50,7 @@ function terminalSize() {
 
 function openTerminal(client, shellDirectory, argv, signal) {
   return new Promise((resolve, reject) => {
-    const start = argv?.length ? argv.map(quoteShell).join(' ') : '"${SHELL:-/bin/sh}" -i'
-    const command = `${shellDirectory} && exec ${start}`
+    const command = workspaceTerminalCommand(shellDirectory, argv)
     client.exec(command, { pty: terminalSize() }, (error, channel) => {
       if (error) return reject(error)
       if (signal.aborted) {
