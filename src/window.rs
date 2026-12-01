@@ -377,6 +377,13 @@ struct Watched {
     programs: Option<SystemTime>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SplitLocation {
+    Inherit,
+    Local,
+    Remote,
+}
+
 pub struct AppWindow {
     core: Arc<Core>,
     runtime: Option<Rc<ShellRuntime>>,
@@ -1956,6 +1963,7 @@ impl AppWindow {
         let mut panes = Vec::new();
         for pr in &m.spaces {
             for (ci, ctx) in pr.tabs.iter().enumerate() {
+                let mixed = pr.is_remote() && ctx.root.terminals().iter().any(|pane| pane.local_terminal);
                 for p in ctx.root.panes() {
                     let focused = m.active.as_deref() == Some(pr.id.as_str()) && focused_pane.as_deref() == Some(p.id.as_str());
                     let zoomed = ctx.zoomed.as_deref() == Some(p.id.as_str());
@@ -1971,7 +1979,7 @@ impl AppWindow {
                     });
                     panes.push(json!({
                         "pane": p.id, "terminal": addr, "tab": ctx.id, "title": title.clone().unwrap_or_default(), "name": p.title,
-                        "cwd": self.cwds.get(addr), "branch": m.folder_info.get(addr).and_then(|f| f.branch.clone()),
+                        "cwd": self.cwds.get(addr), "location": mixed.then_some(if p.local_terminal { "local" } else { "remote" }), "branch": m.folder_info.get(addr).and_then(|f| f.branch.clone()),
                         "status": m.status(addr), "app": a.and_then(|a| a.app.clone()), "program": self.program(addr),
                         "focused": focused, "zoomed": zoomed, "movable": self.pane_movable(&p.id),
                     }));
@@ -2451,6 +2459,11 @@ impl AppWindow {
                 let labels = r.get("labels")?;
                 let space = labels.get("herdr.space")?.as_str().filter(|s| !s.is_empty())?;
                 let tab = labels.get("herdr.tab").and_then(Value::as_str).filter(|s| !s.is_empty());
+                if labels["herdr.local-split"] == "1"
+                    && !self.model.space(space).is_some_and(|s| s.is_remote() && tab.is_some_and(|id| s.tab(id).is_some()))
+                {
+                    return None;
+                }
                 Some((a.clone(), crate::mirror::qualify(space, machine), tab.map(|t| crate::mirror::qualify(t, machine))))
             }).collect::<Vec<_>>();
         orphans.sort();
@@ -2494,10 +2507,15 @@ impl AppWindow {
     /// id, unnamed (called Herdr's way).
     fn adopt(&mut self, addr: &str, space: &str, ctx: Option<&str>) {
         let machine = addr.split_once('/').map(|(m, _)| m.to_owned());
-        let pane = self.model.fresh_id_on("p", machine.as_deref());
-        let ctx_id = ctx.map(str::to_owned).unwrap_or_else(|| self.model.fresh_id_on("tb", machine.as_deref()));
+        let local = self.model.space(space).is_some_and(|space| space.is_remote())
+            && self.live.get(addr).is_some_and(|rec| rec["labels"]["herdr.local-split"] == "1");
+        let owning_machine = self.machine_of(space).or_else(|| machine.clone());
+        let pane = self.model.fresh_id_on("p", owning_machine.as_deref());
+        let ctx_id = ctx.map(str::to_owned).unwrap_or_else(|| self.model.fresh_id_on("tb", owning_machine.as_deref()));
         // Found by its labels: no names, so they're called Herdr's way.
-        let new_ctx = Tab::new(&ctx_id, "", &pane, addr);
+        let mut block = crate::model::pane(&pane, addr);
+        block.local_terminal = local;
+        let new_ctx = Tab::with_pane(&ctx_id, "", block.clone());
         if self.model.space(space).is_none() {
             // Its live folder may not be read yet: the core's record has it.
             let rec = self.live.get(addr);
@@ -2520,7 +2538,7 @@ impl AppWindow {
             let before = tab.before.clone();
             let zoomed = tab.zoomed.clone();
             let id = tab.id.clone();
-            self.model.split(&target, Axis::Row, &pane, addr);
+            self.model.split_with(&target, Axis::Row, block);
             let tab = self.model.tab_mut(&id).unwrap();
             tab.focused = focused;
             tab.before = before;
@@ -2678,10 +2696,13 @@ impl AppWindow {
     /// Starts a terminal for `space`, on `on` (another machine) or here. An
     /// empty `cwd`: the machine's home. With no argv, that machine's core
     /// picks its own shell.
-    fn spawn(&mut self, argv: Option<Vec<String>>, cwd: String, follow: bool, space: &str, ctx: &str, on: Option<&str>, size: Option<(u16, u16)>, window: &Window) -> Result<(String, String), String> {
+    fn spawn(&mut self, argv: Option<Vec<String>>, cwd: String, follow: bool, space: &str, ctx: &str, on: Option<&str>, local_pane: bool, size: Option<(u16, u16)>, window: &Window) -> Result<(String, String), String> {
         let argv = argv.unwrap_or_default();
         self.require_document(on)?;
-        let labels = json!({ "herdr.space": crate::mirror::local(space, on), "herdr.tab": crate::mirror::local(ctx, on), "herdr.seen": "0" });
+        let mut labels = json!({ "herdr.space": crate::mirror::local(space, on), "herdr.tab": crate::mirror::local(ctx, on), "herdr.seen": "0" });
+        if local_pane {
+            labels["herdr.local-split"] = json!("1");
+        }
         let (addr, cwd) = run_following_folder(cwd, follow, on, |cwd| match self.core.run(argv.clone(), cwd.clone(), labels.clone(), on, size, crate::terminal::initial_display(window)) {
             // An agent on a machine without `sh` (Windows): in its PowerShell instead.
             Err(e) if on.is_some() && argv.first().map(String::as_str) == Some("sh") && format!("{e:#}").contains("not found") => {
@@ -2748,7 +2769,7 @@ impl AppWindow {
         };
         let (space, ctx, pane) = (self.model.fresh_id_on("sp", on), self.model.fresh_id_on("tb", on), self.model.fresh_id_on("p", on));
         let size = self.initial_size(&Tab::new(&ctx, "", &pane, "").root, &pane, window);
-        let (addr, folder) = self.spawn(argv, folder, follow, &space, &ctx, on, size, window)?;
+        let (addr, folder) = self.spawn(argv, folder, follow, &space, &ctx, on, false, size, window)?;
         let tab = Tab::new(&ctx, ctx_name, &pane, &addr);
         if focus { self.model.add_space(&space, name.trim(), &folder, tab) } else { self.model.add_space_unshown(&space, name.trim(), &folder, tab) }
         if let Some(p) = self.model.space_mut(&space) {
@@ -2812,7 +2833,7 @@ impl AppWindow {
             let addr_tab = addr_tab.unwrap_or_else(|| self.model.fresh_id_on("tb", None));
             let pane = self.model.fresh_id_on("p", None);
             let argv = host.launch(Vec::new(), None, &session, true)?;
-            let (address, _) = self.spawn(Some(argv), host.directory.clone(), false, &addr_space, &addr_tab, None, None, window)?;
+            let (address, _) = self.spawn(Some(argv), host.directory.clone(), false, &addr_space, &addr_tab, None, false, None, window)?;
             if new_space {
                 let name = if session.space_name.is_empty() { &host.name } else { &session.space_name };
                 let tab = Tab::new(&addr_tab, &session.tab_name, &pane, &address);
@@ -2845,7 +2866,7 @@ impl AppWindow {
             Some((argv, directory, session)) => (Some(argv), directory, false, Some(session)),
             None => (Self::agent_argv(argv.clone(), task, on.as_deref()).or(argv), folder, follow, None),
         };
-        let (addr, _) = self.spawn(argv, folder, follow, &space, &ctx, on.as_deref(), size, window)?;
+        let (addr, _) = self.spawn(argv, folder, follow, &space, &ctx, on.as_deref(), false, size, window)?;
         self.add_new_tab(&space, Tab::new(&ctx, name.trim(), &pane, &addr), focus);
         if let Some(session) = session {
             self.remember_lan_session(&space, &ctx, &addr, &session);
@@ -2879,26 +2900,42 @@ impl AppWindow {
         Ok(json!({ "space": space, "tab": ctx, "pane": pane }))
     }
 
-    fn split(&mut self, pane: Option<String>, axis: Axis, argv: Option<Vec<String>>, folder: Option<String>, window: &Window) -> Result<Value, String> {
+    fn split(&mut self, pane: Option<String>, axis: Axis, argv: Option<Vec<String>>, folder: Option<String>, location: SplitLocation, window: &Window) -> Result<Value, String> {
         let target = pane.or_else(|| self.model.focused_pane()).ok_or("no pane to split")?;
         let (Some(p), Some(c)) = (self.model.space_of(&target), self.model.tab_of(&target)) else { return Err(format!("no pane {target:?}")) };
-        let (space, ctx, fallback) = (p.id.clone(), c.id.clone(), p.folder.clone());
+        let (space, ctx) = (p.id.clone(), c.id.clone());
+        if location == SplitLocation::Remote && !p.is_remote() {
+            return Err("当前工作区没有远程主机。".into());
+        }
+        let target_is_local = c.root.find(&target).is_some_and(|pane| pane.local_terminal);
+        let local_pane = p.is_remote() && (location == SplitLocation::Local ||
+            location == SplitLocation::Inherit && target_is_local);
         let target_addr = self.model.address_of(&target);
+        let owning_machine = p.machine.clone();
+        let on = if local_pane { None } else {
+            target_addr.as_deref().and_then(|a| a.split_once('/').map(|(m, _)| m.to_owned())).or_else(|| owning_machine.clone())
+        };
+        let fallback = if local_pane && owning_machine.is_some() { home() } else { p.folder.clone() };
         let follow = folder.is_none();
-        let cwd = folder.unwrap_or_else(|| target_addr.as_ref().and_then(|a| self.cwds.get(a).cloned()).unwrap_or(fallback));
-        // A split stays on the machine of the pane it splits (else its space's).
-        let on = target_addr.and_then(|a| a.split_once('/').map(|(m, _)| m.to_owned())).or_else(|| self.machine_of(&space));
-        let new = self.model.fresh_id_on("p", on.as_deref());
+        let same_location = target_is_local == local_pane;
+        let inherited = target_addr.as_ref().filter(|_| same_location).and_then(|a| self.cwds.get(a));
+        let cwd = folder.or_else(|| inherited.cloned()).unwrap_or(fallback);
+        let new = self.model.fresh_id_on("p", owning_machine.as_deref().or(on.as_deref()));
         let mut root = self.model.tab(&ctx).expect("target tab").root.clone();
-        root.split(&target, axis, Node::block(new.clone(), Content::Terminal { terminal: String::new() }), "initial-size".into());
+        let mut pane = crate::model::pane(&new, "");
+        pane.local_terminal = local_pane;
+        root.split(&target, axis, pane, "initial-size".into());
         let size = self.model.active_tab().filter(|tab| tab.id == ctx)
             .and_then(|_| self.initial_size(&root, &new, window));
-        let (argv, cwd, follow, session) = match self.shared_terminal(&space, Some(&ctx), "", argv.as_ref(), None)? {
+        let shared = if local_pane { None } else { self.shared_terminal(&space, Some(&ctx), "", argv.as_ref(), None)? };
+        let (argv, cwd, follow, session) = match shared {
             Some((argv, directory, session)) => (Some(argv), directory, false, Some(session)),
             None => (argv, cwd, follow, None),
         };
-        let (addr, _) = self.spawn(argv, cwd, follow, &space, &ctx, on.as_deref(), size, window)?;
-        self.model.split(&target, axis, &new, &addr);
+        let (addr, _) = self.spawn(argv, cwd, follow, &space, &ctx, on.as_deref(), local_pane, size, window)?;
+        let mut pane = crate::model::pane(&new, &addr);
+        pane.local_terminal = local_pane;
+        self.model.split_with(&target, axis, pane);
         if let Some(session) = session {
             self.remember_lan_session(&space, &ctx, &addr, &session);
         }
@@ -3011,9 +3048,9 @@ impl AppWindow {
         let machine = address.split_once('/').map(|(m, _)| m);
         let (keep, labels) = match &change {
             TerminalChange::Keep { space, tab, .. } => (true, json!({
-                "herdr.space":crate::mirror::local(space, machine), "herdr.tab":crate::mirror::local(tab, machine),
+                "herdr.space":crate::mirror::local(space, machine), "herdr.tab":crate::mirror::local(tab, machine), "herdr.local-split":"",
             })),
-            TerminalChange::Park => (false, json!({"herdr.space":"","herdr.tab":""})),
+            TerminalChange::Park => (false, json!({"herdr.space":"","herdr.tab":"","herdr.local-split":""})),
         };
         let (tx, rx) = std::sync::mpsc::channel();
         self.changing_terminals.insert(address.clone());
@@ -3107,7 +3144,7 @@ impl AppWindow {
             let has_legacy = space.tabs.iter().flat_map(|tab| tab.root.terminals()).filter_map(|pane| pane.terminal())
                 .any(|address| sessions.is_none_or(|sessions| !sessions.contains_key(address)));
             if has_legacy {
-                // Older viewers hold the only copy of their SMB mount details.
+                // Keep local panes and older viewers, which hold their own mount details.
                 legacy.spaces.push(space.clone());
                 self.model.remove_space(&id);
             } else {
@@ -3478,10 +3515,39 @@ impl AppWindow {
                     Some("down") => Axis::Column,
                     other => return self.fail(format!("pane.split direction is \"right\" or \"down\", not {other:?}")),
                 };
-                let r = match Self::owned(a, "mod") {
-                    Some(name) => self.split_mod(Self::owned(a, "pane"), axis, name, a.get("props").cloned().unwrap_or(Value::Null)),
-                    None => self.split(Self::owned(a, "pane"), axis, Self::argv(a), None, window),
+                let pane = Self::owned(a, "pane");
+                let location = match a.get("location") {
+                    None | Some(Value::Null) => SplitLocation::Inherit,
+                    Some(value) if value == "local" => SplitLocation::Local,
+                    Some(value) if value == "remote" => SplitLocation::Remote,
+                    _ => return self.fail("分屏位置必须是 local 或 remote。"),
                 };
+                if let Some(name) = Self::owned(a, "mod") {
+                    if location != SplitLocation::Inherit {
+                        return self.fail("只有终端分屏可以选择运行位置。");
+                    }
+                    let r = self.split_mod(pane, axis, name, a.get("props").cloned().unwrap_or(Value::Null));
+                    self.answer(r);
+                    return;
+                }
+                if person && location == SplitLocation::Inherit
+                    && let Some(target) = pane.clone().or_else(|| self.model.focused_pane())
+                    && let Some(space) = self.model.space_of(&target).filter(|space| space.is_remote())
+                    && self.view_mod("split-location").is_some()
+                {
+                    let host = space.lan_host().and_then(|id| crate::lan_workspace::host(id).ok()).map(|host| host.name)
+                        .or_else(|| space.machine.clone());
+                    if !self.overlays.iter().any(|overlay| overlay.id == "split-location") {
+                        let mut args = a.clone();
+                        args["pane"] = json!(target);
+                        self.open_overlay("split-location".into(), json!({
+                            "mod": "split-location", "kind": "dialog", "width": 340, "props": { "host": host, "args": args }
+                        }), window, cx);
+                    }
+                    self.reply = Some(json!({ "asked": "location" }));
+                    return;
+                }
+                let r = self.split(pane, axis, Self::argv(a), None, location, window);
                 self.answer(r);
             }
             "pane.close" => {
@@ -3566,8 +3632,8 @@ impl AppWindow {
             "terminal.open" => {
                 let argv = Self::argv(a);
                 let r = match Self::arg(a, "place").unwrap_or("tab") {
-                    "right" => self.split(None, Axis::Row, argv, Self::owned(a, "folder"), window),
-                    "down" => self.split(None, Axis::Column, argv, Self::owned(a, "folder"), window),
+                    "right" => self.split(None, Axis::Row, argv, Self::owned(a, "folder"), SplitLocation::Inherit, window),
+                    "down" => self.split(None, Axis::Column, argv, Self::owned(a, "folder"), SplitLocation::Inherit, window),
                     _ => {
                         let name = Self::owned(a, "name")
                             .or_else(|| argv.as_ref().and_then(|v| v.first()).map(|p| p.rsplit('/').next().unwrap_or(p).to_owned()))
@@ -7314,6 +7380,44 @@ mod tests {
             assert_eq!(sizes(this), before);
             let r = this.run_as("pane.resize", json!({ "direction": "left" }), false, window, cx);
             assert!(r.get("error").is_none(), "the focused pane, with nothing beside it: nothing to move, {r}");
+        });
+    }
+
+    #[test]
+    fn remote_splits_offer_local_and_remote_terminals() {
+        in_own_process("split_location_is_only_asked_in_remote_workspaces");
+    }
+
+    #[gpui::test]
+    fn split_location_is_only_asked_in_remote_workspaces(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("split_location_is_only_asked_in_remote_workspaces") {
+            return;
+        }
+        let (view, cx) = open_window(cx, "split-location", include_str!("../defaults/mods/split-location/main.js"), json!({
+            "id": "root", "type": "block", "content": { "tab": "active" }
+        }));
+        view.update_in(cx, |this, window, cx| {
+            this.model.add_space("office", "", "/tmp", crate::model::Tab::new("office-tab", "", "office-pane", "t1"));
+            this.model.space_mut("office").unwrap().rest.insert("lanHost".into(), json!("office"));
+            this.model.add_space("ssh/sp", "", "/remote", crate::model::Tab::new("ssh/tab", "", "ssh/pane", "ssh/t1"));
+            this.model.space_mut("ssh/sp").unwrap().machine = Some("ssh".into());
+            this.model.add_space("here", "", "/tmp", crate::model::Tab::new("local-tab", "", "local-pane", "t2"));
+            this.documents.entry(String::new()).or_default().available = true;
+            this.documents.entry("ssh".into()).or_default().available = true;
+
+            for pane in ["office-pane", "ssh/pane"] {
+                let args = json!({"direction":"down", "pane":pane});
+                assert_eq!(this.run_as("pane.split", args.clone(), true, window, cx), json!({"asked":"location"}));
+                assert_eq!(this.run_as("pane.split", args, true, window, cx), json!({"asked":"location"}));
+                assert_eq!(this.overlays.iter().filter(|o| o.id == "split-location").count(), 1);
+                this.close_overlay("split-location", window, cx);
+            }
+            let invalid = this.run_as("pane.split", json!({"direction":"right", "location": true}), false, window, cx);
+            assert!(invalid["error"].as_str().is_some_and(|error| error.contains("local 或 remote")));
+            let split = this.run_as("pane.split", json!({"direction":"right", "pane":"local-pane"}), true, window, cx);
+            assert!(split["error"].as_str().is_some_and(|error| error.starts_with("cannot start a terminal")));
+            assert!(this.overlays.iter().all(|o| o.id != "split-location"));
         });
     }
 

@@ -56,6 +56,9 @@ struct TabView {
     before: Vec<String>,
     zoomed: Option<String>,
     settled: Option<u64>,
+    /// A local view of a remote tab that also has terminals on this machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_layout: Option<Node>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -92,6 +95,34 @@ fn map_node(node: &mut Node, map: &impl Fn(&str) -> String) {
     }
 }
 
+fn without_local_panes(root: &Node) -> Node {
+    let mut shared = root.clone();
+    for pane in root.terminals().into_iter().filter(|pane| pane.local_terminal) {
+        shared.remove(&pane.id);
+    }
+    shared
+}
+
+fn restore_local_panes(shared: &mut Node, local: &Node) {
+    if *shared == without_local_panes(local) {
+        *shared = local.clone();
+        return;
+    }
+    // A newer remote document wins. Keep local panes beside its last pane.
+    let mut anchor = shared.panes().last().map(|pane| pane.id.clone());
+    for pane in local.terminals().into_iter().filter(|pane| pane.local_terminal) {
+        let mut pane = pane.clone();
+        pane.size = None;
+        let id = pane.id.clone();
+        if let Some(anchor) = &anchor {
+            shared.split(anchor, crate::layout::Axis::Row, pane, format!("{id}-local"));
+        } else if let Some(children) = shared.children_mut() {
+            children.push(pane);
+        }
+        anchor = Some(id);
+    }
+}
+
 impl Document {
     pub fn capture(model: &Model, machine: Option<&str>) -> Self {
         let map = |s: &str| local(s, machine).to_owned();
@@ -108,7 +139,7 @@ impl Document {
                         .tabs
                         .iter()
                         .map(|t| {
-                            let mut root = t.root.clone();
+                            let mut root = if machine.is_some() { without_local_panes(&t.root) } else { t.root.clone() };
                             map_node(&mut root, &map);
                             SharedTab { id: map(&t.id), name: t.name.clone(), root, rest: t.rest.clone() }
                         })
@@ -153,7 +184,12 @@ impl View {
             active: model.active.clone(),
             recent: model.recent.clone(),
             spaces: model.spaces.iter().map(|s| (s.id.clone(), s.active.clone())).collect(),
-            tabs: model.tabs().map(|t| (t.id.clone(), TabView { focused: t.focused.clone(), before: t.before.clone(), zoomed: t.zoomed.clone(), settled: t.settled })).collect(),
+            tabs: model.spaces.iter().flat_map(|s| s.tabs.iter().map(move |t| {
+                let local_layout = (s.machine.is_some() && t.root.terminals().iter().any(|pane| pane.local_terminal))
+                    .then(|| t.root.clone());
+                (t.id.clone(), TabView { focused: t.focused.clone(), before: t.before.clone(),
+                    zoomed: t.zoomed.clone(), settled: t.settled, local_layout })
+            })).collect(),
             attention: model.agents.iter().map(|(a, s)| (a.clone(), Seen { word: s.word.clone(), seen: s.seen })).collect(),
         }
     }
@@ -206,6 +242,11 @@ impl View {
             s.active = self.spaces.get(&s.id).cloned().flatten().filter(|id| s.tab(id).is_some()).or_else(|| s.tabs.first().map(|t| t.id.clone()));
             for t in &mut s.tabs {
                 if let Some(v) = self.tabs.get(&t.id) {
+                    if s.machine.is_some() && let Some(local) = &v.local_layout
+                        && !t.root.terminals().iter().any(|pane| pane.local_terminal)
+                    {
+                        restore_local_panes(&mut t.root, local);
+                    }
                     t.focused = v.focused.clone().filter(|id| t.root.find(id).is_some());
                     t.zoomed = v.zoomed.as_ref().filter(|id| t.root.panes().len() >= 2 && t.root.find(id).is_some()).cloned();
                     t.before = v.before.iter().filter(|id| t.root.find(id).is_some()).cloned().collect();
@@ -233,6 +274,37 @@ mod tests {
         m.add_space("s", "work", "/work", Tab::new("t", "task", "p", "t1"));
         m
     }
+    #[test]
+    fn local_terminal_in_remote_tab_is_restored_only_on_its_client() {
+        let mut app = Model::default();
+        app.add_space("ssh/sp", "remote", "/project", Tab::new("ssh/tab", "", "ssh/remote", "ssh/t1"));
+        app.space_mut("ssh/sp").unwrap().machine = Some("ssh".into());
+        let remote = Document::capture(&app, Some("ssh"));
+        let mut pane = crate::model::pane("ssh/local", "t2");
+        pane.local_terminal = true;
+        assert!(app.split_with("ssh/remote", Axis::Column, pane));
+        let same_layout = app.tab("ssh/tab").unwrap().root.clone();
+        assert_eq!(Document::capture(&app, Some("ssh")), remote, "local panes are private");
+        let saved: View = serde_json::from_value(serde_json::to_value(View::capture(&app)).unwrap()).unwrap();
+        let mut other = Model::default();
+        remote.replace(&mut other, Some("ssh"));
+        assert_eq!(other.address_of("ssh/local"), None);
+        saved.apply_machine(&mut other, Some("ssh"));
+        assert_eq!(other.address_of("ssh/local").as_deref(), Some("t2"));
+        assert_eq!(other.tab("ssh/tab").unwrap().root, same_layout);
+
+        let mut remote_client = Model::default();
+        remote.replace(&mut remote_client, Some("ssh"));
+        remote_client.split("ssh/remote", Axis::Row, "ssh/second", "ssh/t3");
+        let changed = Document::capture(&remote_client, Some("ssh"));
+        changed.replace(&mut other, Some("ssh"));
+        assert_eq!(other.address_of("ssh/local").as_deref(), Some("t2"));
+        assert_eq!(other.address_of("ssh/second").as_deref(), Some("ssh/t3"));
+        assert_eq!(Document::capture(&other, Some("ssh")), changed);
+        other.remove_pane("ssh/local");
+        assert_eq!(Document::capture(&other, Some("ssh")), changed);
+    }
+
     #[test]
     fn focus_zoom_and_settle_are_private() {
         let mut m = model();

@@ -53,6 +53,7 @@ export default class TerminalsPane extends View {
         el.child(g.tint ? svg(g.icon).size(16).flex_none().text_color("#d6d8db") : image(g.icon).w(15).h(15).flex_none()),
       )
       .child(div().flex_none().max_w(320).truncate().font_semibold().text_color(p.focused ? "#e8e9eb" : "#a9adb3").child(title))
+      .when(Boolean(p.location), el => el.child(div().flex_none().text_size(11).text_color("#8b8f95").child(p.location === "local" ? "本机" : "远程")))
       .child(div().flex_1().truncate().text_color("#8b8f95").child(dir))
       .child(this.button(`th-r-${pane}`, "split-right", "pane.split", { direction: "right", pane }))
       .child(this.button(`th-d-${pane}`, "split-down", "pane.split", { direction: "down", pane }))

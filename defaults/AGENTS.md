@@ -643,8 +643,12 @@ The main ones:
   `tab.new` keeps the shown space and the target space's selected tab (with no
   space shown, the new space is shown), for work the person looks at later;
   such tabs go last in their space, in the order made. `focus` is a boolean.
-- Panes: `pane.split {direction: "right" | "down", pane?, argv? | mod?, props?}` (a new
-  terminal, or a mod pane), `pane.close {pane?}`,
+- Panes: `pane.split {direction: "right" | "down", pane?, argv? | mod?, props?, location?}`
+  creates a terminal or a mod pane. Interactive terminal splits in remote workspaces
+  ask where to run. Scripts can pass `location: "local"` or `"remote"` for terminal
+  splits. A local terminal starts in the Mac project directory for company hosts,
+  or in the local home for ordinary SSH hosts. On a shared remote layout, the
+  local pane belongs to this client. `pane.close {pane?}`,
   `pane.zoom {pane?}`, `pane.focus {pane | terminal}`, `pane.go {direction}`,
   `pane.swap {pane?, direction | target}`, `pane.rename {pane?, name}` ("": unnamed
   again; `panes()[i].name`, kept with its tab), `pane.resize {direction, pane?, px?}` (moves

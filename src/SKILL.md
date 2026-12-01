@@ -81,6 +81,11 @@ the project on the local Mac. It is set by the host entry. Removing a company
 host detaches its viewers. Add it back with the original SSH account and
 project on the same Mac to restore the remote Herdr Core sessions.
 
+When a remote workspace is open, `pane.split --location local` adds a local
+terminal to its tab. Use `--location remote` to explicitly split on the
+workspace's remote host. Omit this option to inherit the source terminal's
+location. Both locations use the existing `--direction` option.
+
 `do` accepts `--key value` arguments (JSON for arrays/objects) or one JSON
 object. Unknown argument names fail and list valid names. Target IDs (`id`,
 `pane`, `space`, `target`, `terminal`) must be strings; other non-null types fail before

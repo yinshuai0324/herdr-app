@@ -46,6 +46,10 @@ pub struct Space {
 }
 
 impl Space {
+    pub fn is_remote(&self) -> bool {
+        self.machine.is_some() || self.lan_host().is_some()
+    }
+
     pub fn lan_host(&self) -> Option<&str> {
         if self.machine.is_some() {
             return None;

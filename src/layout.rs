@@ -360,6 +360,9 @@ pub struct Node {
     pub cloned_from: Option<ClonedFrom>,
     #[serde(flatten)]
     pub kind: Kind,
+    /// A terminal running on this client inside a remote workspace.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub local_terminal: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<Size>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -442,6 +445,7 @@ impl Node {
             id: id.into(),
             cloned_from: None,
             kind,
+            local_terminal: false,
             size: None,
             min: None,
             max: None,
@@ -630,7 +634,11 @@ impl Node {
     /// Puts `new` beside `target` along `axis` (after it). Reuses the parent
     /// if it already runs along that axis, else wraps the target.
     pub fn split(&mut self, target: &str, axis: Axis, new: Node, container_id: String) -> bool {
-        if let Some(parent) = self.parent_of(target).map(|p| p.id.clone())
+        // Keep client-local splits in their own branch, so removing them
+        // from a shared layout preserves the neighboring remote pane's size.
+        let local = new.local_terminal || self.find(target).is_some_and(|pane| pane.local_terminal);
+        if !local
+            && let Some(parent) = self.parent_of(target).map(|p| p.id.clone())
             && let Some(p) = self.find_mut(&parent)
             && p.axis() == Some(axis)
         {
