@@ -504,14 +504,14 @@ const spaceList = (ids: string[], active: string, remote: string[] = []): Space[
 test("the active space is brought into view once, and left alone while it stays put", () => {
   const h = withHandle(scrollHarness(spaceList(["a", "b", "c", "d"], "c")));
   h.view.render();
-  expect(h.view.scroll.calls).toEqual([2]);
+  expect(h.view.scroll.calls).toEqual([3]);
   expect(h.tracked).toEqual([h.view.scroll]); // the list is the area that handle scrolls
   h.view.render();
   h.view.render();
-  expect(h.view.scroll.calls).toEqual([2]);
+  expect(h.view.scroll.calls).toEqual([3]);
   h.snapshot.forEach(s => { s.active = s.id === "a"; });
   h.view.render();
-  expect(h.view.scroll.calls).toEqual([2, 0]);
+  expect(h.view.scroll.calls).toEqual([3, 1]);
 });
 
 test("the active space's place counts a remote machine's header and rows", () => {
@@ -533,7 +533,18 @@ test("the narrow rail reveals the same child", () => {
   const h = withHandle(scrollHarness(spaceList(["a", "b", "c"], "c")));
   h.env.layout = { id: "sidebar", size: { px: 100 } };
   h.view.render();
-  expect(h.view.scroll.calls).toEqual([2]);
+  expect(h.view.scroll.calls).toEqual([3]);
+});
+
+test("the local group can create a workspace even with no saved hosts or workspaces", () => {
+  const h = withHandle(scrollHarness([]));
+  h.view.folded.add(null);
+  h.view.render();
+  expect(h.labels).toContain("本机");
+  h.handlersById.get("machine-add-local")!.on_click({}, { ...h.cx, stop_propagation() {} });
+  expect(h.commands).toEqual([{ name: "space.new", args: { machine: "" } }]);
+  expect(h.view.folded.has(null)).toBe(false);
+  expect(h.storage.get("machines.folded")).toBe("[]");
 });
 
 test("saved shared hosts keep a header and a plus button while sessions open and close", () => {
@@ -593,12 +604,12 @@ test("the list reveals the active space again when its own size changes, and onl
   let notified = 0;
   h.cx.notify = () => { notified++; };
   h.view.render();
-  expect(h.view.scroll.calls).toEqual([3]);
+  expect(h.view.scroll.calls).toEqual([4]);
   h.handlers.on_size_change({ width: 200, height: 60 }, h.cx);
-  expect(h.view.scroll.calls).toEqual([3, 3]);
+  expect(h.view.scroll.calls).toEqual([4, 4]);
   expect(notified).toBe(1);
   h.view.render();
-  expect(h.view.scroll.calls).toEqual([3, 3]);
+  expect(h.view.scroll.calls).toEqual([4, 4]);
 });
 
 test("a size change with no active row drawn asks for nothing", () => {
@@ -609,18 +620,16 @@ test("a size change with no active row drawn asks for nothing", () => {
   expect(h.view.scroll.calls).toEqual([]);
 });
 
-test("the list reveals the active space again when a machine header shifts its place", () => {
+test("adding a remote machine keeps the active local workspace in its original position", () => {
   const h = withHandle(scrollHarness(spaceList(["a", "b", "c", "d"], "b")));
   h.view.render();
-  expect(h.view.scroll.calls).toEqual([1]);
-  // A machine joins: its header and rows come after this computer's, and now this computer gets a header too,
-  // so the same active space sits one child further down.
+  expect(h.view.scroll.calls).toEqual([2]);
   h.snapshot.push({ id: "r1", name: "r1", folder: "/r1", machine: "cloud", active: false });
   h.view.shown.add("r1");
   h.view.render();
-  expect(h.view.scroll.calls).toEqual([1, 2]);
+  expect(h.view.scroll.calls).toEqual([2]);
   h.view.render();
-  expect(h.view.scroll.calls).toEqual([1, 2]);
+  expect(h.view.scroll.calls).toEqual([2]);
 });
 
 test("space avatars keep complete emoji sequences", () => {

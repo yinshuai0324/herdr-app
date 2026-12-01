@@ -607,6 +607,7 @@ The main ones:
   `space.close {id?, confirmed?}`, `space.rename {id?, name}` ("": Herdr's name again),
   `space.move {id, index}`, `space.select {index | id}`, `space.next`, `space.prev`.
   With no `argv`, the target core chooses that machine's default shell (PowerShell 7 when available on Windows).
+  The sidebar always shows the local group. Its plus button creates a local workspace.
 - On the Mac LAN workbench, “添加主机” opens “公司内部登录” by default. The optional host
   name appears in Settings and the workspace sidebar. Each saved host has a
   group in the sidebar. Click its plus button to create another

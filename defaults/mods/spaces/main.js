@@ -362,7 +362,7 @@ export default class Spaces extends View {
     return out.filter(r => this.shown.has(r.w.id));
   }
 
-  // The rows, under a header per machine once one isn't this computer.
+  // The local workspace group comes first, followed by the remote groups.
   grouped(t, collapsed) {
     const rows = this.ordered();
     const draw = (r) => (collapsed ? this.compact(r, t) : this.row(r, t));
@@ -380,11 +380,6 @@ export default class Spaces extends View {
         || spaces().some(s => group(s) === m && !this.shown.has(s.id));
     };
     const loadingRow = m => h_flex().id(`machine-loading-${m ?? "local"}`).h(28).flex_none().px(collapsed ? 0 : 8).items_center().when(collapsed, el => el.justify_center()).text_size(12).text_color(t.dim).child(collapsed ? "…" : "正在加载…");
-    if (!remote.length && !sharedHosts.size) {
-      if (loading(null) && !rows.length) return [loadingRow(null)];
-      this.activeAt = rows.findIndex(r => r.w.active);
-      return rows.map(draw);
-    }
     const machineNames = [null, ...remote, ...sharedHosts.keys()];
     return machineNames.flatMap((m) => {
       const mine = rows.filter((r) => group(r.w) === m);
@@ -402,7 +397,7 @@ export default class Spaces extends View {
         .when(collapsed, el => el.mt(4).w(RAIL_CELL).justify_center().rounded(6)
           .tooltip(host ? label : login ? `${m} 需要登录。请运行 ${login}。点击可复制。` : m ? `${m} · ${connected ? "已连接" : machineState(machine?.state)}` : "本机"))
         .when(!collapsed && Boolean(host), el => el.tooltip(label))
-        .when(collapsed && Boolean(host), el => el.gap(3))
+        .when(collapsed && (!m || Boolean(host)), el => el.gap(3))
         .cursor_pointer().hover(s => s.bg(t.hover))
         .on_click((_e, cx) => {
           if (collapsed && login) { run("app.settings", { section: "machines" }); return; }
@@ -424,18 +419,18 @@ export default class Spaces extends View {
               .tooltip(repair?.error || "此主机已重建或替换。点击连接到新的主机。")
               .on_click((_e, cx) => { cx.stop_propagation(); this.reconnect(machine, cx); })
               .child(repair?.busy ? "正在连接…" : "连接")))))
-        .when(Boolean(host) || (!collapsed && connected), el => el.child(div().id(`machine-add-${m ?? "local"}`).flex_none().px(collapsed ? 2 : 4).rounded(4)
+        .when(!m || Boolean(host) || (!collapsed && connected), el => el.child(div().id(`machine-add-${m ?? "local"}`).flex_none().px(collapsed ? 2 : 4).rounded(4)
           .cursor_pointer().tooltip(host ? "新建终端会话" : "在此主机新建工作区").hover(s => s.bg(t.hover).text_color(t.foreground))
           .on_click((_e, cx) => {
             cx.stop_propagation();
+            if ((!m || host) && this.folded.delete(m)) {
+              localStorage.setItem("machines.folded", JSON.stringify([...this.folded]));
+              cx.notify();
+            }
             if (!host) { run("space.new", { machine: m ?? "" }); return; }
             const names = new Set(spaces().filter(s => s.lanHost === host.id).map(s => s.name));
             let number = 1;
             while (names.has(`终端 ${number}`)) number += 1;
-            if (this.folded.delete(m)) {
-              localStorage.setItem("machines.folded", JSON.stringify([...this.folded]));
-              cx.notify();
-            }
             run("space.new", { machine: m, name: `终端 ${number}` });
           }).child("+")))
         .when(!collapsed, el => el
