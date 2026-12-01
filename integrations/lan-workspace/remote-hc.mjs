@@ -56,9 +56,10 @@ function parseMessage(output) {
 }
 
 export class RemoteHcTerminal {
-  constructor() {
-    this.name = `duodian-${randomBytes(10).toString('hex')}`
-    this.core = null
+  constructor({ id = randomBytes(10).toString('hex'), core = null, resume = false } = {}) {
+    this.name = `duodian-${id}`
+    this.core = core
+    this.resume = resume
     this.address = null
   }
 
@@ -76,7 +77,7 @@ exec ${[this.core, ...args].map(quoteShell).join(' ')}`)
     throw new Error(parsed?.error?.message ?? '远端 Herdr Core 命令失败。')
   }
 
-  async open(client, architecture, path, argv, signal, announce) {
+  async open(client, architecture, path, argv, signal, announce, startup = 'true') {
     if (!this.core) {
       this.core = await findCore(client, signal)
       if (!this.core) {
@@ -89,10 +90,10 @@ exec ${[this.core, ...args].map(quoteShell).join(' ')}`)
     // The name is stable even if the first run reaches hc just before SSH
     // drops, so a later attempt finds that terminal before starting anything.
     let record = await this.get(client, signal)
-    if (!record && !this.address) {
+    if (!record && !this.address && !this.resume) {
       record = await this.#json(client, [
         'run', '--json', '--bg', '--no-parent', '--no-notify', '--outlive-parent',
-        '--name', this.name, '--cwd', path, '--', '/bin/sh', '-c', workspaceTerminalCommand('true', argv),
+        '--name', this.name, '--cwd', path, '--', '/bin/sh', '-c', workspaceTerminalCommand(startup, argv),
       ], signal)
     }
     if (!record?.address || (this.address && record.address !== this.address)) {
@@ -112,7 +113,7 @@ exec ${[this.core, ...args].map(quoteShell).join(' ')}`)
 
   async remove(client, kill) {
     if (!this.core) return
-    if (kill) await this.#json(client, ['kill', '--json', this.name]).catch(() => {})
-    await this.#json(client, ['rm', '--json', this.name]).catch(() => {})
+    if (kill) await this.#json(client, ['kill', '--json', this.name])
+    await this.#json(client, ['rm', '--json', this.name])
   }
 }

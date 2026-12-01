@@ -16,6 +16,17 @@ export function exec(command: string, args?: string[], options?: { cwd?: string;
 /** Local shared-folder host settings only. Null removes the referenced Keychain entry. */
 export function setLanSshPassword(address: { host: string; username: string; port: number }, credential: string, password: string | null): Promise<void>;
 
+/** Checks the selected company's shared project for remote sessions using verified SSH. */
+export interface LanSession {
+  id: string;
+  group: string;
+  tab: string;
+  spaceName: string;
+  tabName: string;
+}
+export function probeLanSessions(host: object, password?: string | null, fingerprint?: string | null): Promise<{ sessions?: LanSession[]; fingerprint?: string; error?: string }>;
+export function restoreLanSessions(hostId: string, sessions: LanSession[]): Promise<void>;
+
 /** Whether the Mac app has its Keychain helper for saved SSH machines. */
 export function machineSshPasswordsAvailable(): boolean;
 /** Machine settings only. Verifies and stores a password, or removes it for null. */

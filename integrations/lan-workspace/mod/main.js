@@ -1,6 +1,6 @@
 import { View, div, svg } from "gpui-kit";
 import { Checkbox, Input, InputState, h_flex, v_flex } from "gpui-base";
-import { closeOverlay, machines, openOverlay, pickFolder, props, run, setLanSshPassword, setShared, shared, theme } from "herdr";
+import { closeOverlay, machines, openOverlay, pickFolder, probeLanSessions, props, restoreLanSessions, run, setLanSshPassword, setShared, shared, theme } from "herdr";
 
 const hostsKey = "lan-workspace.hosts";
 const storageKey = "last-project";
@@ -23,6 +23,22 @@ function button(id, label, primary, action) {
 function hosts() {
   const entries = shared(hostsKey);
   return Array.isArray(entries) ? entries : [];
+}
+
+function hostKey({ host, username, port, directory }) {
+  return JSON.stringify([host, username, port, directory]);
+}
+
+function removedHostIds() {
+  try {
+    return JSON.parse(localStorage.getItem("removed-hosts") || "{}");
+  } catch {
+    return {};
+  }
+}
+
+function removedHostId(entry) {
+  return removedHostIds()[hostKey(entry)];
 }
 
 function validAddress(host) {
@@ -83,7 +99,7 @@ export default class LanWorkspace extends View {
     });
   }
 
-  save(cx) {
+  save(cx, { skip = false, confirm = false } = {}) {
     if (this.busy) return;
     const values = Object.fromEntries(Object.entries(this.inputs).map(([key, field]) => [key, field.value().trim()]));
     const { customName, host, username, port, directory } = values;
@@ -102,7 +118,8 @@ export default class LanWorkspace extends View {
       return;
     }
     const entry = {
-      id: this.entry?.id ?? Date.now().toString(36) + "-" + Math.random().toString(36).slice(2),
+      id: this.entry?.id ?? removedHostId({ host, username, port: Number(port), directory }) ??
+        Date.now().toString(36) + "-" + Math.random().toString(36).slice(2),
       host, username, port: Number(port), directory, remember: this.remember,
     };
     entry.name = customName || defaultHostName(entry);
@@ -110,22 +127,46 @@ export default class LanWorkspace extends View {
     const previous = this.entry?.credential;
     const retain = previous && entry.remember && this.entry.host === host &&
       this.entry.username === username && this.entry.port === entry.port;
-    const password = this.remember ? this.password.value() : "";
+    const password = this.password.value();
+    if (retain && !password) entry.credential = previous;
+    const endpointKey = JSON.stringify([host, Number(port), username]);
+    const fingerprint = confirm && this.pendingHost?.endpoint === endpointKey ? this.pendingHost.fingerprint : null;
+    this.pendingHost = null;
+    this.canSaveOffline = false;
     this.error = "";
     this.busy = true;
     cx.notify();
     cx.spawn(async cx => {
       try {
-        if (password) {
+        let sessions = [];
+        if (!skip) {
+          let result;
+          try {
+            result = await probeLanSessions(entry, password || null, fingerprint);
+          } catch (error) {
+            this.canSaveOffline = true;
+            this.error = error.message || "无法连接主机。";
+            return;
+          }
+          if (result.fingerprint) {
+            this.pendingHost = { endpoint: endpointKey, fingerprint: result.fingerprint };
+            return;
+          }
+          if (result.error) {
+            this.canSaveOffline = true;
+            this.error = result.error;
+            return;
+          }
+          sessions = result.sessions ?? [];
+        }
+        const savePassword = Boolean(password && this.remember);
+        if (savePassword) {
           entry.credential = Date.now().toString(36) + "-" + Math.random().toString(36).slice(2);
           await setLanSshPassword(entry, entry.credential, password);
-        } else if (retain) {
-          entry.credential = previous;
         }
         const all = hosts();
-        if (duplicate() || (this.entry && !all.some(row => row === this.entry ||
-            (row.id === this.entry.id && row.credential === previous)))) {
-          if (password) await setLanSshPassword(entry, entry.credential, null);
+        if (duplicate() || (this.entry && !all.some(row => row.id === this.entry.id && row.credential === previous))) {
+          if (savePassword) await setLanSshPassword(entry, entry.credential, null);
           this.error = "主机列表已变更，请关闭此表单后重试。";
           return;
         }
@@ -135,10 +176,17 @@ export default class LanWorkspace extends View {
         if (previous && entry.credential !== previous) {
           await setLanSshPassword(this.entry, previous, null).catch(() => {});
         }
+        this.entry = entry;
+        try {
+          if (sessions.length) await restoreLanSessions(entry.id, sessions);
+        } catch (error) {
+          this.error = error.message || "无法打开已找到的远端会话。";
+          return;
+        }
         this.busy = false;
         this.close();
       } catch (error) {
-        this.error = error.message || "无法保存 SSH 密码。";
+        this.error = error.message || "无法保存主机。";
       } finally {
         this.busy = false;
         cx.notify();
@@ -160,6 +208,9 @@ export default class LanWorkspace extends View {
         if (this.entry.credential) {
           await setLanSshPassword(this.entry, this.entry.credential, null);
         }
+        const removed = removedHostIds();
+        removed[hostKey(this.entry)] = this.entry.id;
+        localStorage.setItem("removed-hosts", JSON.stringify(removed));
         setShared(hostsKey, hosts().filter(row => row.id !== this.entry.id));
         this.busy = false;
         this.close();
@@ -241,7 +292,7 @@ export default class LanWorkspace extends View {
     if (this.action === "remove") {
       return root.child(div().text_size(16).font_semibold().child("移除公司内部主机？"))
         .child(div().text_size(12).text_color(t.muted).child(this.entry.name))
-        .child(div().text_size(12).text_color(t.muted).child("此主机的工作区和终端会话也会关闭。"))
+        .child(div().text_size(12).text_color(t.muted).child("远端终端会继续运行。重新添加主机并选择原项目目录即可接回会话。"))
         .when(Boolean(this.error), el => el.child(div().text_size(12).text_color(t.blocked).child(this.error)))
         .child(h_flex().justify_end().gap(8)
           .child(button("lan-cancel", "取消", false, () => this.close()))
@@ -258,15 +309,13 @@ export default class LanWorkspace extends View {
           }).child("SSH 主机"))))
       .child(this.field("customName"))
       .child(h_flex().gap(8).child(this.field("host")).child(this.field("port")))
-      .child(h_flex().gap(8).child(this.field("username"))
-        .when(this.remember, row => row.child(this.field("password"))))
+      .child(h_flex().gap(8).child(this.field("username")).child(this.field("password")))
       .child(this.field("directory", button("lan-folder", "选取…", false, (_event, cx) => this.chooseFolder(cx))))
       .child(Checkbox.new("lan-remember").checked(this.remember).disabled(this.busy)
         .accessibility_label("在这台 Mac 上记住 SSH 密码")
         .flex().items_center().gap(8).cursor_pointer()
         .on_change((checked, cx) => {
           this.remember = checked;
-          if (!checked) this.password.set_value("");
           cx.notify();
         })
         .child(h_flex().size(16).flex_none().items_center().justify_center().rounded(4).border_1()
@@ -274,8 +323,13 @@ export default class LanWorkspace extends View {
           .when(this.remember, el => el.child(svg("mods/workspace-chrome/check.svg").size(12).text_color(t.accent_foreground))))
         .child(div().text_size(12).child("在这台 Mac 上记住 SSH 密码")))
       .when(Boolean(this.error), el => el.child(div().text_size(12).text_color(t.blocked).child(this.error)))
+      .when(Boolean(this.pendingHost), el => el.child(v_flex().gap(4)
+        .child(div().text_size(12).child("请核对远端 SSH 主机指纹。"))
+        .child(div().text_size(11).text_color(t.muted).child(this.pendingHost.fingerprint))))
       .child(h_flex().justify_end().gap(8)
         .child(button("lan-cancel", "取消", false, () => this.close()))
-        .child(button("lan-save", this.busy ? "正在保存…" : "保存", true, (_event, cx) => this.save(cx))));
+        .when(this.canSaveOffline, row => row.child(button("lan-save-offline", "稍后连接", false, (_event, cx) => this.save(cx, { skip: true }))))
+        .child(button("lan-save", this.busy ? "正在连接…" : this.pendingHost ? "信任并保存" : "保存", true,
+          (_event, cx) => this.save(cx, { confirm: Boolean(this.pendingHost) }))));
   }
 }

@@ -134,11 +134,16 @@ test("company hosts support an optional editable name without changing their SSH
   let form: { action: string; hostId?: string };
   let pending: Promise<void>;
   const savedPasswords: string[] = [];
+  const removedPasswords: string[] = [];
+  const storage = new Map<string, string>();
+  const sessions = [{ id: "first" }, { id: "second" }];
+  const restores: Array<[string, typeof sessions]> = [];
+  let fingerprint: string | null = null;
   const values = {
     View: class {},
     props: () => form,
     closeOverlay() {},
-    localStorage: { getItem: () => null, setItem() {} },
+    localStorage: { getItem: (key: string) => storage.get(key), setItem: (key: string, value: string) => storage.set(key, value) },
     InputState: {
       new({ value = "" }) {
         return { value: () => value, set_value(next: string) { value = next; }, on() {}, focus() {}, set_masked() {} };
@@ -146,7 +151,14 @@ test("company hosts support an optional editable name without changing their SSH
     },
     shared: () => hosts,
     setShared(_key: string, next: typeof hosts) { hosts = next; },
-    async setLanSshPassword(_entry: object, credential: string) { savedPasswords.push(credential); },
+    async probeLanSessions(_entry: object, _password: string | null, trusted: string | null) {
+      if (fingerprint) return trusted === fingerprint ? { sessions } : { fingerprint };
+      return { sessions: [] };
+    },
+    async restoreLanSessions(id: string, found: typeof sessions) { restores.push([id, found]); },
+    async setLanSshPassword(_entry: object, credential: string, password: string | null) {
+      (password === null ? removedPasswords : savedPasswords).push(credential);
+    },
   };
   const body = lanSource.replace(/^import .*;\r?\n/gm, "").replace("export default class LanWorkspace", "return class LanWorkspace");
   const LanWorkspace = new Function(...Object.keys(values), body)(...Object.values(values));
@@ -183,6 +195,24 @@ test("company hosts support an optional editable name without changing their SSH
   expect(hosts[1].customName).toBeUndefined();
   expect(hosts[1].credential).toBe(host.credential);
   expect(savedPasswords).toEqual([host.credential!]);
+
+  open("remove", host.id).remove(cx);
+  await pending;
+  expect(hosts).toEqual([legacy]);
+  expect(removedPasswords).toEqual([host.credential!]);
+  fingerprint = "SHA256:fixture";
+  const readded = open("add");
+  for (const [key, value] of Object.entries(endpoint)) readded.inputs[key].set_value(String(value));
+  readded.password.set_value("fixture-password");
+  await save(readded);
+  expect(readded.pendingHost.fingerprint).toBe(fingerprint);
+  expect(hosts).toEqual([legacy]);
+  expect(restores).toEqual([]);
+  readded.save(cx, { confirm: true });
+  await pending;
+  expect(readded.error).toBe("");
+  expect(hosts[1].id).toBe(host.id);
+  expect(restores).toEqual([[host.id, sessions]]);
 });
 
 // The ssh config reading with real files and a real sh, started the way Herdr

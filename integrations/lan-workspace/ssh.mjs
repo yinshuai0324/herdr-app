@@ -91,13 +91,16 @@ async function readPin(file) {
   }
 }
 
-async function verifyHost(stateDir, target, rawKey, ask) {
+async function verifyHost(stateDir, target, rawKey, ask, noninteractive) {
   const fingerprint = 'SHA256:' + createHash('sha256').update(rawKey).digest('base64').replace(/=+$/, '')
   await mkdir(stateDir, { recursive: true, mode: 0o700 })
   const file = join(stateDir, target.key + '.json')
   const stored = await readPin(file)
   if (!stored) {
-    const answer = await ask(`首次连接 ${target.host}:${target.port}\nSSH 指纹 ${fingerprint}\n确认是你的远端主机后输入 yes：`)
+    if (noninteractive && noninteractive.fingerprint !== fingerprint) {
+      throw Object.assign(new Error('请核对远端 SSH 主机指纹。'), { code: 'HOST_UNVERIFIED', fingerprint })
+    }
+    const answer = noninteractive ? 'yes' : await ask(`首次连接 ${target.host}:${target.port}\nSSH 指纹 ${fingerprint}\n确认是你的远端主机后输入 yes：`)
     if (answer.trim() !== 'yes') throw new Error('已取消 SSH 主机验证。')
     try {
       await writeFile(file, JSON.stringify({ fingerprint }), { flag: 'wx', mode: 0o600 })
@@ -138,7 +141,7 @@ async function formPassword(binary, identity) {
   return null
 }
 
-export function connectSsh(config, target, parentSignal, onPrompt) {
+export function connectSsh(config, target, parentSignal, onPrompt, noninteractive) {
   const client = new Client()
   const lifetime = new AbortController()
   const signal = AbortSignal.any([parentSignal, lifetime.signal])
@@ -152,7 +155,9 @@ export function connectSsh(config, target, parentSignal, onPrompt) {
   let directTries = 0
   let keyboardTries = 0
   let failure
+  let triedTyped = false
   const ask = async (prompt, echo = true) => {
+    if (noninteractive) throw new Error('请填写有效的 SSH 密码后重试。')
     onPrompt(true)
     try {
       return await question(prompt, signal, echo)
@@ -166,11 +171,16 @@ export function connectSsh(config, target, parentSignal, onPrompt) {
     done(false)
   }
   const passwordPrompt = async () => {
+    if (noninteractive?.password) {
+      if (triedTyped) throw new Error('SSH 密码未通过验证。')
+      triedTyped = true
+      return noninteractive.password
+    }
     if (saved !== null && !triedSaved) {
       triedSaved = true
       return saved
     }
-    if (triedSaved && saved !== null) {
+    if (triedSaved && saved !== null && !noninteractive) {
       if (!savedFromForm) await keychain(config.keychain, 'forget', verified.identity).catch(() => {})
       saved = null
       onPrompt(true)
@@ -225,7 +235,7 @@ export function connectSsh(config, target, parentSignal, onPrompt) {
       keepaliveInterval: 15_000,
       keepaliveCountMax: 2,
       hostVerifier(rawKey, accept) {
-        verifyHost(config.stateDir, target, rawKey, ask).then(async (pin) => {
+        verifyHost(config.stateDir, target, rawKey, ask, noninteractive).then(async (pin) => {
           if (verified === undefined) {
             verified = pin
             if (formIdentity && config.remember) {

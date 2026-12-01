@@ -32,10 +32,25 @@ export class LanSmbMount {
   #connection
   #sockets = new Set()
 
-  constructor(directory, executable) {
+  constructor(directory, executable, saved) {
+    if (saved) {
+      if (!/^herdr[a-f0-9]{16}$/.test(saved.username) || !/^[a-f0-9]{48}$/.test(saved.password) ||
+          !/^\/private\/tmp\/herdr-smb\.[a-f0-9]{32}$/.test(saved.root) ||
+          !Number.isInteger(saved.port) || saved.port < 1 || saved.port > 65535) {
+        throw new Error('远端共享目录记录无效。')
+      }
+      this.#username = saved.username
+      this.#password = saved.password
+      this.#root = saved.root
+      this.#remotePort = saved.port
+    }
     this.directory = directory
     this.executable = executable
     this.path = `${this.#root}/${basename(directory)}`
+  }
+
+  record() {
+    return { username: this.#username, password: this.#password, root: this.#root, port: this.#remotePort }
   }
 
   async connect(client, signal, onLost) {

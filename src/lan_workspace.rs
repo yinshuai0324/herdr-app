@@ -1,6 +1,6 @@
 //! Start an SSH terminal into a Mac project shared by the local SMB helper.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -9,6 +9,7 @@ use std::path::Path;
 use std::process::Stdio;
 
 const HOSTS: &str = "lan-workspace.hosts";
+const LEGACY: &str = "lan-workspace.detached-legacy";
 
 #[derive(Deserialize)]
 pub struct Host {
@@ -160,31 +161,154 @@ fn missing_workspaces(model: &crate::model::Model, saved: Option<&Value>) -> Vec
         .collect()
 }
 
+// Keep the local layout for pre-registry viewers, which must stay alive to
+// hold their original mount credentials.
+pub fn archive_legacy_workspaces(model: &crate::model::Model) {
+    if model.spaces.is_empty() { return; }
+    let mut document: crate::mirror::Document = crate::mods::shared(LEGACY)
+        .and_then(|data| serde_json::from_value(data).ok()).unwrap_or_default();
+    document.spaces.extend(crate::mirror::Document::capture(model, None).spaces);
+    crate::mods::set_shared(LEGACY.into(), json!(document));
+}
+
+pub fn restore_legacy_workspaces(model: &mut crate::model::Model) -> bool {
+    let Some(saved) = crate::mods::shared(LEGACY) else { return false };
+    let Ok(document) = serde_json::from_value::<crate::mirror::Document>(saved) else { return false };
+    let mut archived = crate::model::Model::default();
+    document.replace(&mut archived, None);
+    let hosts: HashSet<_> = hosts().into_iter().map(|host| host.id).collect();
+    let (restored, retained): (Vec<_>, Vec<_>) = archived.spaces.into_iter()
+        .partition(|space| space.lan_host().is_some_and(|host| hosts.contains(host)));
+    if restored.is_empty() { return false; }
+    for space in restored {
+        if model.space(&space.id).is_none() {
+            model.spaces.push(space);
+        }
+    }
+    model.order_spaces();
+    archived.spaces = retained;
+    crate::mods::set_shared(LEGACY.into(), json!(crate::mirror::Document::capture(&archived, None)));
+    true
+}
+
 pub fn host(id: &str) -> Result<Host, String> {
     hosts().into_iter().find(|host| host.id == id)
         .ok_or_else(|| "找不到该公司内部主机。".into())
 }
 
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Session {
+    pub id: String,
+    pub group: String,
+    pub tab: String,
+    pub space_name: String,
+    pub tab_name: String,
+}
+
+fn valid_id(id: &str) -> bool {
+    id.len() == 24 && id.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+pub fn fresh_id() -> String {
+    use std::hash::{BuildHasher, Hasher};
+
+    let random = || std::collections::hash_map::RandomState::new().build_hasher().finish();
+    format!("{:016x}{:08x}", random(), random() as u32)
+}
+
+impl Session {
+    pub fn new(group: String, tab: String, space_name: &str, tab_name: &str) -> Self {
+        Self {
+            id: fresh_id(),
+            group,
+            tab,
+            space_name: space_name.chars().take(200).collect(),
+            tab_name: tab_name.chars().take(200).collect(),
+        }
+    }
+
+    pub fn valid(&self) -> bool {
+        [&self.id, &self.group, &self.tab].iter().all(|id| valid_id(id))
+            && self.space_name.len() <= 800 && self.tab_name.len() <= 800
+    }
+}
+
+fn is_workspace_runtime(script: &str, current: &str, managed: &Path) -> bool {
+    if script == current { return true; }
+    let path = Path::new(script);
+    let Some(parent) = path.parent().filter(|parent| parent.parent() == Some(managed)) else { return false };
+    let version = parent.file_name().and_then(|name| name.to_str()).and_then(|name| name.strip_prefix("release-"));
+    path.file_name().is_some_and(|name| name == "workspace.mjs") &&
+        version.is_some_and(|version| {
+            let parts: Vec<_> = version.split('.').collect();
+            parts.len() == 3 && parts.iter().all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        })
+}
+
+/// Explicit close marks the local viewer before hc sends its normal hangup.
+pub fn request_terminal_close(record: &Value) -> Result<(), std::io::Error> {
+    let Some(argv) = record["argv"].as_array() else { return Ok(()) };
+    let Ok(runtime) = Runtime::load() else { return Ok(()) };
+    let Some(config) = argv.get(2).and_then(Value::as_str).and_then(|text| serde_json::from_str::<Value>(text).ok()) else { return Ok(()) };
+    let managed = crate::mods::app_dir().join("runtime");
+    let script = argv.get(1).and_then(Value::as_str).unwrap_or_default();
+    if !is_workspace_runtime(script, &runtime.workspace, &managed) || config["stateDir"].as_str() != Some(&runtime.state_dir) {
+        return Ok(());
+    }
+    let Some(id) = config["session"]["id"].as_str().filter(|id| valid_id(id)) else { return Ok(()) };
+    let dir = Path::new(&runtime.state_dir).join("close");
+    std::fs::create_dir_all(&dir)?;
+    std::fs::File::create(dir.join(id)).map(|_| ())
+}
+
+pub fn discover(host: Host, password: Option<String>, fingerprint: Option<String>) -> Result<Value, String> {
+    let runtime = Runtime::load()?;
+    let config = host.config(&runtime)?;
+    let input = json!({ "config": config, "credentials": { "password": password, "fingerprint": fingerprint } });
+    let error = || "无法检查远端会话，请重试。".to_owned();
+    let mut child = crate::spawn::detached_command(&runtime.node)
+        .args([&runtime.workspace, "--discover"])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
+        .spawn().map_err(|_| error())?;
+    child.stdin.take().ok_or_else(error)?.write_all(input.to_string().as_bytes()).map_err(|_| error())?;
+    let output = child.wait_with_output().map_err(|_| error())?;
+    if !output.status.success() {
+        return Err(error());
+    }
+    let mut value: Value = serde_json::from_slice(&output.stdout).map_err(|_| error())?;
+    if let Some(rows) = value.get_mut("sessions").and_then(Value::as_array_mut) {
+        rows.retain(|row| serde_json::from_value::<Session>(row.clone()).is_ok_and(|session| session.valid()));
+    }
+    Ok(value)
+}
+
 impl Host {
-    pub fn launch(&self, argv: Option<Vec<String>>, task: Option<&str>) -> Result<Vec<String>, String> {
+    pub fn launch(&self, mut argv: Vec<String>, task: Option<&str>, session: &Session, resume: bool) -> Result<Vec<String>, String> {
         let runtime = Runtime::load()?;
+        let mut config = self.config(&runtime)?;
+        if !argv.is_empty() {
+            argv.extend(task.map(str::trim).filter(|task| !task.is_empty()).map(str::to_owned));
+            argv = crate::remote_shell::launch(argv);
+        }
+        config["argv"] = json!(argv);
+        config["session"] = json!(session);
+        config["resume"] = json!(resume);
+        Ok(vec![runtime.node, runtime.workspace, config.to_string()])
+    }
+
+    fn config(&self, runtime: &Runtime) -> Result<Value, String> {
         if !cfg!(target_os = "macos") ||
             [&runtime.node, &runtime.workspace, &runtime.keychain, &runtime.smb_server, &runtime.state_dir, &self.directory]
                 .iter().any(|path| !Path::new(path).is_absolute())
         {
             return Err("公司内部登录需要有效的 Mac 本机目录和运行配置。".into());
         }
-        let mut remote = argv.unwrap_or_default();
-        if !remote.is_empty() {
-            remote.extend(task.map(str::trim).filter(|task| !task.is_empty()).map(str::to_owned));
-            remote = crate::remote_shell::launch(remote);
-        }
-        let config: Value = json!({
+        Ok(json!({
             "host": self.host, "username": self.username, "port": self.port,
-            "directory": self.directory, "remember": self.remember, "credential": self.credential, "argv": remote,
+            "directory": self.directory, "remember": self.remember, "credential": self.credential,
             "keychain": runtime.keychain, "smbServer": runtime.smb_server, "stateDir": runtime.state_dir,
-        });
-        Ok(vec![runtime.node, runtime.workspace, config.to_string()])
+        }))
     }
 }
 
@@ -194,7 +318,17 @@ mod tests {
     use crate::model::{Model, Space};
 
     #[test]
-    fn removed_company_hosts_only_close_their_own_workspaces() {
+    fn recognizes_an_existing_company_viewer_after_updating_the_app() {
+        let managed = Path::new("/profile/runtime");
+        let current = "/profile/runtime/release-0.1.47/workspace.mjs";
+        assert!(is_workspace_runtime(current, current, managed));
+        assert!(is_workspace_runtime("/profile/runtime/release-0.1.46/workspace.mjs", current, managed));
+        assert!(!is_workspace_runtime("/tmp/release-0.1.46/workspace.mjs", current, managed));
+        assert!(!is_workspace_runtime("/profile/runtime/release-0.1.46/other.mjs", current, managed));
+    }
+
+    #[test]
+    fn removed_company_hosts_only_detach_their_own_workspaces() {
         let space = |id: &str, host: Option<&str>, machine: Option<&str>| Space {
             id: id.to_owned(),
             name: id.to_owned(),

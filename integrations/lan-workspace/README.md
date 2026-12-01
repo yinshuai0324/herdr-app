@@ -31,11 +31,23 @@ account if a compatible version is missing. A lost SSH connection starts a
 retry. Once the SMB tunnel is available, the launcher restores or reuses the
 mount and reattaches to the same remote terminal. If macOS asks Herdr Core
 for access to network volumes, allow it on the remote Mac. On the first
-connection, verify the SSH host fingerprint in the embedded terminal. Herdr then uses the saved password,
-associating it with the verified host key. If you leave the password
+connection, verify the SSH host fingerprint in the host form. Herdr then
+uses the saved password, associating it with the verified host key. If you leave the password
 blank or the host rejects it, enter a password when prompted. With
 “在这台 Mac 上记住 SSH 密码” enabled, a successful password is saved.
 Use “设置 → 主机 → 编辑” to update an existing host's saved password.
+
+Removing a company host detaches its local viewers. Herdr Core on the remote
+Mac keeps its terminals running. Add the host again or save its settings
+after reconnecting to restore the sessions for the original SSH account and
+project directory on the same local Mac. The remote account keeps the
+project identifier, mount credentials and session metadata in private files
+under `~/.local/state/duodian/lan`. A reinstalled app can read them over SSH
+and recreate the original SMB endpoint. The terminal's process and working
+directory stay the same. Explicitly closing a workspace, tab, or terminal ends
+the related remote sessions. Terminals started before the remote registry was
+introduced can still be reopened through their original viewers while those
+viewers are running.
 
 Scripts can select a saved shared host with
 `herdr-app do space.new --machine lan:<host-id>`. The project is taken from

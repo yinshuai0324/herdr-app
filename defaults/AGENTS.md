@@ -619,7 +619,9 @@ The main ones:
   project. The remote mount path ends with the project's directory name.
   New shared terminals run in the remote Herdr Core. The launcher restores
   the SMB connection and reattaches after a network interruption. Removing a
-  shared host closes the workspaces and terminals that belong to that host.
+  company host detaches its viewers. Add the host with the original SSH
+  account and project on the same Mac to restore its remote sessions.
+  Explicitly closing a terminal ends its remote session.
   For a saved SSH machine on macOS, Settings → Hosts can verify and remember
   its password in Keychain. The app uses it when the core requests a login.
   The local project path is fixed by the saved host. `spaces()`

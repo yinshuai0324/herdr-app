@@ -443,6 +443,11 @@ pub enum Request {
     /// The app icon's badge (the Dock on macOS); `None` clears it.
     SetBadge(Option<String>),
     Refresh,
+    RestoreLanSessions {
+        host: String,
+        sessions: Vec<crate::lan_workspace::Session>,
+        reply: async_channel::Sender<Result<(), String>>,
+    },
     /// From `herdr-app do` / `herdr-app status` (control.rs); answer on `reply`.
     Control { cmd: Value, reply: std::sync::mpsc::Sender<Value> },
 }
@@ -1170,6 +1175,40 @@ fn module(inst: Instance, copy: u64) -> HostModule {
             });
             Ok(async move {
                 rx.recv().await.map_err(|_| HostError::new("macOS 钥匙串操作失败。"))?.map_err(HostError::new)?;
+                Ok(HostValue::Null)
+            })
+        })
+        .async_function("probeLanSessions", move |a| {
+            if !lan_workspace || checking() {
+                return Err(HostError::new("远端会话只能在公司内部主机设置中查询。"));
+            }
+            let host = a.get(0).and_then(|value| serde_json::from_value(from_host(value)).ok())
+                .ok_or_else(|| HostError::new("远端主机信息无效。"))?;
+            let optional_text = |index| a.get(index).and_then(|value| match value {
+                HostValue::Str(s) if !s.is_empty() => Some(s.clone()),
+                _ => None,
+            });
+            let (password, fingerprint) = (optional_text(1), optional_text(2));
+            let (tx, rx) = async_channel::bounded(1);
+            std::thread::spawn(move || {
+                let _ = tx.send_blocking(crate::lan_workspace::discover(host, password, fingerprint));
+            });
+            Ok(async move {
+                let value = rx.recv().await.map_err(|_| HostError::new("无法检查远端会话。"))?.map_err(HostError::new)?;
+                Ok(to_host(&value))
+            })
+        })
+        .async_function("restoreLanSessions", move |a| {
+            if !lan_workspace || checking() {
+                return Err(HostError::new("远端会话只能在公司内部主机设置中恢复。"));
+            }
+            let host = a.string(0)?.to_owned();
+            let sessions = serde_json::from_value(from_host(a.value(1)?))
+                .map_err(|_| HostError::new("远端会话记录无效。"))?;
+            let (reply, rx) = async_channel::bounded(1);
+            request(Request::RestoreLanSessions { host, sessions, reply });
+            Ok(async move {
+                rx.recv().await.map_err(|_| HostError::new("无法恢复远端会话。"))?.map_err(HostError::new)?;
                 Ok(HostValue::Null)
             })
         })

@@ -77,7 +77,9 @@ In the Mac LAN workbench, `herdr-app do space.new --machine 'lan:<id>'`
 selects a saved shared-folder SSH host. `herdr-app ls` reports the host ID
 as `lanHost` on an existing workspace. Its wrapped terminals, tabs and
 splits run on the SSH host in the SMB mount. The workspace's folder is
-the project on the local Mac. It is set by the host entry.
+the project on the local Mac. It is set by the host entry. Removing a company
+host detaches its viewers. Add it back with the original SSH account and
+project on the same Mac to restore the remote Herdr Core sessions.
 
 `do` accepts `--key value` arguments (JSON for arrays/objects) or one JSON
 object. Unknown argument names fail and list valid names. Target IDs (`id`,
