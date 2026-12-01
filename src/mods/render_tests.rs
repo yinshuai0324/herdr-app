@@ -224,6 +224,8 @@ fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostMod
     }
     module = module.async_function("feedbackPickImages", |_| Ok(async { Ok(HostValue::Array(vec![])) }));
     module = module.async_function("feedbackWebhook", |_| Ok(async { Ok(HostValue::Bool(true)) }));
+    module = module.function("machineSshPasswordsAvailable", |_| Ok(HostValue::Bool(false)));
+    module = module.async_function("setMachineSshPassword", |_| Ok(async { Ok(HostValue::Null) }));
     module = module.async_function("knownAgents", |_| Ok(async { Ok(HostValue::Array(vec![])) }));
     module = module.async_function("pickFolder", |_| Ok(async { Ok(HostValue::Null) }));
     module = module.async_function("pickFiles", |_| Ok(async { Ok(HostValue::Null) }));
@@ -1342,7 +1344,7 @@ fn settings_sections_and_updates(cx: &mut TestAppContext) {
     cx.update(herdr_shell::init);
     let start = Instant::now();
     let staged = Staged::new();
-    for section in ["look", "alerts", "privacy", "updates"] {
+    for section in ["look", "alerts", "about", "updates"] {
         let mut p = props();
         p["section"] = json!(section);
         describe(cx, &staged, "frame/settings", true, p, updates("current", "current"), None).unwrap();
@@ -1375,13 +1377,33 @@ fn settings_sections_and_updates(cx: &mut TestAppContext) {
         let setup = asked.then_some("this.asked = Date.now();");
         let tree = describe(cx, &staged, "frame/settings", true, p, u, setup).unwrap();
         let succeeded = !checking && checked.is_some();
-        assert_eq!(tree.contains("Up to date"), succeeded, "success requires a completed, successful check: {tree}");
+        assert_eq!(tree.contains("已是最新版本"), succeeded, "success requires a completed, successful check: {tree}");
         if !checking && checked.is_none() {
             assert!(tree.contains("check-app") && tree.contains("check-core"), "failed checks must remain retryable: {tree}");
         }
-        assert!(tree.contains(if checking { "Checking" } else if succeeded { "Up to date" } else { "Check your connection" }), "check status missing: {tree}");
+        assert!(tree.contains(if checking { "正在检查" } else if succeeded { "已是最新版本" } else { "请检查网络连接" }), "check status missing: {tree}");
     }
     eprintln!("27 settings cases, each twice: {:?}", start.elapsed());
+}
+
+#[gpui::test]
+fn settings_about_shows_the_product_and_removes_the_privacy_entry(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let mut update = updates("current", "current");
+    update["app"]["channel"] = json!("duodian");
+    let mut p = props();
+    p["section"] = json!("about");
+    let about = describe(cx, &staged, "frame/settings", true, p.clone(), update.clone(), None).unwrap();
+    for text in ["st-s-about", "多点终端", "版本 0.1.0", "基于 Herdr", "公司内部登录", "接回仍在运行"] {
+        assert!(about.contains(text), "missing {text}: {about}");
+    }
+    assert!(!about.contains("st-s-privacy"), "{about}");
+
+    p["section"] = json!("updates");
+    let page = describe(cx, &staged, "frame/settings", true, p, update, None).unwrap();
+    assert!(page.contains("st-check-app") && page.contains("st-whats-new"), "{page}");
+    assert!(!page.contains("多点终端从自己的发布通道检查更新"), "{page}");
 }
 
 #[gpui::test]
@@ -1513,7 +1535,7 @@ fn direct_feedback_keeps_receiver_configuration_out_of_settings(cx: &mut TestApp
     }
 
     let mut p = props();
-    p["section"] = json!("privacy");
+    p["section"] = json!("about");
     let settings = describe(cx, &staged, "frame/settings", true, p, update.clone(), None).unwrap();
     assert!(!settings.contains("反馈接收设置") && !settings.contains("st-feedback-receiver"), "{settings}");
 

@@ -2,7 +2,7 @@
 
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, InputState, Input, Popup } from "gpui-base";
-import { hc, run, theme, themes, fonts, updates, telemetry, settings, layouts, shared, setShared, appHome, readTextFile, writeTextFile, playSound, props, closeOverlay, openOverlay, notify, window, machineSshPasswordsAvailable, setMachineSshPassword } from "herdr";
+import { hc, run, theme, themes, fonts, updates, settings, layouts, shared, setShared, appHome, readTextFile, writeTextFile, playSound, props, closeOverlay, openOverlay, notify, window, machineSshPasswordsAvailable, setMachineSshPassword } from "herdr";
 
 const I = (name) => `frame/settings/${name}.svg`;
 const SSH_PASSWORDS = "ssh-machine.passwords";
@@ -13,7 +13,7 @@ const SECTIONS = [
   { id: "machines", title: "主机", icon: "server" },
   { id: "alerts", title: "提醒", icon: "bell" },
   { id: "updates", title: "更新", icon: "refresh" },
-  { id: "privacy", title: "隐私", icon: "shield" },
+  { id: "about", title: "关于", icon: "about" },
 ];
 
 const LOOKS = { main: "亮色", terminals: "深色", win98: "Windows98" };
@@ -56,7 +56,6 @@ export default class Settings extends View {
     this.raw = null;
     this.previews = {}; // layout name -> its "preview" picture
     this.previewsOf = "";
-    this.showData = false;
     this.machineList = null;
     this.machineLoading = false;
     this.machineError = null;
@@ -895,75 +894,20 @@ export default class Settings extends View {
         .when(Boolean(app[1]), (el) => el.child(app[1]))))
       .child(div().h(18))
       .child(this.heading(t, "herdr-core"))
-      .child(this.row(t, `herdr-core ${c.version ?? ""}`, core[0], core[1] ?? div()))
-      .when(u.app.channel === "duodian", el => el.child(div().pt(12).text_size(12.5).line_height("18px").text_color(t.dim)
-        .child("多点终端从自己的发布通道检查更新。")));
+      .child(this.row(t, `herdr-core ${c.version ?? ""}`, core[0], core[1] ?? div()));
   }
 
 
-  // Privacy --------------------------------------------------------------
-
-  // A report as it goes out, one line per line of JSON.
-  report(t, id, title, about, report) {
-    const lines = JSON.stringify(report, null, 2).split("\n");
-    return v_flex()
-      .w_full()
-      .pt(14)
-      .gap(4)
-      .child(div().text_size(13.5).text_color(t.foreground).child(title))
-      .when(Boolean(about), (el) => el.child(div().text_size(12.5).text_color(t.dim).child(about)))
-      .child(
-        v_flex()
-          .id(id)
-          .mt(4)
-          .w_full()
-          .p(10)
-          .rounded(8)
-          .border_1()
-          .border_color(t.border)
-          .bg(t.background)
-          .children(lines.map((l) => div().font_family(DEFAULT_FONT).text_size(12).line_height("17px").text_color(t.muted).whitespace_nowrap().child(l || " "))),
-      );
-  }
-
-  privacy(t) {
-    const s = telemetry();
-    const on = s ? s.setting : this.person.telemetry !== false;
-    const at = (secs) => new Date(secs * 1000).toLocaleString("zh-CN");
-    const why = s?.off_because ? `已暂停：${s.off_because} 已在 多点终端的启动环境中设定。` : null;
-    const body = v_flex()
-      .w_full()
-      .child(this.heading(t, "使用数据"))
-      .child(
-        this.row(
-          t,
-          "分享匿名使用数据",
-          why ?? "每天统计一次所用的代理、功能、工作区和标签页数量、系统与多点终端版本。终端内容及文件、文件夹和项目名称不会被采集。",
-          this.toggle(t, "st-telemetry", on, (_e, cx) =>
-            this.change((p) => {
-              if (on) p.telemetry = false;
-              else delete p.telemetry;
-            }, cx),
-          ),
-        ),
-      )
-      .child(
-        this.row(
-          t,
-          "发送的数据",
-          s && !s.sends ? "此源码构建版不发送使用数据。下方可查看正式版会发送的内容。" : "这里显示将从这台电脑发送的原始内容。",
-          this.button(t, "st-telemetry-show", this.showData ? "收起" : "展开", (_e, cx) => {
-            this.showData = !this.showData;
-            cx.notify();
-          }),
-        ),
-      );
-    if (!this.showData) return body;
-    if (!s?.enabled) return body.child(div().pt(14).text_size(13).text_color(t.dim).child("关闭后将停止采集和发送。"));
-    return body
-      .children(s.queued.map((r, i) => this.report(t, `st-tq-${i}`, `等待发送：${r.day}`, "将按当前内容发送。", r)))
-      .when(Boolean(s.draft), (el) => el.child(this.report(t, "st-td", "今日统计", "这份草稿会持续更新，在当天结束时（UTC）发送一次。", s.draft)))
-      .when(Boolean(s.last_sent), (el) => el.child(this.report(t, "st-tl", `最近发送：${s.last_sent.report.day}`, `发送于 ${at(s.last_sent.at)}.`, s.last_sent.report)));
+  about(t, version) {
+    const paragraph = (text) => div().text_size(13.5).line_height("21px").text_color(t.muted).child(text);
+    return v_flex().id("st-about").w_full().max_w(530).gap(14)
+      .child(h_flex().items_center().gap(14).pb(4)
+        .child(image("mods/workspace-chrome/duodian-logo.svg").size(44).flex_none())
+        .child(v_flex().gap(4)
+          .child(div().text_size(22).font_semibold().text_color(t.foreground).child("多点终端"))
+          .child(div().text_size(12.5).text_color(t.dim).child(`版本 ${version}`))))
+      .child(paragraph("基于 Herdr 构建的远程开发终端。你可以在一个窗口里管理本机和 SSH 工作区，运行 Claude Code、Codex 等命令行工具。"))
+      .child(paragraph("通过「公司内部登录」，远端可以访问你在 Mac 上选定的项目目录。网络恢复后，应用会重新连接并接回仍在运行的远端会话。"));
   }
 
   // ----------------------------------------------------------------------
@@ -1066,8 +1010,8 @@ export default class Settings extends View {
                         ? this.machines(t)
                       : this.section === "alerts"
                         ? this.alerts(t)
-                        : this.section === "privacy"
-                          ? this.privacy(t)
+                        : this.section === "about"
+                          ? this.about(t, u.app.version)
                           : this.updates(t),
                   ),
               ),
