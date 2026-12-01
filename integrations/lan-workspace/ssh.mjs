@@ -65,6 +65,7 @@ function digest(value) {
 }
 
 async function question(prompt, signal, echo = true) {
+  const raw = input.isRaw
   const muted = new Writable({ write(_chunk, _encoding, callback) { callback() } })
   const editor = createInterface({ input, output: echo ? output : muted, terminal: true })
   const interrupt = new AbortController()
@@ -75,7 +76,8 @@ async function question(prompt, signal, echo = true) {
     return await editor.question(echo ? prompt : '', { signal: AbortSignal.any([signal, interrupt.signal]) })
   } finally {
     editor.close()
-    input.pause()
+    input.setRawMode(raw)
+    input.resume()
     if (!echo) output.write('\n')
   }
 }
@@ -89,16 +91,13 @@ async function readPin(file) {
   }
 }
 
-async function verifyHost(stateDir, target, rawKey, signal) {
+async function verifyHost(stateDir, target, rawKey, ask) {
   const fingerprint = 'SHA256:' + createHash('sha256').update(rawKey).digest('base64').replace(/=+$/, '')
   await mkdir(stateDir, { recursive: true, mode: 0o700 })
   const file = join(stateDir, target.key + '.json')
   const stored = await readPin(file)
   if (!stored) {
-    const answer = await question(
-      `首次连接 ${target.host}:${target.port}\nSSH 指纹 ${fingerprint}\n确认是你的远端主机后输入 yes：`,
-      signal
-    )
+    const answer = await ask(`首次连接 ${target.host}:${target.port}\nSSH 指纹 ${fingerprint}\n确认是你的远端主机后输入 yes：`)
     if (answer.trim() !== 'yes') throw new Error('已取消 SSH 主机验证。')
     try {
       await writeFile(file, JSON.stringify({ fingerprint }), { flag: 'wx', mode: 0o600 })
@@ -139,7 +138,7 @@ async function formPassword(binary, identity) {
   return null
 }
 
-export function connectSsh(config, target, parentSignal) {
+export function connectSsh(config, target, parentSignal, onPrompt) {
   const client = new Client()
   const lifetime = new AbortController()
   const signal = AbortSignal.any([parentSignal, lifetime.signal])
@@ -153,6 +152,14 @@ export function connectSsh(config, target, parentSignal) {
   let directTries = 0
   let keyboardTries = 0
   let failure
+  const ask = async (prompt, echo = true) => {
+    onPrompt(true)
+    try {
+      return await question(prompt, signal, echo)
+    } finally {
+      onPrompt(false)
+    }
+  }
 
   const fail = (error, done) => {
     failure ??= error
@@ -166,9 +173,10 @@ export function connectSsh(config, target, parentSignal) {
     if (triedSaved && saved !== null) {
       if (!savedFromForm) await keychain(config.keychain, 'forget', verified.identity).catch(() => {})
       saved = null
+      onPrompt(true)
       output.write('已保存的 SSH 密码未通过验证，请重新输入。\n')
     }
-    const typed = await question(`${target.username}@${target.host} 的 SSH 密码：`, signal, false)
+    const typed = await ask(`${target.username}@${target.host} 的 SSH 密码：`, false)
     if (!typed) throw new Error('未输入 SSH 密码。')
     attemptPassword = typed
     return typed
@@ -193,7 +201,11 @@ export function connectSsh(config, target, parentSignal) {
               password: attemptPassword ?? saved, fingerprint: verified.fingerprint,
             }))
           : keychain(config.keychain, 'save', verified.identity, attemptPassword)
-        await write.catch((error) => output.write(error.message + '\n'))
+        await write.catch(error => {
+          onPrompt(true)
+          output.write(error.message + '\r\n')
+          onPrompt(false)
+        })
       }
       attemptPassword = null
       saved = null
@@ -213,7 +225,7 @@ export function connectSsh(config, target, parentSignal) {
       keepaliveInterval: 15_000,
       keepaliveCountMax: 2,
       hostVerifier(rawKey, accept) {
-        verifyHost(config.stateDir, target, rawKey, signal).then(async (pin) => {
+        verifyHost(config.stateDir, target, rawKey, ask).then(async (pin) => {
           if (verified === undefined) {
             verified = pin
             if (formIdentity && config.remember) {
@@ -251,7 +263,7 @@ export function connectSsh(config, target, parentSignal) {
                   answers.push(await passwordPrompt())
                 } else {
                   const text = String(prompt).replace(/[\x00-\x1f\x7f-\x9f]/g, '').slice(0, 160)
-                  answers.push(await question(text + ' ', signal, echo))
+                  answers.push(await ask(text + ' ', echo))
                 }
               }
               done(answers)

@@ -2228,6 +2228,9 @@ impl AppWindow {
             self.model.spaces.retain(|s| s.machine.as_deref().is_none_or(|m| states.contains_key(m)));
             changed |= before != self.model.spaces.len();
         }
+        if !listing {
+            changed |= self.close_removed_lan_workspaces(cx);
+        }
         if !listing || changed || shown(&self.documents) != was {
             self.publish(cx);
             cx.notify();
@@ -3007,6 +3010,19 @@ impl AppWindow {
         let legacy = |address: &str| legacy_terminal_core(address, &self.core.hello, &self.documents);
         let doomed = kill_targets(addresses, &self.model, &self.live, legacy);
         self.kill(doomed, cx);
+    }
+
+    fn close_removed_lan_workspaces(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.draining || !self.documents.get("").is_some_and(|slot| slot.available) {
+            return false;
+        }
+        let removed = crate::lan_workspace::removed_workspaces(&self.model);
+        if removed.is_empty() {
+            return false;
+        }
+        let addresses = removed.iter().flat_map(|id| self.model.remove_space(id)).collect();
+        self.close_terminals(addresses, cx);
+        true
     }
 
     fn kill(&mut self, addresses: Vec<String>, cx: &mut Context<Self>) {
@@ -4240,7 +4256,14 @@ impl AppWindow {
             Request::CloseOverlay { id } => self.close_overlay(&id, window, cx),
             Request::SetWindowTitle(title) => window.set_window_title(title.as_deref().unwrap_or(crate::PRODUCT_NAME)),
             Request::SetBadge(text) => crate::badge::set(text.as_deref()),
-            Request::Refresh => self.refresh_mods(cx),
+            Request::Refresh => {
+                if self.close_removed_lan_workspaces(cx) {
+                    self.sync(window, cx);
+                    self.flush_documents(false, window, cx);
+                } else {
+                    self.refresh_mods(cx);
+                }
+            }
             Request::Control { cmd, reply } => {
                 let _ = reply.send(self.control(cmd, window, cx));
             }

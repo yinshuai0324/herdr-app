@@ -3,6 +3,7 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::io::Write;
 use std::path::Path;
 use std::process::Stdio;
@@ -140,6 +141,21 @@ pub fn has_hosts() -> bool {
     !hosts().is_empty()
 }
 
+pub fn removed_workspaces(model: &crate::model::Model) -> Vec<String> {
+    missing_workspaces(model, crate::mods::shared(HOSTS).as_ref())
+}
+
+fn missing_workspaces(model: &crate::model::Model, saved: Option<&Value>) -> Vec<String> {
+    let Some(Value::Array(rows)) = saved else { return Vec::new() };
+    let Some(ids) = rows.iter().map(|row| row["id"].as_str().filter(|id| !id.is_empty())).collect::<Option<HashSet<_>>>() else {
+        return Vec::new();
+    };
+    model.spaces.iter()
+        .filter(|space| space.lan_host().is_some_and(|id| !ids.contains(id)))
+        .map(|space| space.id.clone())
+        .collect()
+}
+
 pub fn host(id: &str) -> Result<Host, String> {
     hosts().into_iter().find(|host| host.id == id)
         .ok_or_else(|| "找不到该公司内部主机。".into())
@@ -165,5 +181,34 @@ impl Host {
             "keychain": runtime.keychain, "smbServer": runtime.smb_server, "stateDir": runtime.state_dir,
         });
         Ok(vec![runtime.node, runtime.workspace, config.to_string()])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Model, Space};
+
+    #[test]
+    fn removed_company_hosts_only_close_their_own_workspaces() {
+        let space = |id: &str, host: Option<&str>, machine: Option<&str>| Space {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            folder: "/project".into(),
+            machine: machine.map(str::to_owned),
+            tabs: Vec::new(),
+            active: None,
+            rest: host.map(|id| [("lanHost".to_owned(), json!(id))].into_iter().collect()).unwrap_or_default(),
+        };
+        let mut model = Model::default();
+        model.spaces = vec![
+            space("local", None, None), space("regular-ssh", Some("removed"), Some("remote")),
+            space("same-host-first", Some("removed"), None), space("same-host-second", Some("removed"), None),
+            space("other-host", Some("kept"), None),
+        ];
+        assert_eq!(missing_workspaces(&model, Some(&json!([{"id":"kept"}]))), ["same-host-first", "same-host-second"]);
+        assert_eq!(missing_workspaces(&model, Some(&json!([]))), ["same-host-first", "same-host-second", "other-host"]);
+        assert!(missing_workspaces(&model, None).is_empty());
+        assert!(missing_workspaces(&model, Some(&json!([{"name":"damaged"}]))).is_empty());
     }
 }

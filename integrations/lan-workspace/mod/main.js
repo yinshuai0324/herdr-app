@@ -241,6 +241,7 @@ export default class LanWorkspace extends View {
     if (this.action === "remove") {
       return root.child(div().text_size(16).font_semibold().child("移除公司内部主机？"))
         .child(div().text_size(12).text_color(t.muted).child(this.entry.name))
+        .child(div().text_size(12).text_color(t.muted).child("此主机的工作区和终端会话也会关闭。"))
         .when(Boolean(this.error), el => el.child(div().text_size(12).text_color(t.blocked).child(this.error)))
         .child(h_flex().justify_end().gap(8)
           .child(button("lan-cancel", "取消", false, () => this.close()))

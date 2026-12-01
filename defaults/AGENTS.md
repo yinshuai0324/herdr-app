@@ -617,7 +617,8 @@ The main ones:
   Its embedded terminals, tabs and splits open over SSH in the saved SMB
   project. The remote mount path ends with the project's directory name.
   New shared terminals run in the remote Herdr Core. The launcher restores
-  the SMB connection and reattaches after a network interruption.
+  the SMB connection and reattaches after a network interruption. Removing a
+  shared host closes the workspaces and terminals that belong to that host.
   The local project path is fixed by the saved host. `spaces()`
   identifies this kind of workspace with `lanHost`.
 - Tabs: `tab.new {name?, space?, folder?, argv?, task?, focus?}` (argv: an
