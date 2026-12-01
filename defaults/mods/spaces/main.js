@@ -189,7 +189,7 @@ export default class Spaces extends View {
   }
 
   refreshLegacyLan(cx) {
-    if (window().platform !== "macos" || this.lookingAtLegacyLan) return;
+    if (window()?.platform !== "macos" || this.lookingAtLegacyLan) return;
     const hosts = shared("lan-workspace.hosts");
     const saved = new Set(Array.isArray(hosts) ? hosts.map(host => host.id) : []);
     const scoped = new Set(saved.size ? spaces().filter(space => saved.has(space.lanHost)).map(space => space.id) : []);
