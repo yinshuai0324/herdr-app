@@ -1218,7 +1218,13 @@ fn company_host_dot_requires_a_live_connected_terminal(cx: &mut TestAppContext) 
     cx.update(herdr_shell::init);
     let staged = Staged::new();
     for sidebar in [120, 260] {
-        for (state, signal, connected) in [("live", "1", true), ("live", "", false), ("finished", "1", false)] {
+        for (state, signal, legacy, connected) in [
+            ("live", "1", false, true),
+            ("live", "", false, false),
+            ("finished", "1", false, false),
+            ("live", "", true, true),
+            ("finished", "", true, false),
+        ] {
             let mut values = fixture(false, props(), updates("current", "current"));
             values.insert("layout".into(), json!({"id":"sidebar", "size":{"px":sidebar}}));
             values.insert("shared".into(), json!({
@@ -1228,10 +1234,11 @@ fn company_host_dot_requires_a_live_connected_terminal(cx: &mut TestAppContext) 
                 {"id":"office-space","lanHost":"office","name":"终端 1","folder":"/fixture/project","tabs":[]}
             ]));
             values.insert("terminals".into(), json!([
-                {"address":"t1","state":state,"labels":{"herdr.space":"office-space","duodian.lan.connected":signal}}
+                {"address":"t1","pid":1234,"state":state,"labels":{"herdr.space":"office-space","duodian.lan.connected":signal}}
             ]));
             let expected_color = values["theme"][if connected { "ansi2" } else { "dim" }].as_str().unwrap().to_owned();
-            let tree = describe_with_values(cx, &staged, "mods/spaces", values, None).unwrap();
+            let setup = legacy.then_some("this.legacyLanOnline.add('t1:1234');");
+            let tree = describe_with_values(cx, &staged, "mods/spaces", values, setup).unwrap();
             let dot = tree.lines().find(|line| line.contains("machine-state-lan:office"))
                 .expect("company host should have a status dot");
             assert!(dot.contains(&expected_color), "{dot}");

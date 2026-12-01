@@ -5,7 +5,8 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
-import { spaces, machines, panes, terminals, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, window, layout } from "herdr";
+import { spaces, machines, panes, terminals, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, window, layout, appHome } from "herdr";
+import { connectedLegacyLanViewers, legacyLanViewers } from "./legacy-lan.js";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -105,6 +106,8 @@ export default class Spaces extends View {
     this.scroll = ScrollHandle.new(); // the list's position: the active space is brought into view through it
     this.activeAt = -1; // the active space's place among the list's children (headers and rows), -1 when not drawn
     this.machines = [];
+    this.legacyLanOnline = new Set();
+    this.lookingAtLegacyLan = false;
     try {
       this.reconnecting = JSON.parse(localStorage.getItem("machines.reconnecting") ?? "{}");
       if (!this.reconnecting || typeof this.reconnecting !== "object" || Array.isArray(this.reconnecting)) this.reconnecting = {};
@@ -112,7 +115,9 @@ export default class Spaces extends View {
     } catch { this.reconnecting = {}; }
     try { this.folded = new Set(JSON.parse(localStorage.getItem("machines.folded") ?? "[]")); } catch { this.folded = new Set(); }
     this.refreshMachines(cx);
+    this.refreshLegacyLan(cx);
     cx.timer.every(15000, cx => this.refreshMachines(cx));
+    cx.timer.every(2000, cx => this.refreshLegacyLan(cx));
     // Refresh only when the refs could have changed (see `due`).
     cx.timer.every(250, (cx) => this.checkNew(cx));
   }
@@ -180,6 +185,35 @@ export default class Spaces extends View {
     cx.spawn(async cx => {
       try { const r = await hc(["machine", "ls", "--json"]); if (r.code === 0) this.machines = (JSON.parse(r.stdout).machines ?? []).filter((m) => !m.temporary); } catch {}
       cx.notify();
+    });
+  }
+
+  refreshLegacyLan(cx) {
+    if (window().platform !== "macos" || this.lookingAtLegacyLan) return;
+    const hosts = shared("lan-workspace.hosts");
+    const saved = new Set(Array.isArray(hosts) ? hosts.map(host => host.id) : []);
+    const scoped = new Set(saved.size ? spaces().filter(space => saved.has(space.lanHost)).map(space => space.id) : []);
+    const viewers = scoped.size ? legacyLanViewers(terminals(), scoped, appHome()) : [];
+    if (!viewers.length) {
+      if (this.legacyLanOnline.size) {
+        this.legacyLanOnline.clear();
+        cx.notify();
+      }
+      return;
+    }
+    this.lookingAtLegacyLan = true;
+    cx.spawn(async cx => {
+      let connected = new Set();
+      try {
+        const ids = viewers.map(view => view.pid).join(",");
+        const result = await exec("/usr/sbin/lsof", ["-b", "-nP", "-a", "-p", ids, "-iTCP", "-sTCP:ESTABLISHED", "-Fpn"], { timeout: 1200 });
+        if (result.code === 0) connected = connectedLegacyLanViewers(viewers, result.stdout);
+      } catch {} finally {
+        this.lookingAtLegacyLan = false;
+      }
+      const changed = connected.size !== this.legacyLanOnline.size || [...connected].some(key => !this.legacyLanOnline.has(key));
+      this.legacyLanOnline = connected;
+      if (changed) cx.notify();
     });
   }
 
@@ -370,8 +404,10 @@ export default class Spaces extends View {
     const sharedHosts = new Map(Array.isArray(saved) ? saved.map(host => [`lan:${host.id}`, host]) : []);
     const group = (w) => w.lanHost && sharedHosts.has(spaceGroup(w)) ? spaceGroup(w) : w.machine ?? null;
     const onlineSpaces = new Set(sharedHosts.size ? terminals()
-      .filter(t => t.state === "live" && t.labels?.["duodian.lan.connected"] === "1")
-      .map(t => t.labels["herdr.space"]) : []);
+      .filter(t => t.state === "live" && (
+        t.labels?.["duodian.lan.connected"] === "1" || this.legacyLanOnline.has(`${t.address}:${t.pid}`)
+      ))
+      .map(t => t.labels?.["herdr.space"]) : []);
     // Where the active space's row lands among the children this returns: the list scrolls by its direct
     // children, and machine headers, login notes and loading rows count too.
     this.activeAt = -1;
