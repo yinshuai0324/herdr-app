@@ -1,9 +1,10 @@
 import { realpath, stat } from 'node:fs/promises'
 import { isAbsolute } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { setTimeout as delay } from 'node:timers/promises'
 import { LanSmbMount } from './lan-smb-mount.mjs'
-import { workspaceTerminalCommand } from './shell.mjs'
-import { connectSsh, endpoint } from './ssh.mjs'
+import { RemoteHcTerminal } from './remote-hc.mjs'
+import { connectSsh, endpoint, runRemote } from './ssh.mjs'
 
 const input = process.stdin
 const output = process.stdout
@@ -17,40 +18,13 @@ async function projectDirectory(path) {
   return directory
 }
 
-function runRemote(client, command) {
-  return new Promise((resolve, reject) => {
-    let stream
-    let stdout = ''
-    const timeout = setTimeout(() => {
-      stream?.destroy()
-      reject(new Error('远端检查超时。'))
-    }, 10_000)
-    const failed = (error) => {
-      clearTimeout(timeout)
-      reject(error)
-    }
-    client.exec(command, (error, channel) => {
-      if (error) return failed(error)
-      stream = channel
-      channel.on('data', (chunk) => { stdout = (stdout + chunk).slice(-2048) })
-      channel.stderr.resume()
-      channel.on('error', failed)
-      channel.once('close', (code) => {
-        clearTimeout(timeout)
-        resolve({ code, stdout: stdout.trim() })
-      })
-      channel.end()
-    })
-  })
-}
-
 function terminalSize() {
   return { cols: output.columns || 80, rows: output.rows || 24, term: 'xterm-256color' }
 }
 
-function openTerminal(client, shellDirectory, argv, signal) {
+function openTerminal(client, command, signal) {
   return new Promise((resolve, reject) => {
-    const command = workspaceTerminalCommand(shellDirectory, argv)
+    signal.throwIfAborted()
     client.exec(command, { pty: terminalSize() }, (error, channel) => {
       if (error) return reject(error)
       if (signal.aborted) {
@@ -63,30 +37,39 @@ function openTerminal(client, shellDirectory, argv, signal) {
       }
       const stop = () => channel.destroy()
       const raw = input.isRaw
-      const cleanup = () => {
+      let settled = false
+      const finish = error => {
+        if (settled) return
+        settled = true
         signal.removeEventListener('abort', stop)
         output.off('resize', resize)
         input.unpipe(channel)
         input.setRawMode(raw)
         input.pause()
+        if (signal.aborted) reject(signal.reason)
+        else if (error) reject(error)
+        else resolve()
       }
       signal.addEventListener('abort', stop, { once: true })
       output.on('resize', resize)
       input.setRawMode(true)
       channel.pipe(output, { end: false })
       channel.stderr.pipe(process.stderr, { end: false })
-      channel.on('error', (streamError) => {
-        cleanup()
-        reject(streamError)
-      })
-      channel.once('close', (code) => {
-        cleanup()
-        if (signal.aborted) reject(signal.reason)
-        else resolve(Number.isInteger(code) ? code : 0)
-      })
+      channel.on('error', finish)
+      channel.once('close', () => finish())
       input.pipe(channel)
     })
   })
+}
+
+function connectionError(error) {
+  return ['client-socket', 'client-timeout'].includes(error?.level) ||
+    ['ECONNRESET', 'ECONNREFUSED', 'ENOTCONN', 'EHOSTUNREACH', 'ENETUNREACH', 'ETIMEDOUT'].includes(error?.code) ||
+    ['SSH 连接已关闭。', 'Not connected'].includes(error?.message)
+}
+
+function announce(message) {
+  output.write(String(message).replace(/[\x00-\x1f\x7f]/g, '') + '\r\n')
 }
 
 export async function runWorkspace(config) {
@@ -96,35 +79,70 @@ export async function runWorkspace(config) {
   const controller = new AbortController()
   const signal = controller.signal
   const cancel = () => controller.abort(new Error('连接已取消。'))
-  const stopOnHangup = () => controller.abort(new Error('SSH 连接已断开。'))
   const directory = await projectDirectory(config.directory)
   const target = endpoint(config)
+  const mount = new LanSmbMount(directory, config.smbServer)
+  const terminal = new RemoteHcTerminal()
+  let reconnecting = false
+  let backoff = 1000
   for (const name of ['SIGHUP', 'SIGTERM', 'SIGINT']) process.once(name, cancel)
-  let client
-  let mount
   try {
-    output.write(`连接 ${target.username}@${target.host}…\n`)
-    client = await connectSsh(config, target, signal)
-    client.once('close', stopOnHangup)
-    const remotePlatform = await runRemote(client, '/usr/bin/uname -s')
-    if (remotePlatform.code !== 0 || remotePlatform.stdout.split('\n').at(-1) !== 'Darwin') {
-      throw new Error('共享目录工作区目前需要远端 Mac。')
+    while (!signal.aborted) {
+      const transport = new AbortController()
+      const attempt = AbortSignal.any([signal, transport.signal])
+      const lost = () => transport.abort(new Error('SSH 连接已断开。'))
+      let client
+      let finished = false
+      try {
+        announce(reconnecting ? `正在重连 ${target.username}@${target.host}…` : `连接 ${target.username}@${target.host}…`)
+        client = await connectSsh(config, target, attempt)
+        client.once('close', lost)
+        const platform = await runRemote(client, '/usr/bin/uname -sm', { signal: attempt })
+        const [os, architecture] = platform.stdout.split('\n').at(-1).split(/\s+/)
+        if (platform.code !== 0 || os !== 'Darwin') throw new Error('共享目录工作区目前需要远端 Mac。')
+
+        await mount.connect(client, attempt, error => transport.abort(error))
+        const record = await terminal.open(client, architecture, mount.path, config.argv, attempt, announce)
+        if (record.state === 'finished') {
+          finished = true
+          announce('远端终端已结束。')
+          return record.exit_code ?? 0
+        }
+        announce(reconnecting ? '共享目录已恢复，正在接回原来的远端终端。' : '共享目录已挂载，正在打开远端终端。')
+        backoff = 1000
+        await openTerminal(client, terminal.attachCommand(), attempt)
+        const last = await terminal.get(client, attempt)
+        if (last?.state !== 'live') {
+          finished = true
+          return last?.exit_code ?? 0
+        }
+      } catch (error) {
+        if (signal.aborted) return 130
+        const retry = error?.code !== 'HC_TERMINAL_MISSING' && (
+          transport.signal.aborted || connectionError(error) || (client && terminal.address)
+        )
+        if (!retry) {
+          finished = true
+          throw error
+        }
+        announce(error?.message ?? '连接暂不可用。')
+      } finally {
+        if (client && !transport.signal.aborted && (finished || signal.aborted)) {
+          await terminal.remove(client, signal.aborted).catch(() => {})
+          await mount.unmount(client).catch(() => {})
+        }
+        mount.disconnect()
+        if (client) client.off('close', lost)
+        client?.end()
+      }
+      reconnecting = true
+      announce('等待网络恢复…')
+      await delay(backoff, undefined, { signal }).catch(error => { if (!signal.aborted) throw error })
+      backoff = Math.min(15_000, backoff * 2)
     }
-    output.write('挂载本机项目…\n')
-    mount = new LanSmbMount(
-      client,
-      (command) => runRemote(client, command),
-      () => controller.abort(new Error('SMB 挂载已断开。')),
-      config.smbServer
-    )
-    await mount.open(directory)
-    signal.throwIfAborted()
-    output.write('共享目录已挂载。现在可运行远端已有的 CLI。\n')
-    return await openTerminal(client, mount.shellDirectory, config.argv, signal)
+    return 130
   } finally {
-    client?.off('close', stopOnHangup)
-    await mount?.close()
-    client?.end()
+    mount.close()
     for (const name of ['SIGHUP', 'SIGTERM', 'SIGINT']) process.off(name, cancel)
   }
 }

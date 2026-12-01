@@ -62,7 +62,7 @@ impl Config {
         for file in [
             "duodian-launch.zsh", "lan-mod/main.js", "lan-mod/mod.json",
             "lan-runtime/workspace.mjs", "lan-runtime/ssh.mjs", "lan-runtime/shell.mjs",
-            "lan-runtime/lan-smb-mount.mjs", "lan-runtime/build-smb-server.mjs",
+            "lan-runtime/lan-smb-mount.mjs", "lan-runtime/remote-hc.mjs", "lan-runtime/build-smb-server.mjs",
             "lan-runtime/keychain", "lan-runtime/herdr-lan-smb", "lan-runtime/node_modules/ssh2/package.json",
         ] {
             if !resources.join(file).is_file() {

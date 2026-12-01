@@ -10,6 +10,45 @@ import { Client } from 'ssh2'
 const input = process.stdin
 const output = process.stdout
 
+export function runRemote(client, command, { signal, stdin, timeout = 10_000 } = {}) {
+  return new Promise((resolve, reject) => {
+    signal?.throwIfAborted()
+    let stream
+    let finished = false
+    let stdout = ''
+    let stderr = ''
+    const finish = (error, code) => {
+      if (finished) return
+      finished = true
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', abort)
+      if (error) {
+        stream?.destroy()
+        reject(error)
+      } else {
+        resolve({ code, stdout: stdout.trim(), stderr: stderr.trim() })
+      }
+    }
+    const abort = () => finish(signal.reason)
+    const timer = setTimeout(() => finish(new Error('远端命令执行超时。')), timeout)
+    signal?.addEventListener('abort', abort, { once: true })
+    try {
+      client.exec(command, (error, channel) => {
+        if (finished) return channel?.destroy()
+        if (error) return finish(error)
+        stream = channel
+        channel.setEncoding('utf8').on('data', chunk => { stdout = (stdout + chunk).slice(-65536) })
+        channel.stderr.setEncoding('utf8').on('data', chunk => { stderr = (stderr + chunk).slice(-4096) })
+        channel.on('error', finish)
+        channel.once('close', code => finish(null, code))
+        channel.end(stdin)
+      })
+    } catch (error) {
+      finish(error)
+    }
+  })
+}
+
 export function endpoint(config) {
   const host = config.host?.trim()
   const username = config.username?.trim()
@@ -161,6 +200,7 @@ export function connectSsh(config, target, parentSignal) {
       if (signal.aborted) {
         reject(signal.reason)
       } else {
+        signal.removeEventListener('abort', stop)
         resolve(client)
       }
     })

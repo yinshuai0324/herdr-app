@@ -5,139 +5,115 @@ import { basename } from 'node:path'
 import { createInterface } from 'node:readline'
 import { quoteShell } from './shell.mjs'
 import { buildSmbServer } from './build-smb-server.mjs'
+import { runRemote } from './ssh.mjs'
 
 const loopback = '127.0.0.1'
-const mountPath = '/private/tmp/herdr-smb.XXXXXXXXXX'
 
-function reason(code, message) {
-  return Object.assign(new Error(message), { name: 'LanWorkspacePrerequisiteError', reason: code })
+function privateRoot(root, path) {
+  return `root=${quoteShell(root)}
+path=${quoteShell(path)}
+test -d "$root" && test ! -L "$root" &&
+  test "$(/usr/bin/stat -f '%u:%Lp' "$root")" = "$(/usr/bin/id -u):700" || exit 49
+test ! -L "$path" || exit 49`
 }
 
-function mountScript(port, username, projectName) {
-  return `set -eu
-umask 077
-test -x /sbin/mount_smbfs || exit 48
-root=$(/usr/bin/mktemp -d ${mountPath})
-path="$root"/${quoteShell(projectName)}
-mounted=0
-cleanup() {
-  if [ "$mounted" -eq 1 ]; then
-    /sbin/umount "$path" || /sbin/umount -f "$path" || return
-  fi
-  if [ -d "$path" ]; then
-    /bin/rmdir "$path"
-  fi
-  /bin/rmdir "$root"
-}
-trap cleanup EXIT
-trap 'exit 130' HUP INT TERM
-/bin/mkdir "$path"
-LC_ALL=C /sbin/mount_smbfs -o nobrowse,soft,forcenewsession "//${username}@${loopback}:${port}/project" "$path"
-mounted=1
-printf '\\nHERDR_SMB_READY %s\\n' "$root"
-IFS= read -r stop || true
-`
+function deviceCheck() {
+  return `project_device=$(/usr/bin/stat -f '%d' "$path")
+parent_device=$(/usr/bin/stat -f '%d' "$root")`
 }
 
 export class LanSmbMount {
+  #username = `herdr${randomBytes(8).toString('hex')}`
+  #password = randomBytes(24).toString('hex')
+  #root = `/private/tmp/herdr-smb.${randomBytes(16).toString('hex')}`
   #child
-  #channel
-  #channelDone
-  #forwardedPort
-  #acceptForward
+  #localPort
+  #remotePort = 0
+  #connection
   #sockets = new Set()
-  #abort = new AbortController()
-  #closing
 
-  constructor(ssh, runRemote, onLost, executable) {
-    this.ssh = ssh
-    this.runRemote = runRemote
-    this.onLost = onLost
+  constructor(directory, executable) {
+    this.directory = directory
     this.executable = executable
+    this.path = `${this.#root}/${basename(directory)}`
   }
 
-  async open(directory) {
-    const { signal } = this.#abort
-    const executable = this.executable ?? await buildSmbServer().catch(() => {
-      throw reason('smb-helper', 'Herdr could not build the local SMB helper.')
-    })
+  async connect(client, signal, onLost) {
+    const connection = { client, onLost }
+    this.#connection = connection
+    const localPort = this.#localPort ?? await this.#startServer()
     signal.throwIfAborted()
-    const username = `herdr${randomBytes(8).toString('hex')}`
-    const password = randomBytes(24).toString('hex')
-    const port = await this.#startServer(executable, directory, username, password)
-    signal.throwIfAborted()
-    const remotePort = await this.#forward(port)
-    signal.throwIfAborted()
-    const listening = await this.runRemote(
-      `/usr/sbin/netstat -an -p tcp | /usr/bin/awk '$6 == "LISTEN" && $4 ~ /\\.${remotePort}$/ { print $4 }'`
-    )
-    if (listening.code !== 0 || listening.stdout !== `${loopback}.${remotePort}`) {
-      throw reason(
-        'smb-forward-bind',
-        'The SSH server could not restrict SMB forwarding to its loopback interface.'
-      )
+    // Keep the same SMB endpoint and credentials across SSH transports. This
+    // lets macOS reconnect the existing VFS mount without changing a process's cwd.
+    const port = await this.#forward(connection, localPort, signal)
+    const listening = await runRemote(client,
+      `/usr/sbin/netstat -an -p tcp | /usr/bin/awk '$6 == "LISTEN" && $4 ~ /\\.${port}$/ { print $4 }'`,
+      { signal })
+    if (listening.code !== 0 || listening.stdout !== `${loopback}.${port}`) {
+      throw new Error('远端 SSH 无法将 SMB 转发限制在回环地址。')
     }
-    signal.throwIfAborted()
-    this.path = await this.#mount(remotePort, username, password, basename(directory))
-    // A mounted project is on a different device from its private parent.
-    this.shellDirectory = `cd -- ${quoteShell(this.path)} && [ "$(/usr/bin/stat -f '%d' .)" -ne "$(/usr/bin/stat -f '%d' ..)" ]`
-    return this.path
+    await this.#mount(client, port, signal)
   }
 
-  #startServer(executable, directory, username, password) {
+  async #startServer() {
+    const executable = this.executable ?? await buildSmbServer().catch(() => {
+      throw new Error('无法构建本机 SMB 服务。')
+    })
     return new Promise((resolve, reject) => {
-      const child = spawn(executable, [directory, username], { stdio: ['pipe', 'pipe', 'ignore'] })
+      const child = spawn(executable, [this.directory, this.#username], { stdio: ['pipe', 'pipe', 'ignore'] })
       this.#child = child
       const lines = createInterface({ input: child.stdout })
-      let ready = false
-      const error = () => reason('smb-helper', 'Herdr could not start the local SMB helper.')
-      const timeout = setTimeout(() => reject(error()), 5_000)
+      const error = () => new Error('本机 SMB 服务已断开。')
+      const timeout = setTimeout(() => {
+        child.kill()
+        reject(error())
+      }, 5_000)
       const ended = () => {
         clearTimeout(timeout)
-        if (ready && !this.#abort.signal.aborted) {
-          this.onLost()
-        } else {
-          reject(error())
-        }
+        if (this.#child !== child) return
+        this.#child = undefined
+        const wasReady = this.#localPort !== undefined
+        this.#localPort = undefined
+        if (wasReady) this.#connection?.onLost(error())
+        else reject(error())
       }
       child.once('error', ended)
       child.once('exit', ended)
       child.stdin.on('error', () => {})
-      lines.on('line', (line) => {
+      lines.on('line', line => {
         const match = /^port (\d+)$/.exec(line)
-        if (!ready && match && Number(match[1]) > 0 && Number(match[1]) <= 65_535) {
-          ready = true
+        if (!this.#localPort && match && Number(match[1]) > 0 && Number(match[1]) <= 65535) {
+          this.#localPort = Number(match[1])
           clearTimeout(timeout)
-          resolve(Number(match[1]))
+          resolve(this.#localPort)
         }
       })
-      child.stdin.write(`${password}\n`)
+      child.stdin.write(`${this.#password}\n`)
     })
   }
 
-  #forward(localPort) {
+  #forward(connection, localPort, signal) {
+    const { client } = connection
     return new Promise((resolve, reject) => {
-      const timeout = setTimeout(
-        () => reject(reason('smb-forward', 'SSH did not open the SMB reverse tunnel.')),
-        10_000
-      )
-      this.ssh.forwardIn(loopback, 0, (error, port) => {
+      signal.throwIfAborted()
+      const finish = (error, port) => {
         clearTimeout(timeout)
-        if (error || !Number.isInteger(port) || port < 1 || port > 65_535) {
-          reject(reason('smb-forward', 'The remote SSH server refused SMB reverse forwarding.'))
-          return
+        signal.removeEventListener('abort', stop)
+        if (error) reject(error)
+        else resolve(port)
+      }
+      const stop = () => finish(signal.reason)
+      const timeout = setTimeout(() => finish(new Error('等待 SMB 转发超时。')), 10_000)
+      signal.addEventListener('abort', stop, { once: true })
+      client.forwardIn(loopback, this.#remotePort, (error, port) => {
+        if (signal.aborted || this.#connection !== connection) return finish(signal.reason ?? new Error('SSH 连接已关闭。'))
+        if (error || !Number.isInteger(port) || port < 1 || port > 65535 ||
+            (this.#remotePort !== 0 && port !== this.#remotePort)) {
+          return finish(new Error('远端 SSH 无法建立 SMB 转发。'))
         }
-        if (this.#abort.signal.aborted) {
-          void this.#stopForward(port)
-          reject(this.#abort.signal.reason)
-          return
-        }
-        this.#forwardedPort = port
-        this.#acceptForward = (details, accept, rejectConnection) => {
-          if (details.destIP !== loopback || details.destPort !== port) {
-            return
-          }
-          if (this.#abort.signal.aborted) {
+        this.#remotePort = port
+        connection.accept = (details, accept, rejectConnection) => {
+          if (details.destIP !== loopback || details.destPort !== port || signal.aborted) {
             rejectConnection()
             return
           }
@@ -153,113 +129,98 @@ export class LanSmbMount {
           })
           channel.pipe(socket).pipe(channel)
         }
-        this.ssh.on('tcp connection', this.#acceptForward)
-        resolve(port)
+        client.on('tcp connection', connection.accept)
+        finish(null, port)
       })
     })
   }
 
-  #mount(port, username, password, projectName) {
+  #mount(client, port, signal) {
+    const script = `set -eu
+umask 077
+test -x /sbin/mount_smbfs || exit 48
+root=${quoteShell(this.#root)}
+if [ ! -d "$root" ]; then /bin/mkdir -m 700 "$root"; fi
+${privateRoot(this.#root, this.path)}
+if [ ! -d "$path" ]; then /bin/mkdir "$path"; fi
+${deviceCheck()}
+if [ "$project_device" = "$parent_device" ]; then
+  LC_ALL=C /sbin/mount_smbfs -o nobrowse,soft,forcenewsession "//${this.#username}@${loopback}:${port}/project" "$path"
+fi
+printf '\\nHERDR_SMB_READY\\n'`
     return new Promise((resolve, reject) => {
+      signal.throwIfAborted()
+      let stream
       let output = ''
-      let ready = false
       let supplied = false
-      const { signal } = this.#abort
-      const timeout = setTimeout(
-        () => reject(reason('smb-mount', 'The remote SMB mount timed out.')),
-        20_000
-      )
-      const command = `/bin/sh -c ${quoteShell(mountScript(port, username, projectName))}`
-      this.ssh.exec(command, { pty: { term: 'dumb', rows: 24, cols: 80 } }, (error, channel) => {
-        if (error || signal.aborted) {
-          clearTimeout(timeout)
-          channel?.destroy()
-          reject(error || signal.reason)
-          return
+      let done = false
+      const finish = error => {
+        if (done) return
+        done = true
+        signal.removeEventListener('abort', stop)
+        clearTimeout(timeout)
+        if (error) {
+          stream?.destroy()
+          reject(error)
+        } else {
+          resolve()
         }
-        this.#channel = channel
-        this.#channelDone = new Promise((ended) => {
-          channel.once('close', (code) => {
-            ended()
-            clearTimeout(timeout)
-            if (ready && !signal.aborted) {
-              this.onLost()
-            } else {
-              reject(
-                code === 48
-                  ? reason('missing-mount-smbfs', 'The remote Mac could not find mount_smbfs.')
-                  : reason('smb-mount', 'The remote Mac could not mount the project over SMB.')
-              )
-            }
-          })
-        })
-        channel.on('error', () => channel.destroy())
-        channel.on('data', (chunk) => {
-          if (ready || signal.aborted) {
-            return
-          }
-          output = (output + chunk.toString()).slice(-2048)
-          const match =
-            /(?:^|\n)HERDR_SMB_READY (\/private\/tmp\/herdr-smb\.[a-z0-9]{10})\r?\n/i.exec(output)
-          if (match) {
-            ready = true
-            output = ''
-            clearTimeout(timeout)
-            resolve(`${match[1]}/${projectName}`)
+      }
+      const stop = () => finish(signal.reason)
+      const timeout = setTimeout(() => finish(new Error('等待共享目录挂载超时。')), 20_000)
+      signal.addEventListener('abort', stop, { once: true })
+      client.exec(`/bin/sh -c ${quoteShell(script)}`, { pty: { term: 'dumb', rows: 24, cols: 80 } }, (error, channel) => {
+        if (done) return channel?.destroy()
+        if (error) return finish(error)
+        stream = channel
+        channel.on('error', finish)
+        channel.on('data', chunk => {
+          output = (output + chunk).slice(-2048)
+          if (/(?:^|\n)HERDR_SMB_READY\r?\n/.test(output)) {
+            channel.end()
+            finish()
           } else if (!supplied && /(?:^|\n)Password for 127\.0\.0\.1: *$/.test(output)) {
             supplied = true
-            channel.write(`${password}\n`)
+            channel.write(`${this.#password}\n`)
           }
         })
         channel.stderr.resume()
+        channel.once('close', code => {
+          finish(new Error(code === 48 ? '远端 Mac 找不到 mount_smbfs。' : '远端 Mac 无法恢复共享目录挂载。'))
+        })
       })
     })
   }
 
+  async unmount(client) {
+    const script = `set -eu
+test -d ${quoteShell(this.#root)} || exit 0
+${privateRoot(this.#root, this.path)}
+if [ -d "$path" ]; then
+  ${deviceCheck()}
+  if [ "$project_device" != "$parent_device" ]; then
+    /sbin/umount "$path" || /sbin/umount -f "$path"
+  fi
+  /bin/rmdir "$path"
+fi
+/bin/rmdir "$root"`
+    await runRemote(client, `/bin/sh -c ${quoteShell(script)}`, { timeout: 6_000 })
+  }
+
+  disconnect() {
+    const connection = this.#connection
+    this.#connection = undefined
+    if (connection?.accept) connection.client.off('tcp connection', connection.accept)
+    for (const socket of this.#sockets) socket.destroy()
+    this.#sockets.clear()
+  }
+
   close() {
-    this.#closing ??= this.#release()
-    return this.#closing
-  }
-
-  #stopForward(port) {
-    return new Promise((resolve) => {
-      const timeout = setTimeout(resolve, 3_000)
-      const done = () => {
-        clearTimeout(timeout)
-        resolve()
-      }
-      try {
-        this.ssh.unforwardIn(loopback, port, done)
-      } catch {
-        done()
-      }
-    })
-  }
-
-  async #release() {
-    this.#abort.abort()
-    if (this.#channel?.writable) {
-      this.#channel.end('\n')
-      let timer
-      await Promise.race([
-        this.#channelDone,
-        new Promise((resolve) => {
-          timer = setTimeout(resolve, 3_000)
-        })
-      ])
-      clearTimeout(timer)
-      this.#channel.destroy()
-    }
-    if (this.#forwardedPort) {
-      await this.#stopForward(this.#forwardedPort)
-    }
-    if (this.#acceptForward) {
-      this.ssh.off('tcp connection', this.#acceptForward)
-    }
-    for (const socket of this.#sockets) {
-      socket.destroy()
-    }
-    this.#child?.stdin.destroy()
-    this.#child?.kill()
+    this.disconnect()
+    const child = this.#child
+    this.#child = undefined
+    this.#localPort = undefined
+    child?.stdin.destroy()
+    child?.kill()
   }
 }
