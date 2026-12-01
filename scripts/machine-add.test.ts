@@ -126,6 +126,65 @@ test("success refreshes the list and clears the typed target without opening any
   expect(s.overlays).toEqual([]);
 });
 
+test("company hosts support an optional editable name without changing their SSH credential", async () => {
+  const lanSource = await readFile(new URL("../integrations/lan-workspace/mod/main.js", import.meta.url), "utf8");
+  const endpoint = { host: "192.0.2.12", port: 22, username: "dev", directory: "/project" };
+  const legacy = { ...endpoint, id: "legacy", directory: "/legacy", name: "legacy · dev@192.0.2.12", remember: true };
+  let hosts: Array<typeof legacy & { customName?: string; credential?: string }> = [legacy];
+  let form: { action: string; hostId?: string };
+  let pending: Promise<void>;
+  const savedPasswords: string[] = [];
+  const values = {
+    View: class {},
+    props: () => form,
+    closeOverlay() {},
+    localStorage: { getItem: () => null, setItem() {} },
+    InputState: {
+      new({ value = "" }) {
+        return { value: () => value, set_value(next: string) { value = next; }, on() {}, focus() {}, set_masked() {} };
+      },
+    },
+    shared: () => hosts,
+    setShared(_key: string, next: typeof hosts) { hosts = next; },
+    async setLanSshPassword(_entry: object, credential: string) { savedPasswords.push(credential); },
+  };
+  const body = lanSource.replace(/^import .*;\r?\n/gm, "").replace("export default class LanWorkspace", "return class LanWorkspace");
+  const LanWorkspace = new Function(...Object.keys(values), body)(...Object.values(values));
+  const cx = { notify() {}, focus_handle: () => ({ focus() {} }), spawn(fn: any) { pending = fn(cx); } };
+  const open = (action: string, hostId?: string) => {
+    form = { action, hostId };
+    const view = new LanWorkspace();
+    view.init({}, cx);
+    return view;
+  };
+  const save = async (view: any) => {
+    view.save(cx);
+    await pending;
+    expect(view.error).toBe("");
+  };
+
+  expect(open("edit", legacy.id).inputs.customName.value()).toBe("");
+  const added = open("add");
+  for (const [key, value] of Object.entries(endpoint)) added.inputs[key].set_value(String(value));
+  added.inputs.customName.set_value("  公司开发机  ");
+  added.password.set_value("fixture-password");
+  await save(added);
+  const host = hosts[1];
+  expect(host).toMatchObject({ ...endpoint, name: "公司开发机", customName: "公司开发机" });
+  const edit = open("edit", host.id);
+  expect(edit.inputs.customName.value()).toBe("公司开发机");
+  edit.inputs.customName.set_value("研发主机");
+  await save(edit);
+  expect(hosts[1]).toMatchObject({ ...endpoint, id: host.id, name: "研发主机", credential: host.credential });
+  const reset = open("edit", host.id);
+  reset.inputs.customName.set_value(" ");
+  await save(reset);
+  expect(hosts[1].name).toBe("project · dev@192.0.2.12");
+  expect(hosts[1].customName).toBeUndefined();
+  expect(hosts[1].credential).toBe(host.credential);
+  expect(savedPasswords).toEqual([host.credential!]);
+});
+
 // The ssh config reading with real files and a real sh, started the way Herdr
 // starts programs, so a Windows home (C:\Users\...) behaves as it does there.
 async function hostsUnder(prefix: string) {

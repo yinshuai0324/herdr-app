@@ -5,6 +5,7 @@ import { closeOverlay, machines, openOverlay, pickFolder, props, run, setLanSshP
 const hostsKey = "lan-workspace.hosts";
 const storageKey = "last-project";
 const fields = {
+  customName: ["主机名称（可选）", "例如：公司开发机"],
   host: ["IP 地址", "管理员分配的 IP"],
   port: ["SSH 端口", "22"],
   username: ["SSH 用户名", "管理员分配的用户名"],
@@ -30,6 +31,12 @@ function validAddress(host) {
   return parts.length === 4 && parts.every(part => /^(0|[1-9]\d{0,2})$/.test(part) && Number(part) <= 255);
 }
 
+function defaultHostName({ host, username, port, directory }) {
+  const project = directory.split("/").filter(Boolean).pop() || "共享项目";
+  const endpoint = Number(port) === 22 ? host : (host.includes(":") ? `[${host}]:${port}` : `${host}:${port}`);
+  return `${project} · ${username}@${endpoint}`;
+}
+
 export default class LanWorkspace extends View {
   init(_props, cx) {
     const p = props();
@@ -41,8 +48,11 @@ export default class LanWorkspace extends View {
     this.busy = false;
     this.error = "";
     if (this.action !== "add" && this.action !== "edit") return;
-    let prior = this.entry ?? {};
-    if (!this.entry) {
+    let prior = {};
+    if (this.entry) {
+      const { customName, name } = this.entry;
+      prior = { ...this.entry, customName: customName ?? (name === defaultHostName(this.entry) ? "" : name) };
+    } else {
       try {
         const last = JSON.parse(localStorage.getItem(storageKey) || "{}");
         prior = { port: last?.port, directory: last?.directory };
@@ -57,7 +67,7 @@ export default class LanWorkspace extends View {
     this.password.set_masked(true);
     this.password.on("submit", (_event, cx) => this.save(cx));
     this.remember = this.entry?.remember ?? true;
-    this.inputs.host.focus();
+    this.inputs.customName.focus();
   }
 
   chooseFolder(cx) {
@@ -76,7 +86,7 @@ export default class LanWorkspace extends View {
   save(cx) {
     if (this.busy) return;
     const values = Object.fromEntries(Object.entries(this.inputs).map(([key, field]) => [key, field.value().trim()]));
-    const { host, username, port, directory } = values;
+    const { customName, host, username, port, directory } = values;
     if (!validAddress(host) || !/^[a-zA-Z0-9._-]{1,64}$/.test(username) ||
         !/^\d{1,5}$/.test(port) || Number(port) < 1 || Number(port) > 65535 ||
         !directory.startsWith("/") || directory === "/") {
@@ -91,13 +101,12 @@ export default class LanWorkspace extends View {
       cx.notify();
       return;
     }
-    const project = directory.split("/").filter(Boolean).pop() || "共享项目";
-    const endpoint = Number(port) === 22 ? host : (host.includes(":") ? `[${host}]:${Number(port)}` : `${host}:${Number(port)}`);
     const entry = {
       id: this.entry?.id ?? Date.now().toString(36) + "-" + Math.random().toString(36).slice(2),
-      name: `${project} · ${username}@${endpoint}`,
       host, username, port: Number(port), directory, remember: this.remember,
     };
+    entry.name = customName || defaultHostName(entry);
+    if (customName) entry.customName = customName;
     const previous = this.entry?.credential;
     const retain = previous && entry.remember && this.entry.host === host &&
       this.entry.username === username && this.entry.port === entry.port;
@@ -246,6 +255,7 @@ export default class LanWorkspace extends View {
             this.close();
             openOverlay({ mod: "machine-add", kind: "dialog", width: 560 });
           }).child("SSH 主机"))))
+      .child(this.field("customName"))
       .child(h_flex().gap(8).child(this.field("host")).child(this.field("port")))
       .child(h_flex().gap(8).child(this.field("username"))
         .when(this.remember, row => row.child(this.field("password"))))

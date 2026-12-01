@@ -606,8 +606,9 @@ The main ones:
   `space.close {id?, confirmed?}`, `space.rename {id?, name}` ("": Herdr's name again),
   `space.move {id, index}`, `space.select {index | id}`, `space.next`, `space.prev`.
   With no `argv`, the target core chooses that machine's default shell (PowerShell 7 when available on Windows).
-- On the Mac LAN workbench, “添加主机” opens “公司内部登录” by default. Each saved host
-  has a group in the workspace sidebar. Click its plus button to create another
+- On the Mac LAN workbench, “添加主机” opens “公司内部登录” by default. The optional host
+  name appears in Settings and the workspace sidebar. Each saved host has a
+  group in the sidebar. Click its plus button to create another
   session in the shared project. The optional password in the host
   form is kept in the Mac Keychain and used after SSH host verification.
   Use `space.new {machine: "lan:<id>"}`

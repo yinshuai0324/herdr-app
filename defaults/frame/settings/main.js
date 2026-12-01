@@ -736,9 +736,14 @@ export default class Settings extends View {
       .child(div().pb(8).text_size(12.5).line_height("18px").text_color(t.dim).child("通过 SSH 连接其他主机，在工作区查看和操作终端。"))
       .child(this.row(t, "本机", `已连接 · ${version ? `hc ${version}` : "hc 版本未知"}`, div().w(7).h(7).rounded(4).bg(t.ansi2)))
       .children((this.machineList ?? []).map((m) => this.machineRow(t, m, version)))
-      .children(sharedHosts.map(host => this.row(t, host.name, `公司内部登录 · ${host.directory}`,
-        h_flex().gap(6).child(this.button(t, "st-lan-edit-" + host.id, "编辑", () => manage(host, "edit")))
-          .child(this.button(t, "st-lan-remove-" + host.id, "移除", () => manage(host, "remove"))))))
+      .children(sharedHosts.map(host => {
+        const endpoint = host.host?.includes(":") ? `[${host.host}]` : host.host;
+        const address = host.customName ? `${host.username}@${endpoint}:${host.port}` : null;
+        const about = ["公司内部登录", address, host.directory].filter(Boolean).join(" · ");
+        return this.row(t, host.name, about,
+          h_flex().gap(6).child(this.button(t, "st-lan-edit-" + host.id, "编辑", () => manage(host, "edit")))
+            .child(this.button(t, "st-lan-remove-" + host.id, "移除", () => manage(host, "remove"))));
+      }))
       .when(this.machineList === null && !this.machineError, (el) => el.child(h_flex().py(14).gap(8).items_center().child(svg("mods/workspace-chrome/spinner.svg").size(12).text_color(t.working).spin(900)).child(div().text_size(12.5).text_color(t.dim).child("正在读取主机列表…"))))
       .when(this.machineList?.length === 0 && !sharedHosts.length, (el) => el.child(div().py(14).text_size(12.5).text_color(t.dim).child("尚未添加其他主机。")))
       .when(Boolean(this.machineError), (el) => el.child(div().py(10).text_size(12.5).text_color(t.blocked).child(this.machineError)))
