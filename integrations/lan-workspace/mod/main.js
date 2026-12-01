@@ -5,7 +5,7 @@ import { closeOverlay, machines, openOverlay, pickFolder, props, run, setLanSshP
 const hostsKey = "lan-workspace.hosts";
 const storageKey = "last-project";
 const fields = {
-  customName: ["主机名称（可选）", "例如：公司开发机"],
+  customName: ["主机名称（可选）", "公司开发机"],
   host: ["IP 地址", "管理员分配的 IP"],
   port: ["SSH 端口", "22"],
   username: ["SSH 用户名", "管理员分配的用户名"],
