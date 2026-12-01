@@ -462,7 +462,7 @@ export default class Spaces extends View {
       if (!folded) {
         for (const r of mine) {
           const row = draw(r);
-          items.push(host && !collapsed ? row.pl(20) : row);
+          items.push(collapsed ? row : row.pl(20));
         }
         if (!host && !mine.length) items.push(loading(m) ? loadingRow(m) : cell(empty));
       }

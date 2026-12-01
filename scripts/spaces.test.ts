@@ -16,6 +16,7 @@ function harness(replies: unknown[] = [], storage = new Map<string, string>(), s
   const sharedValues = new Map<string, unknown>();
   const handlers: Record<string, (...args: any[]) => void> = {};
   const handlersById = new Map<string, typeof handlers>();
+  const leftPadding = new Map<string, number>();
   const env = { layout: null as unknown };
   // The list's scroll position: the requests the view makes are what the sidebar would scroll by.
   const ScrollHandle = { new: () => ({ calls: [] as number[], scroll_to_item(index: number) { this.calls.push(index); } }) };
@@ -26,6 +27,7 @@ function harness(replies: unknown[] = [], storage = new Map<string, string>(), s
     let id: string | undefined;
     const element: any = new Proxy({}, { get: (_, method) => (...args: any[]) => {
       if (method === "id") id = args[0];
+      if (method === "pl" && id) leftPadding.set(id, args[0]);
       if (String(method).startsWith("on_")) {
         handlers[String(method)] = args.at(-1);
         if (id) {
@@ -63,7 +65,7 @@ function harness(replies: unknown[] = [], storage = new Map<string, string>(), s
   view.folded = new Set(["cloud"]);
   view.refreshMachines = () => {};
   const cx = { timer: { every() {} }, notify() {}, spawn(fn: (cx: unknown) => Promise<unknown>) { tasks.push(fn(cx)); } };
-  return { view, calls, tasks, cx, storage, moves, commands, sharedValues, handlers, handlersById, snapshot, availability, env, tracked, labels };
+  return { view, calls, tasks, cx, storage, moves, commands, sharedValues, handlers, handlersById, leftPadding, snapshot, availability, env, tracked, labels };
 }
 
 test("git grouping reads refs for normal, detached, unborn and bare worktrees", async () => {
@@ -540,6 +542,7 @@ test("saved shared hosts keep a header and a plus button while sessions open and
   const other = { id: "other", name: "other · dev@example", directory: "/project" };
   const render = () => {
     h.handlersById.clear();
+    h.leftPadding.clear();
     h.labels.length = 0;
     h.view.render();
   };
@@ -569,9 +572,12 @@ test("saved shared hosts keep a header and a plus button while sessions open and
   expect(h.labels.filter(label => relevant.includes(label))).toEqual([
     host.name, "终端 1", "终端 2", other.name, "其他主机的会话",
   ]);
+  for (const id of ["local", "sp1", "sp2", "sp3"]) expect(h.leftPadding.get(`space-${id}`)).toBe(20);
   expect(h.view.scroll.calls.at(-1)).toBe(4);
   h.env.layout = { id: "sidebar", size: { px: 100 } };
   render();
+  expect(h.leftPadding.has("space-local")).toBe(false);
+  expect(h.leftPadding.has("space-sp1")).toBe(false);
   click("machine-add-lan:other");
   expect(h.commands.pop()).toEqual({ name: "space.new", args: { machine: "lan:other", name: "终端 1" } });
   h.snapshot.splice(1);
