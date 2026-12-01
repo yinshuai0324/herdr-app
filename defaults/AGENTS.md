@@ -619,6 +619,8 @@ The main ones:
   New shared terminals run in the remote Herdr Core. The launcher restores
   the SMB connection and reattaches after a network interruption. Removing a
   shared host closes the workspaces and terminals that belong to that host.
+  For a saved SSH machine on macOS, Settings → Hosts can verify and remember
+  its password in Keychain. The app uses it when the core requests a login.
   The local project path is fixed by the saved host. `spaces()`
   identifies this kind of workspace with `lanHost`.
 - Tabs: `tab.new {name?, space?, folder?, argv?, task?, focus?}` (argv: an

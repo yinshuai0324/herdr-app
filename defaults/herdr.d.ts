@@ -16,6 +16,11 @@ export function exec(command: string, args?: string[], options?: { cwd?: string;
 /** Local shared-folder host settings only. Null removes the referenced Keychain entry. */
 export function setLanSshPassword(address: { host: string; username: string; port: number }, credential: string, password: string | null): Promise<void>;
 
+/** Whether the Mac app has its Keychain helper for saved SSH machines. */
+export function machineSshPasswordsAvailable(): boolean;
+/** Machine settings only. Verifies and stores a password, or removes it for null. */
+export function setMachineSshPassword(machine: { id: string; name: string; target: string; via?: boolean; temporary?: boolean }, password: string | null): Promise<void>;
+
 /** Runs `hc` (herdr-core) with the given arguments. Add "--json" for machine output. */
 export function hc(args: string[]): Promise<ExecResult>;
 

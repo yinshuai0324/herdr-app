@@ -468,6 +468,7 @@ pub struct AppWindow {
     pending_terminals: std::collections::BTreeMap<String, PendingTerminalChange>,
     /// Each machine owns a document; the empty key is this core.
     documents: std::collections::BTreeMap<String, crate::mirror_sync::Slot>,
+    ssh_login_attempted: HashSet<(String, String)>,
     initial_view: Option<crate::mirror::View>,
     pointer: Point<Pixels>,
     /// Where a press on a `window_drag` node started, until it moves the window.
@@ -588,6 +589,7 @@ impl AppWindow {
                 local.connection(true, None, None);
                 [(String::new(), local)].into()
             },
+            ssh_login_attempted: HashSet::new(),
             initial_view: std::fs::read_to_string(file("view.json")).ok().and_then(|s| serde_json::from_str(&s).ok()),
             pointer: Point::default(),
             drag_from: None,
@@ -2201,6 +2203,13 @@ impl AppWindow {
             }
         }
         if let Some(machines) = machines {
+            if crate::machine_ssh::available() {
+                for machine in crate::machine_ssh::reconnect(&machines, &mut self.ssh_login_attempted) {
+                    cx.background_executor().spawn(async move {
+                        let _ = crate::machine_ssh::login(machine);
+                    }).detach();
+                }
+            }
             // Temporary machines are agents' short-lived sandboxes: the app leaves them out.
             let kept = || machines["machines"].as_array().into_iter().flatten().filter(|m| m["temporary"] != true);
             let states = kept().filter_map(|m| Some((m["name"].as_str()?, m["state"].as_str()?))).collect::<HashMap<_, _>>();

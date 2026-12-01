@@ -2,9 +2,10 @@
 
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, InputState, Input, Popup } from "gpui-base";
-import { hc, run, theme, themes, fonts, updates, telemetry, settings, layouts, shared, appHome, readTextFile, writeTextFile, playSound, props, closeOverlay, openOverlay, notify, window } from "herdr";
+import { hc, run, theme, themes, fonts, updates, telemetry, settings, layouts, shared, setShared, appHome, readTextFile, writeTextFile, playSound, props, closeOverlay, openOverlay, notify, window, machineSshPasswordsAvailable, setMachineSshPassword } from "herdr";
 
 const I = (name) => `frame/settings/${name}.svg`;
+const SSH_PASSWORDS = "ssh-machine.passwords";
 
 const SECTIONS = [
   { id: "look", title: "外观", icon: "palette" },
@@ -42,6 +43,15 @@ export default class Settings extends View {
       const edit = this.machineEdit;
       if (edit?.action === "rename") this.machineAction(edit.machine, "rename", cx, edit.name);
     });
+    this.sshPasswordAvailable = machineSshPasswordsAvailable();
+    if (this.sshPasswordAvailable) {
+      this.sshPasswordInput = InputState.new({ placeholder: "SSH 密码" });
+      this.sshPasswordInput.set_masked(true);
+      this.sshPasswordInput.on("submit", (_e, cx) => {
+        const edit = this.machineEdit;
+        if (edit?.action === "password") this.saveMachinePassword(edit.entry, this.sshPasswordInput.value(), cx);
+      });
+    }
     this.person = {};
     this.raw = null;
     this.previews = {}; // layout name -> its "preview" picture
@@ -615,6 +625,7 @@ export default class Settings extends View {
     if (this.machineBusy[machine]) return;
     if (action === "rename" && (!name?.trim() || name.trim() === machine)) return;
     this.machineBusy[machine] = action;
+    const entry = this.machineList?.find(m => m.name === machine);
     delete this.machineResults[machine];
     this.machineEdit = null;
     this.handle.focus();
@@ -627,6 +638,9 @@ export default class Settings extends View {
         let payload = null;
         try { payload = JSON.parse(r.stdout || r.stderr); } catch {}
         if (r.code !== 0) throw new Error(payload?.error?.message || (r.stderr || r.stdout || "操作失败。").trim());
+        if (action === "rm" && this.sshPasswordAvailable && entry && this.hasMachinePassword(entry)) {
+          await this.writeMachinePassword(entry, null);
+        }
         const message = action === "update"
           ? `已更新 ${machine}${payload?.version ? ` 至 hc ${payload.version}` : ""}，终端保持运行。`
           : action === "rename" ? `已重命名 ${machine} to ${name.trim()}.` : `已移除 ${machine}，终端仍在原主机运行。`;
@@ -639,6 +653,39 @@ export default class Settings extends View {
       }
       await this.loadMachines();
       cx.notify();
+    });
+  }
+
+  hasMachinePassword(machine) {
+    return shared(SSH_PASSWORDS)?.[machine.id]?.target === machine.target;
+  }
+
+  async writeMachinePassword(machine, password) {
+    await setMachineSshPassword(machine, password);
+    const saved = { ...shared(SSH_PASSWORDS) };
+    if (password === null) delete saved[machine.id];
+    else saved[machine.id] = { target: machine.target, revision: Date.now().toString(36) + Math.random().toString(36) };
+    setShared(SSH_PASSWORDS, saved);
+  }
+
+  saveMachinePassword(machine, password, cx) {
+    if (this.machineBusy[machine.name] || password === "") return;
+    this.machineBusy[machine.name] = "password";
+    delete this.machineResults[machine.name];
+    this.sshPasswordInput.set_value("");
+    cx.notify();
+    cx.spawn(async cx => {
+      try {
+        await this.writeMachinePassword(machine, password);
+        this.machineEdit = null;
+        this.handle.focus();
+        this.machineResults[machine.name] = { ok: true, message: password === null ? "已清除 SSH 密码。" : "已保存 SSH 密码，重连时会自动使用。" };
+      } catch (e) {
+        this.machineResults[machine.name] = { ok: false, message: e.message || String(e) };
+      } finally {
+        delete this.machineBusy[machine.name];
+        cx.notify();
+      }
     });
   }
 
@@ -669,9 +716,18 @@ export default class Settings extends View {
     })[m.state] ?? (m.state || "未知");
     const color = ["connected", "online"].includes(m.state) ? t.ansi2 : ["connecting", "reconnecting"].includes(m.state) ? t.working : t.blocked;
     const result = this.machineResults[m.name];
+    const passwordSaved = this.sshPasswordAvailable && this.hasMachinePassword(m);
     const controls = h_flex().gap(6).items_center();
-    if (busy) controls.child(svg("mods/workspace-chrome/spinner.svg").size(12).text_color(t.working).spin(900)).child(div().text_size(12).text_color(t.muted).child(busy === "update" ? "正在更新…" : busy === "rename" ? "正在重命名…" : "正在移除…"));
+    if (busy) controls.child(svg("mods/workspace-chrome/spinner.svg").size(12).text_color(t.working).spin(900)).child(div().text_size(12).text_color(t.muted).child(({ update: "正在更新…", rename: "正在重命名…", password: "正在处理密码…", rm: "正在移除…" })[busy]));
     else {
+      if (this.sshPasswordAvailable && m.id && !m.via) {
+        controls.child(this.button(t, `st-m-password-${m.name}`, passwordSaved ? "SSH 密码" : "记住密码", (_e, cx) => {
+          this.machineEdit = { machine: m.name, action: "password", entry: m };
+          this.sshPasswordInput.set_value("");
+          this.sshPasswordInput.focus();
+          cx.notify();
+        }));
+      }
       if (this.olderCore(m.version, localVersion)) controls.child(this.button(t, `st-m-update-${m.name}`, "更新", (_e, cx) => this.machineAction(m.name, "update", cx)));
       for (const [action, label] of [["rename", "重命名"], ["rm", "移除"]]) {
         controls.child(this.button(t, `st-m-${action}-${m.name}`, label, (_e, cx) => {
@@ -696,10 +752,10 @@ export default class Settings extends View {
           .text_color(t.blocked).cursor_pointer().tooltip("断开连接时代理会停止。点击查看解决方式。")
           .on_click(() => openOverlay({ mod: "machine-add", kind: "dialog", width: 560 })).child("⚠")))
         .child(controls.flex_none()));
-    if (m.state === "needs_login") {
+    if (m.state === "needs_login" && !edit) {
       const command = `hc machine login ${m.name}`;
       row.child(v_flex().gap(5)
-        .child(div().text_size(12.5).text_color(t.blocked).child("需要登录。请运行"))
+        .child(div().text_size(12.5).text_color(t.blocked).child(passwordSaved ? "需要登录。如果自动登录后仍显示此状态，可以更新密码或手动登录。" : "需要登录。请运行"))
         .child(h_flex().gap(8).items_center()
           .child(div().flex_1().min_w(0).text_size(12.5).text_color(t.foreground).child(command))
           .child(this.button(t, `st-m-login-copy-${m.name}`, this.copiedLogin === command ? "已复制" : "复制", (_e, cx) => {
@@ -710,10 +766,21 @@ export default class Settings extends View {
     }
     if (busy === "update") row.child(div().text_size(12.5).text_color(t.dim).child("正在复制本机的 herdr-core，远端终端保持运行。"));
     if (edit && !busy) {
-      const cancel = this.button(t, `st-m-cancel-${m.name}`, "取消", (_e, cx) => { this.machineEdit = null; this.handle.focus(); cx.notify(); });
+      const cancel = this.button(t, `st-m-cancel-${m.name}`, "取消", (_e, cx) => {
+        if (edit.action === "password") this.sshPasswordInput.set_value("");
+        this.machineEdit = null;
+        this.handle.focus();
+        cx.notify();
+      });
       if (edit.action === "rm") row.child(v_flex().gap(8)
         .child(div().text_size(12.5).text_color(t.muted).child(`移除 ${m.name}？其终端将继续在原主机运行。`))
         .child(h_flex().gap(6).child(cancel).child(this.button(t, `st-m-confirm-${m.name}`, "移除主机", (_e, cx) => this.machineAction(m.name, "rm", cx)))));
+      else if (edit.action === "password") row.child(v_flex().gap(6)
+        .child(h_flex().gap(6).items_center()
+          .child(Input.new(this.sshPasswordInput).flex_1().min_w(0).h(32).px(10).rounded(7).border_1().border_color(t.input)
+            .bg(t.background).text_color(t.foreground).text_size(13))
+          .when(passwordSaved, el => el.child(this.button(t, `st-m-clear-password-${m.name}`, "清除", (_e, cx) => this.saveMachinePassword(m, null, cx))))
+          .child(cancel).child(this.button(t, `st-m-save-password-${m.name}`, "保存", (_e, cx) => this.saveMachinePassword(m, this.sshPasswordInput.value(), cx)))));
       else row.child(v_flex().gap(6)
         .child(div().text_size(12).text_color(t.dim).child("新名称（旧名称对应的地址将失效）"))
         .child(h_flex().gap(6).items_center()

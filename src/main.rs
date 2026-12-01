@@ -14,6 +14,7 @@ mod layout_sync;
 mod links;
 mod model;
 mod lan_workspace;
+mod machine_ssh;
 mod mirror;
 mod mirror_sync;
 mod place;

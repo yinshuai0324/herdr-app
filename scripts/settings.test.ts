@@ -5,10 +5,15 @@ import { readFile } from "node:fs/promises";
 const source = await readFile(new URL("../defaults/frame/settings/main.js", import.meta.url), "utf8");
 // settings.json as the mod sees it through readTextFile / writeTextFile.
 const disk: { raw: string | null; writes: number; fail?: string; readFail?: string; toasts: any[] } = { raw: null, writes: 0, toasts: [] };
+const sharedValues = new Map();
+let rejectPassword = false;
 const values: Record<string, any> = {
   View: class {},
   appHome: () => "/home",
   notify: (n: any) => { disk.toasts.push(n); },
+  shared: (key: string) => sharedValues.get(key),
+  setShared: (key: string, value: unknown) => { sharedValues.set(key, value); },
+  setMachineSshPassword: async () => { if (rejectPassword) throw new Error("rejected"); },
   readTextFile: async () => {
     if (disk.readFail) throw new Error(disk.readFail);
     return disk.raw;
@@ -73,4 +78,23 @@ test("a settings.json that can't be read, or an edit that throws, says why", asy
   const thrown = await change("{}", () => { throw new Error("no such section"); });
   expect(disk.writes).toBe(0);
   expect(thrown.toasts).toEqual([{ title: "无法读取 settings.json。", body: "no such section", level: "error" }]);
+});
+
+test("a saved SSH password records only the opted-in host identity in shared settings", async () => {
+  const view = new Settings();
+  const machine = { id: "dev-id", name: "dev", target: "dev@host" };
+  const secret = "synthetic-password";
+  await view.writeMachinePassword(machine, secret);
+  const saved = sharedValues.get("ssh-machine.passwords");
+  expect(saved[machine.id]).toEqual({ target: machine.target, revision: expect.any(String) });
+  expect(JSON.stringify(saved)).not.toContain(secret);
+  rejectPassword = true;
+  try {
+    await expect(view.writeMachinePassword(machine, "wrong-password")).rejects.toThrow("rejected");
+    expect(sharedValues.get("ssh-machine.passwords")).toBe(saved);
+  } finally {
+    rejectPassword = false;
+  }
+  await view.writeMachinePassword(machine, null);
+  expect(sharedValues.get("ssh-machine.passwords")).toEqual({});
 });

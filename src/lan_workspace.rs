@@ -99,7 +99,7 @@ pub fn feedback_keychain(action: &str, secret: Option<&str>) -> Result<Option<Ve
     keychain(&runtime.keychain, action, &format!("{:x}", account.finalize()), secret)
 }
 
-fn keychain(path: &str, action: &str, account: &str, secret: Option<&str>) -> Result<Option<Vec<u8>>, String> {
+pub(crate) fn keychain(path: &str, action: &str, account: &str, secret: Option<&str>) -> Result<Option<Vec<u8>>, String> {
     let error = || "macOS 钥匙串操作失败。请解锁钥匙串后重试。".to_owned();
     if !cfg!(target_os = "macos") || !Path::new(path).is_absolute() {
         return Err(error());
@@ -120,6 +120,10 @@ fn keychain(path: &str, action: &str, account: &str, secret: Option<&str>) -> Re
         Some(3) if action == "get" => Ok(None),
         _ => Err(error()),
     }
+}
+
+pub(crate) fn keychain_path() -> Result<String, String> {
+    Runtime::load().map(|runtime| runtime.keychain)
 }
 
 pub fn target_id(target: &str) -> Option<&str> {
