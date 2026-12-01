@@ -1,5 +1,5 @@
 import { strict as assert } from 'node:assert'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -31,4 +31,19 @@ test('a shared terminal keeps the remote UTF-8 locale', { skip: process.platform
     env: { LC_ALL: 'zh_CN.UTF-8' },
   })
   assert.equal(output, 'zh_CN.UTF-8')
+})
+
+test('a denied volume lists the remote permission to grant and still starts the terminal', { skip: process.platform !== 'darwin' }, () => {
+  const project = mkdtempSync('/private/tmp/duodian-volume-test-')
+  try {
+    const policy = `(version 1) (allow default) (deny file-read-data (literal ${JSON.stringify(project)}))`
+    const command = workspaceTerminalCommand(`cd -- ${quoteShell(project)}`, ['/usr/bin/printf', 'shell started'])
+    const result = spawnSync('/usr/bin/sandbox-exec', ['-p', policy, '/bin/sh', '-c', command], { encoding: 'utf8' })
+
+    assert.equal(result.status, 0, result.stderr)
+    assert.equal(result.stdout, 'shell started')
+    assert.match(result.stderr, /远端 Mac 拒绝了共享目录访问。.*Herdr Core.*网络宗卷/)
+  } finally {
+    rmSync(project, { recursive: true, force: true })
+  }
 })
