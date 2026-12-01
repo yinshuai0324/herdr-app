@@ -161,6 +161,7 @@ the highlighted line shows where it will land.
   `working`, `blocked`, `idle`, or `done` = finished while the user wasn't
   looking (it becomes `idle` once they look). A space's and a tab's
   status is the most urgent of its agents: blocked > done > working > idle.
+  The status bar counts reported agents by host, including saved shared hosts.
 - **Sub-agents** are terminals an agent started with `hc run`: the core
   records the starter as `parent` (see `terminals()`). Parent addresses use
   the app's machine names, or a bare ID for this computer, when they can be
@@ -833,8 +834,7 @@ What's about the user, never a look:
   media uses the normal HTTPS cache.
   Mods use `updates().notes` and `presentUpdateNotes([version])` only
   for spotlight entries actually shown expanded, not collapsed headlines.
-  多点终端在「设置 › 隐私 › 反馈接收设置」中配置接收地址。Webhook 和选填签名密钥
-  保存在本机钥匙串，文字反馈从客户端直接发到该群。
+  多点终端使用本机钥匙串中已保存的接收地址和签名密钥，由客户端直接发送文字反馈。
   macOS releases require Apple Silicon; Intel Macs must build from source.
   Keep signed macOS bundles unchanged: don't edit their Info.plist or
   re-sign them. On launch, an installed macOS bundle creates or repairs its

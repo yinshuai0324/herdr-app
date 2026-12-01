@@ -161,7 +161,7 @@ export default class Feedback extends View {
         .when(props()?.from === "agent", (el) => el.child(div().p(10).rounded(7).bg(t.raised).text_color(t.accent).text_size(14).child("这份草稿由代理生成，请在发送前核对。")))
         .when(this.sent, (el) => el.child(div().py(20).text_size(16).text_color(t.foreground).child("已发送。感谢你帮助改进多点终端。")))
         .when(!this.sent, (el) => el
-          .when(this.direct && !available && !this.webhookBusy, (form) => form.child(label(this.webhookError ?? "请在「设置 › 隐私」配置反馈接收地址。")))
+          .when(this.direct && !available && !this.webhookBusy, (form) => form.child(label(this.webhookError ?? "反馈通道暂不可用。")))
           .child(label(this.direct ? "反馈内容最多 4000 字符。" : "反馈内容最多 4000 字符。可以粘贴或拖入截图，最多 3 张。"))
           .child(field(Textarea.new(this.message)).h(130))
           .when(!this.direct, (form) => form.child(this.shots_row(t)))

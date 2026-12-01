@@ -551,10 +551,14 @@ fn describe_with_values(
     cx: &mut TestAppContext,
     staged: &Staged,
     entry: &str,
-    values: BTreeMap<String, Value>,
+    mut values: BTreeMap<String, Value>,
     setup: Option<&str>,
 ) -> anyhow::Result<String> {
-    let calls = Rc::new(RefCell::new(Calls::default()));
+    let mut initial = Calls::default();
+    if let Some(Value::Object(shared)) = values.remove("shared") {
+        initial.shared.extend(shared);
+    }
+    let calls = Rc::new(RefCell::new(initial));
     static NEXT_STORE: AtomicU64 = AtomicU64::new(0);
     let policy = Policy::new()
         .with_storage_path(staged.0.join(format!("store-{}.json", NEXT_STORE.fetch_add(1, Ordering::Relaxed))))
@@ -1494,7 +1498,7 @@ fn settings_keep_notes_in_the_whats_new_window(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn direct_feedback_shows_receiver_configuration_separately(cx: &mut TestAppContext) {
+fn direct_feedback_keeps_receiver_configuration_out_of_settings(cx: &mut TestAppContext) {
     cx.update(herdr_shell::init);
     let staged = Staged::new();
     let mut update = updates("current", "current");
@@ -1511,7 +1515,7 @@ fn direct_feedback_shows_receiver_configuration_separately(cx: &mut TestAppConte
     let mut p = props();
     p["section"] = json!("privacy");
     let settings = describe(cx, &staged, "frame/settings", true, p, update.clone(), None).unwrap();
-    assert!(settings.contains("反馈接收设置") && settings.contains("st-feedback-receiver"), "{settings}");
+    assert!(!settings.contains("反馈接收设置") && !settings.contains("st-feedback-receiver"), "{settings}");
 
     let mut p = props();
     p["configure"] = json!(true);
@@ -1727,25 +1731,31 @@ fn status_bar_shows_the_real_palette_key(cx: &mut TestAppContext) {
     let mut unbound = fixture(true, props(), updates("current", "current"));
     unbound.insert("keys".into(), json!([{"section":"global","keys":"ctrl-k","action":"app.help"}]));
     let tree = describe_with_values(cx, &staged, "mods/workspace-status", unbound, None).unwrap();
-    assert!(tree.contains("commands"), "unbound hint still offers commands: {tree}");
+    assert!(tree.contains("命令面板"), "unbound hint still offers commands: {tree}");
     assert!(!tree.contains("Shift P"), "unbound hint must not invent a key: {tree}");
 }
 
 #[gpui::test]
-fn status_bar_counts_agents_in_the_singular_and_the_plural(cx: &mut TestAppContext) {
+fn status_bar_counts_agents_per_host(cx: &mut TestAppContext) {
     cx.update(herdr_shell::init);
     let staged = Staged::new();
-    let agent = |n: u32| json!({"address":format!("t{n}"),"pane":format!("p{n}"),"space":"s1","space_name":"Local","tab":"tab1","tab_index":1,"tab_name":"Build","status":"blocked","app":"pi","program":null,"title":"Build","seq":n,"focused":n==1});
-
-    let mut one = fixture(true, props(), updates("current", "current"));
-    one.insert("agents".into(), json!([agent(1)]));
-    let tree = describe_with_values(cx, &staged, "mods/workspace-status", one, None).unwrap();
-    assert!(tree.contains("1 agent") && !tree.contains("1 agents"), "one agent is singular: {tree}");
-    assert!(tree.contains("1 needs you"), "one blocked agent needs you: {tree}");
-
-    let mut two = fixture(true, props(), updates("current", "current"));
-    two.insert("agents".into(), json!([agent(1), agent(2)]));
-    let tree = describe_with_values(cx, &staged, "mods/workspace-status", two, None).unwrap();
-    assert!(tree.contains("2 agents"), "two agents are plural: {tree}");
-    assert!(tree.contains("2 need you") && !tree.contains("2 needs you"), "two blocked agents need you: {tree}");
+    let mut values = fixture(false, props(), updates("current", "current"));
+    values.insert("shared".into(), json!({
+        "lan-workspace.hosts":[{"id":"office","name":"公司开发机"},{"id":"idle","name":"测试机"}]
+    }));
+    values.insert("spaces".into(), json!([
+        {"id":"local","machine":null,"active":false},
+        {"id":"office-one","machine":null,"lanHost":"office","active":true,"branch":"main"},
+        {"id":"office-two","machine":null,"lanHost":"office","active":false},
+        {"id":"ssh","machine":"build","active":false}
+    ]));
+    values.insert("agents".into(), json!([
+        {"address":"t1","space":"office-one","status":"working"},
+        {"address":"t2","space":"office-two","status":"blocked"},
+        {"address":"build/t3","space":"ssh","status":"working"}
+    ]));
+    let tree = describe_with_values(cx, &staged, "mods/workspace-status", values, None).unwrap();
+    for label in ["本机 0 个代理", "公司开发机 2 个代理", "build 1 个代理", "测试机 0 个代理", "1 个需要你处理", "main"] {
+        assert!(tree.contains(label), "missing {label}: {tree}");
+    }
 }
