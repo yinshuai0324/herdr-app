@@ -6,12 +6,14 @@ import { join } from "node:path";
 const source = (await readFile(new URL("../defaults/mods/spaces/main.js", import.meta.url), "utf8"))
   .replace(/^import .*;\n/gm, "").replace("export default class Spaces", "class Spaces").replace(/^export /gm, "");
 
-type Space = { id: string; name: string; folder: string; machine?: string | null; active?: boolean };
+type Space = { id: string; name: string; folder: string; machine?: string | null; active?: boolean; lanHost?: string | null };
 function harness(replies: unknown[] = [], storage = new Map<string, string>(), snapshot: Space[] = [], execGit?: (...args: any[]) => Promise<unknown>, watch?: (repo: string) => Promise<string[]>) {
   const calls: string[][] = [];
   const tasks: Promise<unknown>[] = [];
   const availability = [{ name: null as string | null, layout: "ready" }];
   const moves: { id: string; index: number }[] = [];
+  const commands: { name: string; args: unknown }[] = [];
+  const sharedValues = new Map<string, unknown>();
   const handlers: Record<string, (...args: any[]) => void> = {};
   const env = { layout: null as unknown };
   // The list's scroll position: the requests the view makes are what the sidebar would scroll by.
@@ -37,10 +39,10 @@ function harness(replies: unknown[] = [], storage = new Map<string, string>(), s
     { setItem(key: string, value: string) { storage.set(key, value); }, getItem(key: string) { return storage.get(key) ?? null; } },
     () => snapshot, () => [],
     (name: string, args: { id: string; index: number }) => {
-      expect(name).toBe("space.move");
-      moves.push(args);
+      if (name === "space.move") moves.push(args);
+      else commands.push({ name, args });
     },
-    ...Array(4).fill(() => element), () => null, () => availability, execGit, () => ({ active: true }), watch,
+    ...Array(4).fill(() => element), (key: string) => sharedValues.get(key) ?? null, () => availability, execGit, () => ({ active: true }), watch,
     ScrollHandle, theme, () => env.layout, () => {},
   );
   const view = new Spaces();
@@ -48,7 +50,7 @@ function harness(replies: unknown[] = [], storage = new Map<string, string>(), s
   view.folded = new Set(["cloud"]);
   view.refreshMachines = () => {};
   const cx = { timer: { every() {} }, notify() {}, spawn(fn: (cx: unknown) => Promise<unknown>) { tasks.push(fn(cx)); } };
-  return { view, calls, tasks, cx, storage, moves, handlers, snapshot, availability, env, tracked, labels };
+  return { view, calls, tasks, cx, storage, moves, commands, sharedValues, handlers, snapshot, availability, env, tracked, labels };
 }
 
 test("git grouping reads refs for normal, detached, unborn and bare worktrees", async () => {
@@ -517,6 +519,39 @@ test("the narrow rail reveals the same child", () => {
   h.env.layout = { id: "sidebar", size: { px: 100 } };
   h.view.render();
   expect(h.view.scroll.calls).toEqual([2]);
+});
+
+test("a saved shared host opens from the sidebar and its workspace takes over the row", () => {
+  const h = withHandle(scrollHarness(spaceList(["local"], "local")));
+  const host = { id: "shared", name: "project · dev@example", directory: "/project" };
+  const t = new Proxy({}, { get: () => "#000000" });
+  const shortcuts = (collapsed = false) => h.view.sharedHostRows(t, collapsed, h.snapshot);
+  expect(shortcuts()).toHaveLength(0);
+  h.sharedValues.set("lan-workspace.hosts", [host]);
+  h.view.render();
+  expect(h.labels).toContain(host.name);
+  expect(h.commands).toEqual([]);
+  expect(shortcuts(true)).toHaveLength(1);
+  const click = h.handlers.on_click;
+  click();
+  expect(h.commands.pop()).toEqual({ name: "space.new", args: { machine: "lan:shared" } });
+
+  const space = { id: "sp1", name: host.name, folder: host.directory, lanHost: host.id };
+  h.snapshot.push(space);
+  click(); // The previous row can still be clicked while the new workspace's row settles.
+  expect(h.commands.pop()).toEqual({ name: "space.select", args: { id: space.id } });
+  h.view.shown.add(space.id);
+  expect(shortcuts()).toHaveLength(0);
+
+  h.sharedValues.set("lan-workspace.hosts", [{ ...host, directory: "/other" }]);
+  expect(shortcuts()).toHaveLength(1);
+  h.handlers.on_click();
+  expect(h.commands.pop()).toEqual({ name: "space.new", args: { machine: "lan:shared" } });
+  h.sharedValues.set("lan-workspace.hosts", [host]);
+  h.snapshot.pop();
+  expect(shortcuts()).toHaveLength(1);
+  h.sharedValues.set("lan-workspace.hosts", []);
+  expect(shortcuts()).toHaveLength(0);
 });
 
 test("the list reveals the active space again when its own size changes, and only then", () => {

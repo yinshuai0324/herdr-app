@@ -543,6 +543,28 @@ export default class Spaces extends View {
       .child(div().absolute().right(5).text_color(tone(t, w.status)).child(glyph(w.status))));
   }
 
+  sharedHostRows(t, collapsed, sp) {
+    const hosts = shared("lan-workspace.hosts");
+    if (!Array.isArray(hosts)) return [];
+    const rows = [];
+    for (const host of hosts) {
+      const matches = (space) => space.lanHost === host.id && space.folder === host.directory;
+      if (sp.some(space => matches(space) && this.shown.has(space.id))) continue;
+      const row = h_flex().id(`shared-host-${host.id}`).h(rowHeight({})).flex_none()
+        .px(8).gap(9).items_center().rounded(8).hover(s => s.bg(t.hover))
+        .cursor_pointer().tooltip(`连接 ${host.name}`)
+        .on_click(() => {
+          const space = spaces().find(matches);
+          if (space) run("space.select", { id: space.id });
+          else run("space.new", { machine: `lan:${host.id}` });
+        })
+        .child(svg("mods/workspace-chrome/server.svg").size(18).flex_none().text_color(t.muted));
+      if (collapsed) rows.push(railCell(row.w(RAIL_CELL).px(0).justify_center()));
+      else rows.push(row.child(div().min_w(0).truncate().text_color(t.foreground).child(host.name)));
+    }
+    return rows;
+  }
+
   render() {
     const t = theme();
     const collapsed = narrow();
@@ -576,6 +598,6 @@ export default class Spaces extends View {
         // A block above (another mod's) growing, or the window resizing, shrinks this list and can push the active space out.
         .on_size_change((_size, cx) => { if (this.activeAt >= 0) { this.scroll.scroll_to_item(this.activeAt); cx.notify(); } })
         .on_mouse_up("left", (_e, cx) => { this.pressed = null; cx.notify(); })
-        .children(list));
+        .children([...list, ...this.sharedHostRows(t, collapsed, sp)]));
   }
 }
