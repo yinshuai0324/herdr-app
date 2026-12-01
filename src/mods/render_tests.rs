@@ -626,12 +626,25 @@ fn a_described_mod_leaves_no_folder_behind(cx: &mut TestAppContext) {
 fn brand_leaves_room_for_macos_traffic_lights_only_outside_full_screen(cx: &mut TestAppContext) {
     cx.update(herdr_shell::init);
     let staged = Staged::new();
-    for (fullscreen, inset) in [(false, true), (true, false)] {
+    for (fullscreen, width, zoom, inset, mark, name) in [
+        (false, 268, 1.0, 92., Some(24.), true),
+        (true, 268, 1.0, 14., Some(24.), true),
+        (false, 268, 0.5, 168., Some(40.), false),
+        (false, 160, 1.0, 76., Some(24.), false),
+        (false, 76, 1.0, 6., None, false),
+    ] {
         let mut values = fixture(true, props(), updates("current", "current"));
         values.insert("window".into(), json!({"platform":"macos","titlebar":"none","fullscreen":fullscreen,"buttons":false}));
+        values.get_mut("layout").unwrap()["children"][0]["size"]["px"] = json!(width);
+        values.get_mut("settings").unwrap()["zoom"] = json!(zoom);
         let tree = describe_with_values(cx, &staged, "mods/workspace-chrome", values, None).unwrap();
-        let root = tree.lines().next().unwrap();
-        assert_eq!(root.contains(".pl[Number(76.0)]"), inset, "fullscreen={fullscreen}: {tree}");
+        assert!(tree.lines().next().unwrap().contains(&format!(".pl[Number({inset:.1})]")), "{tree}");
+        assert_eq!(tree.contains("duodian-logo.svg"), mark.is_some(), "{tree}");
+        assert_eq!(tree.contains("duodian-badge.svg"), mark.is_some(), "{tree}");
+        if let Some(size) = mark {
+            assert!(tree.contains(&format!(".size[Number({size:.1})]")), "{tree}");
+        }
+        assert_eq!(tree.contains("多点终端"), name, "{tree}");
     }
 }
 

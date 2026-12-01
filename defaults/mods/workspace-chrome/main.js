@@ -1,4 +1,4 @@
-import { View, div, image, svg } from "gpui-kit";
+import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { theme, run, props, window, shared, setShared, updates, layout, settings } from "herdr";
 
@@ -12,15 +12,16 @@ function find(node, id) {
 }
 
 // The sidebar's rail goes by its width, not a flag: dragging its edge narrows it too.
-const narrow = () => (find(layout(), "sidebar")?.size?.px ?? Infinity) < 160;
+const sidebarWidth = () => find(layout(), "sidebar")?.size?.px ?? 268;
 
 // To the rail (on macOS wide enough for the traffic lights), or back to the width it had.
 function toggleSidebar() {
-  const width = find(layout(), "sidebar")?.size?.px;
-  if (!narrow()) setShared("sidebar.width", width);
+  const width = sidebarWidth();
+  const collapsed = width < 160;
+  if (!collapsed) setShared("sidebar.width", width);
   // Mods edited before the rail went by width still read the flag.
-  setShared("sidebar.collapsed", !narrow());
-  run("layout.resize", { id: "sidebar", px: narrow() ? (shared("sidebar.width") ?? 268) : window()?.platform === "macos" ? 76 : 44 });
+  setShared("sidebar.collapsed", !collapsed);
+  run("layout.resize", { id: "sidebar", px: collapsed ? (shared("sidebar.width") ?? 268) : window()?.platform === "macos" ? 76 : 44 });
 }
 
 export default class WorkspaceChrome extends View {
@@ -31,7 +32,8 @@ export default class WorkspaceChrome extends View {
   }
   render() {
     const t = theme();
-    const collapsed = narrow();
+    const width = sidebarWidth();
+    const collapsed = width < 160;
     if (props()?.footer) {
       const row = (id, icon, label, dim, action) => h_flex().id(id).h(28).px(8).gap(9).items_center().rounded(8)
         .when(collapsed, el => el.relative().w(32).px(0).justify_center().tooltip(label))
@@ -45,13 +47,23 @@ export default class WorkspaceChrome extends View {
           .when(Boolean(updates().app.ready), el => el.child(collapsed ? ready.absolute().top(5).right(6) : ready)))
         .child(row("machine", "plus", "添加主机", true, () => run("mod.open", { name: "machine-add" })));
     }
-    return h_flex().size_full().bg(t.chrome).pl(collapsed ? 6 : 14).pr(10).gap(4).items_center().text_size(13.5)
-      // AppKit's traffic lights keep their size when the app zoom changes.
-      .when(window()?.platform === "macos" && !window()?.fullscreen && !collapsed,
-        el => el.pl(92 / (settings()?.zoom ?? 1)))
+    const zoom = settings()?.zoom ?? 1;
+    const iconSize = Math.max(24, 20 / zoom);
+    const lights = window()?.platform === "macos" && !window()?.fullscreen && !collapsed;
+    // AppKit's window buttons stay at a fixed size even when the UI zooms out.
+    const compact = lights && width < 92 / zoom + iconSize + 70;
+    const gap = compact ? 2 : 4;
+    const right = compact ? 4 : 10;
+    const buttons = 2 * 26 + 2 * gap + right;
+    const left = lights ? Math.max(76 / zoom, Math.min(92 / zoom, width - buttons - iconSize)) : collapsed ? 6 : 14;
+    const brandWidth = width - left - buttons;
+    const markSize = Math.min(iconSize, brandWidth);
+    return h_flex().size_full().bg(t.chrome).pl(left).pr(right).gap(gap).items_center().text_size(13.5)
       .when(!collapsed, el => el.child(h_flex().flex_1().min_w(0).gap(8).items_center()
-        .child(image("mods/workspace-chrome/duodian-logo.svg").size(20).flex_none())
-        .child(div().min_w(0).truncate().font_semibold().text_color(t.foreground).child("多点终端"))))
+        .when(markSize * zoom >= 16, brand => brand.child(div().relative().size(markSize).flex_none()
+          .child(svg("mods/workspace-chrome/duodian-badge.svg").absolute().inset_0().size_full().text_color("#9A0D20"))
+          .child(svg("mods/workspace-chrome/duodian-logo.svg").absolute().inset_0().size_full().text_color("#FFF8EF"))))
+        .when(brandWidth >= iconSize + 22, brand => brand.child(div().min_w(0).truncate().font_semibold().text_color(t.foreground).child("多点终端")))))
       .when(!collapsed, el => el.child(this.button("search", svg("mods/workspace-chrome/search.svg").size(15), () => run("mod.open", { name: "picker" }))))
       // On the macOS rail the traffic lights fill the row; the agents list's » unfolds it.
       .when(!(collapsed && window()?.platform === "macos"), el => el.child(this.button("sidebar-toggle", svg("mods/workspace-chrome/sidebar.svg").size(15), toggleSidebar)));
