@@ -446,6 +446,7 @@ pub enum Request {
     RestoreLanSessions {
         host: String,
         sessions: Vec<crate::lan_workspace::Session>,
+        mismatch: bool,
         reply: async_channel::Sender<Result<(), String>>,
     },
     /// From `herdr-app do` / `herdr-app status` (control.rs); answer on `reply`.
@@ -1189,9 +1190,10 @@ fn module(inst: Instance, copy: u64) -> HostModule {
                 _ => None,
             });
             let (password, fingerprint) = (optional_text(1), optional_text(2));
+            let others = crate::lan_workspace::other_directories(&host);
             let (tx, rx) = async_channel::bounded(1);
             std::thread::spawn(move || {
-                let _ = tx.send_blocking(crate::lan_workspace::discover(host, password, fingerprint));
+                let _ = tx.send_blocking(crate::lan_workspace::discover(host, password, fingerprint, others));
             });
             Ok(async move {
                 let value = rx.recv().await.map_err(|_| HostError::new("无法检查远端会话。"))?.map_err(HostError::new)?;
@@ -1206,7 +1208,8 @@ fn module(inst: Instance, copy: u64) -> HostModule {
             let sessions = serde_json::from_value(from_host(a.value(1)?))
                 .map_err(|_| HostError::new("远端会话记录无效。"))?;
             let (reply, rx) = async_channel::bounded(1);
-            request(Request::RestoreLanSessions { host, sessions, reply });
+            let mismatch = matches!(a.get(2), Some(HostValue::Bool(true)));
+            request(Request::RestoreLanSessions { host, sessions, mismatch, reply });
             Ok(async move {
                 rx.recv().await.map_err(|_| HostError::new("无法恢复远端会话。"))?.map_err(HostError::new)?;
                 Ok(HostValue::Null)

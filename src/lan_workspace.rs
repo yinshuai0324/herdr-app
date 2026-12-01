@@ -9,13 +9,14 @@ use std::path::Path;
 use std::process::Stdio;
 
 const HOSTS: &str = "lan-workspace.hosts";
-const LEGACY: &str = "lan-workspace.detached-legacy";
+const DETACHED: &str = "lan-workspace.detached-legacy";
 
 #[derive(Deserialize)]
 pub struct Host {
     pub id: String,
     pub name: String,
     pub directory: String,
+    pub project: Option<String>,
     host: String,
     username: String,
     port: u16,
@@ -161,34 +162,81 @@ fn missing_workspaces(model: &crate::model::Model, saved: Option<&Value>) -> Vec
         .collect()
 }
 
-// Keep the local layout for pre-registry viewers, which must stay alive to
-// hold their original mount credentials.
-pub fn archive_legacy_workspaces(model: &crate::model::Model) {
-    if model.spaces.is_empty() { return; }
-    let mut document: crate::mirror::Document = crate::mods::shared(LEGACY)
-        .and_then(|data| serde_json::from_value(data).ok()).unwrap_or_default();
-    document.spaces.extend(crate::mirror::Document::capture(model, None).spaces);
-    crate::mods::set_shared(LEGACY.into(), json!(document));
+// Keep layout and local PTYs on this Mac. Modern remote panes retain a session
+// reference instead of an SSH viewer tied to the credentials being removed.
+pub fn detach_viewers(space: &mut crate::model::Space) -> Vec<String> {
+    use crate::layout::{Content, Kind};
+    let mut viewers = Vec::new();
+    let host = space.lan_host().map(str::to_owned);
+    let Some(group) = space.rest.get("lanGroup").and_then(Value::as_str) else { return viewers };
+    let Some(sessions) = space.rest.get("lanSessions").and_then(Value::as_object) else { return viewers };
+    for tab in &mut space.tabs {
+        let Some(tab_id) = tab.rest.get("lanTab").and_then(Value::as_str) else { continue };
+        let managed: Vec<_> = tab.root.terminals().into_iter().filter_map(|pane| {
+            let address = pane.terminal()?;
+            let id = sessions.get(address)?.as_str()?;
+            let session = Session { id: id.into(), group: group.into(), tab: tab_id.into(),
+                space_name: space.name.clone(), tab_name: tab.name.clone() };
+            (session.valid() && !pane.local_terminal).then(|| (pane.id.clone(), address.to_owned(), session))
+        }).collect();
+        for (pane, address, session) in managed {
+            tab.root.find_mut(&pane).unwrap().kind = Kind::Block { content: Content::Mod {
+                name: "lan-workspace".into(), props: json!({ "action": "resume", "hostId": host, "session": session }),
+            }};
+            viewers.push(address);
+        }
+    }
+    viewers
 }
 
-pub fn restore_legacy_workspaces(model: &mut crate::model::Model) -> bool {
-    let Some(saved) = crate::mods::shared(LEGACY) else { return false };
-    let Ok(document) = serde_json::from_value::<crate::mirror::Document>(saved) else { return false };
+pub fn pending_session(pane: &crate::layout::Node) -> Option<Session> {
+    let crate::layout::Content::Mod { name, props } = pane.content()? else { return None };
+    if name != "lan-workspace" || props["action"] != "resume" { return None; }
+    serde_json::from_value::<Session>(props["session"].clone()).ok().filter(Session::valid)
+}
+
+pub fn archive_workspaces(model: &crate::model::Model) {
+    if model.spaces.is_empty() { return; }
+    let mut document: crate::mirror::Document = crate::mods::shared(DETACHED)
+        .and_then(|data| serde_json::from_value(data).ok()).unwrap_or_default();
+    document.spaces.extend(crate::mirror::Document::capture(model, None).spaces);
+    crate::mods::set_shared(DETACHED.into(), json!(document));
+}
+
+pub fn archived_space_ids() -> HashSet<String> {
+    crate::mods::shared(DETACHED).and_then(|d| d["spaces"].as_array().map(|rows| rows.iter()
+        .filter_map(|s| s["id"].as_str().map(str::to_owned)).collect())).unwrap_or_default()
+}
+
+pub fn restore_workspaces(model: &mut crate::model::Model) -> Vec<String> {
+    let Some(saved) = crate::mods::shared(DETACHED) else { return Vec::new() };
+    let Ok(document) = serde_json::from_value::<crate::mirror::Document>(saved) else { return Vec::new() };
     let mut archived = crate::model::Model::default();
     document.replace(&mut archived, None);
-    let hosts: HashSet<_> = hosts().into_iter().map(|host| host.id).collect();
-    let (restored, retained): (Vec<_>, Vec<_>) = archived.spaces.into_iter()
-        .partition(|space| space.lan_host().is_some_and(|host| hosts.contains(host)));
-    if restored.is_empty() { return false; }
-    for space in restored {
+    let hosts = hosts();
+    let (restored, retained): (Vec<_>, Vec<_>) = archived.spaces.into_iter().partition(|space| {
+        hosts.iter().filter(|host| space.lan_host() == Some(&host.id)).any(|host| {
+            let key = space.rest.get("lanProject").and_then(Value::as_str);
+            let same_directory = space.folder == host.directory ||
+                std::fs::canonicalize(&space.folder).is_ok_and(|path| path == Path::new(&host.directory));
+            same_directory && key.is_none_or(|key| host.project.as_deref() == Some(key))
+        })
+    });
+    if restored.is_empty() { return Vec::new(); }
+    let mut ids = Vec::new();
+    for mut space in restored {
+        if let Some(host) = hosts.iter().find(|host| Some(host.id.as_str()) == space.lan_host()) {
+            space.folder.clone_from(&host.directory);
+        }
         if model.space(&space.id).is_none() {
+            ids.push(space.id.clone());
             model.spaces.push(space);
         }
     }
     model.order_spaces();
     archived.spaces = retained;
-    crate::mods::set_shared(LEGACY.into(), json!(crate::mirror::Document::capture(&archived, None)));
-    true
+    crate::mods::set_shared(DETACHED.into(), json!(crate::mirror::Document::capture(&archived, None)));
+    ids
 }
 
 pub fn host(id: &str) -> Result<Host, String> {
@@ -262,9 +310,15 @@ pub fn request_terminal_close(record: &Value) -> Result<(), std::io::Error> {
     std::fs::File::create(dir.join(id)).map(|_| ())
 }
 
-pub fn discover(host: Host, password: Option<String>, fingerprint: Option<String>) -> Result<Value, String> {
+pub fn other_directories(host: &Host) -> Vec<String> {
+    hosts().into_iter().filter(|h| h.id != host.id && h.host == host.host && h.username == host.username && h.port == host.port)
+        .map(|h| h.directory).collect()
+}
+
+pub fn discover(host: Host, password: Option<String>, fingerprint: Option<String>, other_directories: Vec<String>) -> Result<Value, String> {
     let runtime = Runtime::load()?;
-    let config = host.config(&runtime)?;
+    let mut config = host.config(&runtime)?;
+    config["otherDirectories"] = json!(other_directories);
     let input = json!({ "config": config, "credentials": { "password": password, "fingerprint": fingerprint } });
     let error = || "无法检查远端会话，请重试。".to_owned();
     let mut child = crate::spawn::detached_command(&runtime.node)
@@ -306,7 +360,7 @@ impl Host {
         }
         Ok(json!({
             "host": self.host, "username": self.username, "port": self.port,
-            "directory": self.directory, "remember": self.remember, "credential": self.credential,
+            "directory": self.directory, "project": self.project, "remember": self.remember, "credential": self.credential,
             "keychain": runtime.keychain, "smbServer": runtime.smb_server, "stateDir": runtime.state_dir,
         }))
     }
@@ -325,6 +379,32 @@ mod tests {
         assert!(is_workspace_runtime("/profile/runtime/release-0.1.46/workspace.mjs", current, managed));
         assert!(!is_workspace_runtime("/tmp/release-0.1.46/workspace.mjs", current, managed));
         assert!(!is_workspace_runtime("/profile/runtime/release-0.1.46/other.mjs", current, managed));
+    }
+
+    #[test]
+    fn detached_mixed_tab_preserves_local_terminals_and_remote_session_identity() {
+        use crate::{layout::Axis, mirror::Document, model::Tab};
+        let mut model = Model::default();
+        model.add_space("space", "project", "/project", Tab::new("tab", "build", "remote", "t1"));
+        let mut local = crate::model::pane("local", "t2");
+        local.local_terminal = true;
+        model.split_with("remote", Axis::Column, local);
+        let session = Session::new(fresh_id(), fresh_id(), "project", "build");
+        let space = model.space_mut("space").unwrap();
+        space.rest.insert("lanHost".into(), json!("host"));
+        space.rest.insert("lanGroup".into(), json!(session.group));
+        space.rest.insert("lanSessions".into(), json!({"t1": session.id}));
+        space.tabs[0].rest.insert("lanTab".into(), json!(session.tab));
+        assert_eq!(detach_viewers(space), ["t1"]);
+        assert!(detach_viewers(space).is_empty());
+
+        let mut restored = Model::default();
+        Document::capture(&model, None).replace(&mut restored, None);
+        let panes = restored.tab("tab").unwrap().root.panes();
+        assert_eq!(panes[0].id, "remote");
+        assert_eq!(pending_session(panes[0]).unwrap().id, session.id);
+        assert_eq!(panes[1].terminal(), Some("t2"));
+        assert!(panes[1].local_terminal);
     }
 
     #[test]

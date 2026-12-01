@@ -38,21 +38,23 @@ export function sessionStart(project, id) {
   )`
 }
 
-export async function liveSessionIds(client, project, signal) {
+export async function liveSessions(client, signal) {
   const result = await runRemote(client, sh(`set -eu
-for mark in ${stateDir(project)}/*.pid; do
+for mark in "$HOME"/.local/state/duodian/lan/*/*.pid; do
   test -f "$mark" && test ! -L "$mark" || continue
   { IFS= read -r pid && IFS= read -r started; } < "$mark" || continue
   case "$pid" in ''|*[!0-9]*) continue ;; esac
   test "$pid" -gt 1 && /bin/kill -0 "$pid" 2>/dev/null || continue
   current=$(LC_ALL=C /bin/ps -o lstart= -p "$pid") || continue
   if [ "$current" = "$started" ]; then
+    parent=\${mark%/*}
     name=\${mark##*/}
-    printf '%s\\n' "\${name%.pid}"
+    printf '%s %s\\n' "\${parent##*/}" "\${name%.pid}"
   fi
 done`), { signal })
   if (result.code !== 0) throw new Error('无法检查远端会话记录。')
-  return result.stdout.split('\n').filter(sessionId)
+  return result.stdout.split('\n').map(line => line.split(' '))
+    .filter(([project, id]) => /^[a-f0-9]{64}$/.test(project) && sessionId(id))
 }
 
 export async function readSession(client, project, id, signal) {

@@ -135,7 +135,8 @@ test("company hosts support an optional editable name without changing their SSH
   let pending: Promise<void>;
   const savedPasswords: string[] = [];
   const removedPasswords: string[] = [];
-  const storage = new Map<string, string>();
+  let storage = new Map<string, string>();
+  const common = new Map<string, unknown>();
   const sessions = [{ id: "first" }, { id: "second" }];
   const restores: Array<[string, typeof sessions]> = [];
   let fingerprint: string | null = null;
@@ -149,8 +150,11 @@ test("company hosts support an optional editable name without changing their SSH
         return { value: () => value, set_value(next: string) { value = next; }, on() {}, focus() {}, set_masked() {} };
       },
     },
-    shared: () => hosts,
-    setShared(_key: string, next: typeof hosts) { hosts = next; },
+    shared: (key: string) => key === "lan-workspace.hosts" ? hosts : common.get(key),
+    setShared(key: string, next: typeof hosts) {
+      if (key === "lan-workspace.hosts") hosts = next;
+      else common.set(key, next);
+    },
     async probeLanSessions(_entry: object, _password: string | null, trusted: string | null) {
       if (fingerprint) return trusted === fingerprint ? { sessions } : { fingerprint };
       return { sessions: [] };
@@ -164,6 +168,7 @@ test("company hosts support an optional editable name without changing their SSH
   const LanWorkspace = new Function(...Object.keys(values), body)(...Object.values(values));
   const cx = { notify() {}, focus_handle: () => ({ focus() {} }), spawn(fn: any) { pending = fn(cx); } };
   const open = (action: string, hostId?: string) => {
+    storage = new Map(); // Each overlay has its own localStorage.
     form = { action, hostId };
     const view = new LanWorkspace();
     view.init({}, cx);

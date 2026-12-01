@@ -2246,7 +2246,7 @@ impl AppWindow {
             changed |= before != self.model.spaces.len();
         }
         if !listing {
-            changed |= self.detach_removed_lan_workspaces(cx);
+            changed |= self.detach_removed_lan_workspaces(window, cx);
         }
         if !listing || changed || shown(&self.documents) != was {
             self.publish(cx);
@@ -2451,6 +2451,7 @@ impl AppWindow {
         if !missing.is_empty() && !self.checking_closed {
             self.check_closed(missing, window, cx);
         }
+        let mut archived = None;
         let mut orphans = self.live.iter()
             .filter(|(a, _)| self.model.pane_of(a).is_none() && !self.changing_terminals.contains(*a) && !self.closing_terminals.contains_key(*a))
             .filter_map(|(a, r)| {
@@ -2458,6 +2459,8 @@ impl AppWindow {
                 if !self.documents.get(machine.unwrap_or("")).is_some_and(|s| s.available) { return None; }
                 let labels = r.get("labels")?;
                 let space = labels.get("herdr.space")?.as_str().filter(|s| !s.is_empty())?;
+                if machine.is_none() && self.model.space(space).is_none()
+                    && archived.get_or_insert_with(crate::lan_workspace::archived_space_ids).contains(space) { return None; }
                 let tab = labels.get("herdr.tab").and_then(Value::as_str).filter(|s| !s.is_empty());
                 if labels["herdr.local-split"] == "1"
                     && !self.model.space(space).is_some_and(|s| s.is_remote() && tab.is_some_and(|id| s.tab(id).is_some()))
@@ -2776,6 +2779,7 @@ impl AppWindow {
             p.machine = on.map(str::to_owned);
             if let Some(host) = shared {
                 p.rest.insert("lanHost".into(), json!(host.id));
+                if let Some(key) = host.project { p.rest.insert("lanProject".into(), json!(key)); }
             }
         }
         if let Some(session) = session {
@@ -2825,6 +2829,8 @@ impl AppWindow {
             if placed { continue; }
             let space = existing.into_iter().find(|space| space.rest.get("lanGroup").and_then(Value::as_str) == Some(&session.group));
             let tab = space.and_then(|space| space.tabs.iter().find(|tab| tab.rest.get("lanTab").and_then(Value::as_str) == Some(&session.tab)));
+            let pending = tab.and_then(|tab| tab.root.panes().into_iter().find(|pane|
+                crate::lan_workspace::pending_session(pane).is_some_and(|s| s.id == session.id)).map(|p| p.id.clone()));
             let new_space = space.is_none();
             let target = tab.and_then(|tab| tab.root.terminals().first().map(|pane| pane.id.clone()));
             let addr_space = space.map(|space| space.id.clone());
@@ -2833,14 +2839,20 @@ impl AppWindow {
             let addr_tab = addr_tab.unwrap_or_else(|| self.model.fresh_id_on("tb", None));
             let pane = self.model.fresh_id_on("p", None);
             let argv = host.launch(Vec::new(), None, &session, true)?;
-            let (address, _) = self.spawn(Some(argv), host.directory.clone(), false, &addr_space, &addr_tab, None, false, None, window)?;
+            // The viewer can wait for a temporarily unmounted Mac project.
+            let cwd = if std::path::Path::new(&host.directory).is_dir() { host.directory.clone() } else { home() };
+            let (address, _) = self.spawn(Some(argv), cwd, false, &addr_space, &addr_tab, None, false, None, window)?;
             if new_space {
                 let name = if session.space_name.is_empty() { &host.name } else { &session.space_name };
                 let tab = Tab::new(&addr_tab, &session.tab_name, &pane, &address);
                 self.model.add_space_unshown(&addr_space, name, &host.directory, tab);
                 if let Some(space) = self.model.space_mut(&addr_space) {
                     space.rest.insert("lanHost".into(), json!(host_id));
+                    if let Some(key) = &host.project { space.rest.insert("lanProject".into(), json!(key)); }
                 }
+            } else if let Some(pending) = pending {
+                self.model.tab_mut(&addr_tab).unwrap().root.find_mut(&pending).unwrap().kind =
+                    Kind::Block { content: Content::Terminal { terminal: address.clone() } };
             } else if let Some(target) = target {
                 self.model.split(&target, Axis::Row, &pane, &address);
             } else {
@@ -3126,35 +3138,53 @@ impl AppWindow {
         self.kill(doomed, true, cx);
     }
 
-    fn detach_removed_lan_workspaces(&mut self, cx: &mut Context<Self>) -> bool {
+    fn detach_removed_lan_workspaces(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
         if self.draining || !self.documents.get("").is_some_and(|slot| slot.available) {
             return false;
         }
-        let restored = crate::lan_workspace::restore_legacy_workspaces(&mut self.model);
         let removed = crate::lan_workspace::removed_workspaces(&self.model);
-        if removed.is_empty() {
-            return restored;
-        }
+        let mut archived = Model::default();
         let mut detach = Vec::new();
-        let mut legacy = Model::default();
         let recent = self.model.recent.clone();
-        for id in removed {
-            let Some(space) = self.model.space(&id) else { continue };
-            let sessions = space.rest.get("lanSessions").and_then(Value::as_object);
-            let has_legacy = space.tabs.iter().flat_map(|tab| tab.root.terminals()).filter_map(|pane| pane.terminal())
-                .any(|address| sessions.is_none_or(|sessions| !sessions.contains_key(address)));
-            if has_legacy {
-                // Keep local panes and older viewers, which hold their own mount details.
-                legacy.spaces.push(space.clone());
-                self.model.remove_space(&id);
-            } else {
-                detach.extend(self.model.remove_space(&id));
+        for id in &removed {
+            let Some(space) = self.model.space_mut(id) else { continue };
+            let notice_only = space.rest.get("lanDirectoryMismatch") == Some(&Value::Bool(true))
+                && space.tabs.iter().all(|tab| tab.root.terminals().is_empty());
+            if !notice_only {
+                detach.extend(crate::lan_workspace::detach_viewers(space));
+                archived.spaces.push(space.clone());
             }
+            self.model.remove_space(id);
         }
         self.model.recent = recent;
-        crate::lan_workspace::archive_legacy_workspaces(&legacy);
-        self.kill(detach, false, cx);
-        true
+        crate::lan_workspace::archive_workspaces(&archived);
+        if !detach.is_empty() { self.kill(detach, false, cx); }
+
+        let restored = crate::lan_workspace::restore_workspaces(&mut self.model);
+        for id in &restored {
+            let space = self.model.space(id).unwrap();
+            let Some(host) = space.lan_host().map(str::to_owned) else { continue };
+            let sessions = space.tabs.iter().flat_map(|t| t.root.panes())
+                .filter_map(crate::lan_workspace::pending_session).collect();
+            if let Err(error) = self.restore_lan_sessions(&host, sessions, window) {
+                tracing::warn!("Could not restore shared workspace: {error}");
+            }
+        }
+        !removed.is_empty() || !restored.is_empty()
+    }
+
+    fn show_directory_mismatch(&mut self, host_id: &str) -> Result<(), String> {
+        let host = crate::lan_workspace::host(host_id)?;
+        if self.model.spaces.iter().any(|s| s.lan_host() == Some(host_id)) { return Ok(()); }
+        let id = self.model.fresh_id_on("sp", None);
+        let tab = self.model.fresh_id_on("tb", None);
+        let pane = self.model.fresh_id_on("p", None);
+        let content = Content::Mod { name: "lan-workspace".into(), props: json!({"action":"directory-mismatch"}) };
+        self.model.add_space(&id, "会话恢复", &host.directory, Tab::with_pane(&tab, "会话恢复", Node::block(pane, content)));
+        let space = self.model.space_mut(&id).unwrap();
+        space.rest.insert("lanHost".into(), json!(host_id));
+        space.rest.insert("lanDirectoryMismatch".into(), json!(true));
+        Ok(())
     }
 
     fn kill(&mut self, addresses: Vec<String>, explicit: bool, cx: &mut Context<Self>) {
@@ -4423,14 +4453,16 @@ impl AppWindow {
             Request::CloseOverlay { id } => self.close_overlay(&id, window, cx),
             Request::SetWindowTitle(title) => window.set_window_title(title.as_deref().unwrap_or(crate::PRODUCT_NAME)),
             Request::SetBadge(text) => crate::badge::set(text.as_deref()),
-            Request::RestoreLanSessions { host, sessions, reply } => {
-                let result = self.restore_lan_sessions(&host, sessions, window);
+            Request::RestoreLanSessions { host, sessions, mismatch, reply } => {
+                self.detach_removed_lan_workspaces(window, cx);
+                let result = if mismatch && sessions.is_empty() { self.show_directory_mismatch(&host) }
+                    else { self.restore_lan_sessions(&host, sessions, window) };
                 self.sync(window, cx);
                 self.flush_documents(false, window, cx);
                 let _ = reply.try_send(result);
             }
             Request::Refresh => {
-                if self.detach_removed_lan_workspaces(cx) {
+                if self.detach_removed_lan_workspaces(window, cx) {
                     self.sync(window, cx);
                     self.flush_documents(false, window, cx);
                 } else {

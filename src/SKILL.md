@@ -79,7 +79,9 @@ as `lanHost` on an existing workspace. Its wrapped terminals, tabs and
 splits run on the SSH host in the SMB mount. The workspace's folder is
 the project on the local Mac. It is set by the host entry. Removing a company
 host detaches its viewers. Add it back with the original SSH account and
-project on the same Mac to restore the remote Herdr Core sessions.
+project on the same Mac to restore the remote Herdr Core sessions and live local
+terminals in their original split layout. A workspace recovery notice identifies
+a different computer or project when the previous shared sessions cannot attach.
 
 When a remote workspace is open, `pane.split --location local` adds a local
 terminal to its tab. Use `--location remote` to explicitly split on the

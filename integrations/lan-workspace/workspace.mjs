@@ -7,7 +7,7 @@ import { promisify } from 'node:util'
 import { LanSmbMount } from './lan-smb-mount.mjs'
 import { RemoteHcTerminal } from './remote-hc.mjs'
 import { connectSsh, endpoint, runRemote } from './ssh.mjs'
-import { forgetSession, liveSessionIds, projectKey, readSession, saveSession, sessionId, sessionStart } from './session-store.mjs'
+import { forgetSession, liveSessions, projectKey, readSession, saveSession, sessionId, sessionStart } from './session-store.mjs'
 
 const input = process.stdin
 const output = process.stdout
@@ -139,7 +139,8 @@ export async function discoverSessions(config, credentials) {
   const signal = AbortSignal.timeout(20_000)
   const client = await connectSsh(config, endpoint(config), signal, () => {}, credentials)
   try {
-    const ids = await liveSessionIds(client, project, signal)
+    const live = await liveSessions(client, signal)
+    const ids = live.filter(([key]) => key === project).map(([, id]) => id)
     const found = []
     for (let i = 0; i < ids.length; i += 8) {
       const records = await Promise.all(ids.slice(i, i + 8).map(async id => {
@@ -148,7 +149,14 @@ export async function discoverSessions(config, credentials) {
       }))
       found.push(...records.filter(Boolean))
     }
-    return found
+    const known = new Set([project])
+    if (!found.length) {
+      for (const path of config.otherDirectories ?? []) {
+        const canonical = await realpath(path).catch(() => null)
+        if (canonical) known.add(await projectKey(canonical))
+      }
+    }
+    return { sessions: found, directory, project, directoryMismatch: !found.length && live.some(([key]) => !known.has(key)) }
   } finally {
     client.end()
   }
@@ -161,11 +169,13 @@ export async function runWorkspace(config) {
   const controller = new AbortController()
   const signal = controller.signal
   const cancel = () => controller.abort(new Error('连接已取消。'))
-  const directory = await projectDirectory(config.directory)
+  // A restored viewer can start while the selected volume is absent.
+  const directory = config.resume && config.project ? config.directory : await projectDirectory(config.directory)
   const target = endpoint(config)
   const session = config.session
   if (session && ![session.id, session.group, session.tab].every(sessionId)) throw new Error('终端会话标识无效。')
   const project = session ? await projectKey(directory) : null
+  const mismatch = () => Object.assign(new Error('恢复失败，目录不一致。请在原来的 Mac 上选取原共享目录。'), { code: 'DIRECTORY_MISMATCH' })
   let mount
   let registered = false
   const terminal = new RemoteHcTerminal({ id: session?.id, resume: config.resume })
@@ -201,9 +211,12 @@ export async function runWorkspace(config) {
       const lost = () => transport.abort(new Error('SSH 连接已断开。'))
       let client
       let finished = false
+      let wrongDirectory = false
       try {
         const status = reconnecting ? '正在重连…' : '正在连接…'
-        progress.show(status)
+        if (!reconnecting) progress.show(status)
+        if ((config.project && project !== config.project) ||
+            (await realpath(config.directory).catch(() => null)) !== directory) throw mismatch()
         client = await connectSsh(config, target, attempt, onPrompt)
         client.once('close', lost)
         progress.show(status)
@@ -211,6 +224,7 @@ export async function runWorkspace(config) {
         const [os, architecture] = platform.stdout.split('\n').at(-1).split(/\s+/)
         if (platform.code !== 0 || os !== 'Darwin') throw new Error('共享目录工作区目前需要远端 Mac。')
 
+        if ((await realpath(config.directory).catch(() => null)) !== directory) throw mismatch()
         if (!mount) {
           const saved = session && await readSession(client, project, session.id, attempt)
           registered = Boolean(saved)
@@ -261,7 +275,8 @@ export async function runWorkspace(config) {
         }
       } catch (error) {
         if (signal.aborted) return 130
-        const retry = error?.code !== 'HC_TERMINAL_MISSING' && (
+        wrongDirectory = error?.code === 'DIRECTORY_MISMATCH'
+        const retry = wrongDirectory || error?.code !== 'HC_TERMINAL_MISSING' && (
           transport.signal.aborted || connectionError(error) || (client && (terminal.address || (config.resume && registered)))
         )
         if (!retry) throw error
@@ -282,7 +297,7 @@ export async function runWorkspace(config) {
       }
       reconnecting = true
       if (signal.aborted) break
-      progress.show('正在重连…', leftRemoteTerminal)
+      progress.show(wrongDirectory ? '恢复失败，目录不一致。' : '正在重连…', leftRemoteTerminal)
       leftRemoteTerminal = false
       await delay(backoff, undefined, { signal }).catch(error => { if (!signal.aborted) throw error })
       backoff = Math.min(15_000, backoff * 2)
@@ -306,7 +321,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       for await (const chunk of input) chunks.push(chunk)
       const { config, credentials } = JSON.parse(Buffer.concat(chunks))
       try {
-        output.write(JSON.stringify({ sessions: await discoverSessions(config, credentials ?? {}) }))
+        output.write(JSON.stringify(await discoverSessions(config, credentials ?? {})))
       } catch (error) {
         output.write(JSON.stringify({ error: error.message, fingerprint: error.fingerprint }))
       }

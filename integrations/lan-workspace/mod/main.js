@@ -3,6 +3,7 @@ import { Checkbox, Input, InputState, h_flex, v_flex } from "gpui-base";
 import { closeOverlay, machines, openOverlay, pickFolder, probeLanSessions, props, restoreLanSessions, run, setLanSshPassword, setShared, shared, theme } from "herdr";
 
 const hostsKey = "lan-workspace.hosts";
+const removedKey = "lan-workspace.removed-hosts";
 const storageKey = "last-project";
 const fields = {
   customName: ["主机名称（可选）", "公司开发机"],
@@ -29,16 +30,31 @@ function hostKey({ host, username, port, directory }) {
   return JSON.stringify([host, username, port, directory]);
 }
 
-function removedHostIds() {
-  try {
-    return JSON.parse(localStorage.getItem("removed-hosts") || "{}");
-  } catch {
-    return {};
+function formerHostId(entry, sessions) {
+  const known = shared(removedKey)?.[hostKey(entry)];
+  if (known && (!known.project || !entry.project || known.project === entry.project)) {
+    if (!entry.project && known.project) entry.project = known.project;
+    return known.id;
   }
+  // Older remove dialogs saved their lookup privately. Verified session groups
+  // still identify their archived workspaces after upgrading.
+  const groups = new Set(sessions.map(s => s.group).filter(Boolean));
+  return shared("lan-workspace.detached-legacy")?.spaces?.find(s => groups.has(s.lanGroup))?.lanHost;
 }
 
-function removedHostId(entry) {
-  return removedHostIds()[hostKey(entry)];
+function hasDetachedProject(entry) {
+  const detached = new Set((shared("lan-workspace.detached-legacy")?.spaces ?? []).map(s => s.lanHost));
+  for (const [key, saved] of Object.entries(shared(removedKey) ?? {})) {
+    if (!detached.has(saved.id)) continue;
+    const [host, user, port, directory] = JSON.parse(key);
+    if (host === entry.host && user === entry.username && port === entry.port &&
+        (directory !== entry.directory || (saved.project && entry.project && saved.project !== entry.project))) return true;
+  }
+  return false;
+}
+
+function rememberRemoved(entry) {
+  setShared(removedKey, { ...shared(removedKey), [hostKey(entry)]: { id: entry.id, project: entry.project } });
 }
 
 function validAddress(host) {
@@ -59,10 +75,11 @@ export default class LanWorkspace extends View {
     this.action = p?.action ?? "pick";
     this.entry = hosts().find(host => host.id === p?.hostId);
     this.handle = cx.focus_handle();
-    this.handle.focus();
+    if (this.action !== "resume" && this.action !== "directory-mismatch") this.handle.focus();
     this.at = 0;
     this.busy = false;
     this.error = "";
+    if (this.action === "resume") this.resume(cx);
     if (this.action !== "add" && this.action !== "edit") return;
     let prior = {};
     if (this.entry) {
@@ -84,6 +101,22 @@ export default class LanWorkspace extends View {
     this.password.on("submit", (_event, cx) => this.save(cx));
     this.remember = this.entry?.remember ?? true;
     this.inputs.customName.focus();
+  }
+
+  resume(cx) {
+    if (this.busy || !this.entry) return;
+    this.busy = true;
+    this.error = "";
+    cx.spawn(async cx => {
+      try {
+        await restoreLanSessions(this.entry.id, [props().session]);
+      } catch (error) {
+        this.error = error.message || "暂时无法接回终端。";
+      } finally {
+        this.busy = false;
+        cx.notify();
+      }
+    });
   }
 
   chooseFolder(cx) {
@@ -110,16 +143,15 @@ export default class LanWorkspace extends View {
       cx.notify();
       return;
     }
-    const duplicate = () => hosts().some(row => row.id !== this.entry?.id && row.host === host && row.username === username &&
-        row.port === Number(port) && row.directory === directory);
+    const duplicate = (dir = directory) => hosts().some(row => row.id !== this.entry?.id && row.host === host && row.username === username &&
+        row.port === Number(port) && row.directory === dir);
     if (duplicate()) {
       this.error = "此主机和共享目录已经添加。";
       cx.notify();
       return;
     }
     const entry = {
-      id: this.entry?.id ?? removedHostId({ host, username, port: Number(port), directory }) ??
-        Date.now().toString(36) + "-" + Math.random().toString(36).slice(2),
+      id: this.entry?.id ?? "",
       host, username, port: Number(port), directory, remember: this.remember,
     };
     entry.name = customName || defaultHostName(entry);
@@ -139,6 +171,7 @@ export default class LanWorkspace extends View {
     cx.spawn(async cx => {
       try {
         let sessions = [];
+        let mismatch = false;
         if (!skip) {
           let result;
           try {
@@ -158,27 +191,38 @@ export default class LanWorkspace extends View {
             return;
           }
           sessions = result.sessions ?? [];
+          entry.directory = result.directory ?? directory;
+          if (result.project) entry.project = result.project;
+          mismatch = result.directoryMismatch === true || (!sessions.length && hasDetachedProject(entry));
         }
+        const sameEntry = this.entry && hostKey(this.entry) === hostKey(entry) &&
+          !(entry.project && this.entry.project && entry.project !== this.entry.project);
+        if (sameEntry && !entry.project && this.entry.project) entry.project = this.entry.project;
+        if (!sameEntry) {
+          entry.id = formerHostId(entry, sessions) ?? Date.now().toString(36) + "-" + Math.random().toString(36).slice(2);
+        }
+        if (!customName) entry.name = defaultHostName(entry);
         const savePassword = Boolean(password && this.remember);
         if (savePassword) {
           entry.credential = Date.now().toString(36) + "-" + Math.random().toString(36).slice(2);
           await setLanSshPassword(entry, entry.credential, password);
         }
         const all = hosts();
-        if (duplicate() || (this.entry && !all.some(row => row.id === this.entry.id && row.credential === previous))) {
+        if (duplicate(entry.directory) || (this.entry && !all.some(row => row.id === this.entry.id && row.credential === previous))) {
           if (savePassword) await setLanSshPassword(entry, entry.credential, null);
           this.error = "主机列表已变更，请关闭此表单后重试。";
           return;
         }
         this.password.set_value("");
-        setShared(hostsKey, this.entry ? all.map(row => row.id === entry.id ? entry : row) : [...all, entry]);
+        if (this.entry && this.entry.id !== entry.id) rememberRemoved(this.entry);
+        setShared(hostsKey, this.entry ? all.map(row => row.id === this.entry.id ? entry : row) : [...all, entry]);
         localStorage.setItem(storageKey, JSON.stringify({ port, directory }));
         if (previous && entry.credential !== previous) {
           await setLanSshPassword(this.entry, previous, null).catch(() => {});
         }
         this.entry = entry;
         try {
-          if (sessions.length) await restoreLanSessions(entry.id, sessions);
+          if (sessions.length || mismatch) await restoreLanSessions(entry.id, sessions, mismatch);
         } catch (error) {
           this.error = error.message || "无法打开已找到的远端会话。";
           return;
@@ -208,9 +252,7 @@ export default class LanWorkspace extends View {
         if (this.entry.credential) {
           await setLanSshPassword(this.entry, this.entry.credential, null);
         }
-        const removed = removedHostIds();
-        removed[hostKey(this.entry)] = this.entry.id;
-        localStorage.setItem("removed-hosts", JSON.stringify(removed));
+        rememberRemoved(this.entry);
         setShared(hostsKey, hosts().filter(row => row.id !== this.entry.id));
         this.busy = false;
         this.close();
@@ -240,6 +282,7 @@ export default class LanWorkspace extends View {
   }
 
   key(event, cx) {
+    if (this.action === "resume" || this.action === "directory-mismatch") return;
     if (event.key === "escape") this.close();
     else if (this.action === "pick") {
       const targets = this.targets();
@@ -284,6 +327,14 @@ export default class LanWorkspace extends View {
     const root = v_flex().id("lan-workspace").w_full().min_h(0).p(18).gap(12)
       .track_focus(this.handle).on_key_down((event, cx) => this.key(event, cx))
       .text_color(t.foreground);
+    if (this.action === "directory-mismatch") {
+      return root.child(div().text_size(13).child("恢复失败，目录不一致。"))
+        .child(div().text_size(12).text_color(t.muted).child("请在原来的 Mac 上选取原共享目录，再连接这台主机。"));
+    }
+    if (this.action === "resume") {
+      return root.child(div().text_size(13).text_color(t.muted).child(this.error || "正在恢复远程终端…"))
+        .when(Boolean(this.error), el => el.child(button("lan-resume", "重试", false, (_event, cx) => this.resume(cx))));
+    }
     if (this.action === "pick") return root.child(this.picker(t));
     if ((this.action === "edit" || this.action === "remove") && !this.entry) {
       return root.child(div().text_size(13).child("找不到该公司内部主机。"))
@@ -292,7 +343,7 @@ export default class LanWorkspace extends View {
     if (this.action === "remove") {
       return root.child(div().text_size(16).font_semibold().child("移除公司内部主机？"))
         .child(div().text_size(12).text_color(t.muted).child(this.entry.name))
-        .child(div().text_size(12).text_color(t.muted).child("远端终端会继续运行。重新添加主机并选择原项目目录即可接回会话。"))
+        .child(div().text_size(12).text_color(t.muted).child("本机和远程终端都会继续运行。在这台 Mac 上重新添加主机并选择原目录，即可接回原分屏。"))
         .when(Boolean(this.error), el => el.child(div().text_size(12).text_color(t.blocked).child(this.error)))
         .child(h_flex().justify_end().gap(8)
           .child(button("lan-cancel", "取消", false, () => this.close()))

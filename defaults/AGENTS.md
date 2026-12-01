@@ -621,7 +621,9 @@ The main ones:
   New shared terminals run in the remote Herdr Core. The launcher restores
   the SMB connection and reattaches after a network interruption. Removing a
   company host detaches its viewers. Add the host with the original SSH
-  account and project on the same Mac to restore its remote sessions.
+  account and project on the same Mac to restore both remote terminals and live
+  local splits in their original panes. A different Mac or project with
+  unmatched live sessions shows a recovery message in the workspace.
   Explicitly closing a terminal ends its remote session.
   For a saved SSH machine on macOS, Settings → Hosts can verify and remember
   its password in Keychain. The app uses it when the core requests a login.

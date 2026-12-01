@@ -24,8 +24,8 @@ export interface LanSession {
   spaceName: string;
   tabName: string;
 }
-export function probeLanSessions(host: object, password?: string | null, fingerprint?: string | null): Promise<{ sessions?: LanSession[]; fingerprint?: string; error?: string }>;
-export function restoreLanSessions(hostId: string, sessions: LanSession[]): Promise<void>;
+export function probeLanSessions(host: object, password?: string | null, fingerprint?: string | null): Promise<{ sessions?: LanSession[]; directory?: string; project?: string; directoryMismatch?: boolean; fingerprint?: string; error?: string }>;
+export function restoreLanSessions(hostId: string, sessions: LanSession[], directoryMismatch?: boolean): Promise<void>;
 
 /** Whether the Mac app has its Keychain helper for saved SSH machines. */
 export function machineSshPasswordsAvailable(): boolean;
