@@ -3,7 +3,7 @@ import { randomBytes } from 'node:crypto'
 import { createConnection } from 'node:net'
 import { basename } from 'node:path'
 import { createInterface } from 'node:readline'
-import { quoteShell } from './shell.mjs'
+import { quoteShell, smbGitConfigPath } from './shell.mjs'
 import { buildSmbServer } from './build-smb-server.mjs'
 import { runRemote } from './ssh.mjs'
 
@@ -157,6 +157,11 @@ test -x /sbin/mount_smbfs || exit 48
 root=${quoteShell(this.#root)}
 if [ ! -d "$root" ]; then /bin/mkdir -m 700 "$root"; fi
 ${privateRoot(this.#root, this.path)}
+git_config=${quoteShell(smbGitConfigPath(this.path))}
+if [ ! -f "$git_config" ]; then
+  tmp=$(/usr/bin/mktemp "$root/.git-config.XXXXXXXX")
+  printf '%s\\n' '[core]' '  fileMode = false' > "$tmp" && /bin/mv -f "$tmp" "$git_config"
+fi
 if [ ! -d "$path" ]; then /bin/mkdir "$path"; fi
 ${deviceCheck()}
 if [ "$project_device" = "$parent_device" ]; then
@@ -218,6 +223,7 @@ if [ -d "$path" ]; then
   fi
   /bin/rmdir "$path"
 fi
+/bin/rm -f ${quoteShell(smbGitConfigPath(this.path))}
 /bin/rmdir "$root"`
     await runRemote(client, `/bin/sh -c ${quoteShell(script)}`, { timeout: 6_000 })
   }

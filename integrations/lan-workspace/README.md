@@ -55,9 +55,11 @@ the saved host so a caller cannot override it with a different folder.
 
 The SSH server must allow loopback reverse forwarding. The remote Mac uses
 its existing `mount_smbfs`. SSH and the SMB mount stay active while the
-terminal runs. Only the selected project directory is shared. The SMB
-filesystem excludes environment files, Git metadata, dependency folders,
-symbolic links and hard links.
+terminal runs. Only the selected project directory is shared. Regular project files and directories, including
+Git metadata, environment files and dependency folders, are shared by name.
+Symbolic links and multiply linked files are excluded. Git in a new shared
+terminal ignores execute bits synthesized by the macOS SMB client for
+repositories inside that mount.
 
 Remote saves write through to the Mac project directory. Type `exit` in
 the remote terminal to unmount. The workspace uses whichever CLI is already

@@ -93,7 +93,7 @@ exec ${[this.core, ...args].map(quoteShell).join(' ')}`)
     if (!record && !this.address && !this.resume) {
       record = await this.#json(client, [
         'run', '--json', '--bg', '--no-parent', '--no-notify', '--outlive-parent',
-        '--name', this.name, '--cwd', path, '--', '/bin/sh', '-c', workspaceTerminalCommand(startup, argv),
+        '--name', this.name, '--cwd', path, '--', '/bin/sh', '-c', workspaceTerminalCommand(startup, argv, path),
       ], signal)
     }
     if (!record?.address || (this.address && record.address !== this.address)) {

@@ -1,11 +1,28 @@
+import { basename, dirname, join } from 'node:path'
+
 export function quoteShell(value) {
   return "'" + value.replaceAll("'", "'\"'\"'") + "'"
 }
 
-export function workspaceTerminalCommand(shellDirectory, argv) {
+// Beside the mount, inside its private per-session directory. The mount
+// itself can have any basename, including ".gitconfig".
+export function smbGitConfigPath(mountPath) {
+  return join(dirname(mountPath), basename(mountPath) === '.gitconfig' ? '.gitconfig-smb' : '.gitconfig')
+}
+
+export function workspaceTerminalCommand(shellDirectory, argv, mountPath) {
   const start = argv?.length ? argv.map(quoteShell).join(' ') : '"${SHELL:-/bin/sh}" -i'
+  // The macOS SMB client synthesizes execute bits. Limit this override to
+  // repositories on this mount, leaving other repositories and local config alone.
+  const gitConfig = mountPath ? `
+    slot=\${GIT_CONFIG_COUNT:-0}
+    if [[ "$slot" =~ ^(0|[1-9][0-9]*)$ ]]; then
+      export "GIT_CONFIG_KEY_$slot="${quoteShell(`includeIf.gitdir:${dirname(mountPath)}/.path`)}
+      export "GIT_CONFIG_VALUE_$slot="${quoteShell(smbGitConfigPath(mountPath))}
+      export GIT_CONFIG_COUNT=$((slot + 1))
+    fi` : ''
   // SSH exec can inherit an ASCII locale even when the local terminal uses UTF-8.
-  const script = `${shellDirectory} && {
+  const script = `${shellDirectory} && {${gitConfig}
     if [ "$(/usr/bin/locale charmap 2>/dev/null)" != UTF-8 ]; then
       unset LC_ALL
       export LC_CTYPE=en_US.UTF-8

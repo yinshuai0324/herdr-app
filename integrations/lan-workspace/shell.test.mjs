@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { quoteShell, workspaceTerminalCommand } from './shell.mjs'
+import { quoteShell, smbGitConfigPath, workspaceTerminalCommand } from './shell.mjs'
 
 test('a shared terminal can list Chinese file names in an ASCII SSH environment', { skip: process.platform !== 'darwin' }, () => {
   const root = mkdtempSync(join(tmpdir(), 'herdr-ssh-locale-'))
@@ -45,5 +45,32 @@ test('a denied volume lists the remote permission to grant and still starts the 
     assert.match(result.stderr, /远端 Mac 拒绝了共享目录访问。.*Herdr Core.*网络宗卷/)
   } finally {
     rmSync(project, { recursive: true, force: true })
+  }
+})
+
+test('SMB Git ignores synthesized modes only on the shared mount', { skip: process.platform !== 'darwin' }, () => {
+  const root = mkdtempSync('/private/tmp/duodian-git-mode-')
+  const mount = join(root, 'session', '.gitconfig')
+  const local = join(root, 'local')
+  const git = (repo, ...args) => execFileSync('/usr/bin/git', ['-C', repo, ...args])
+  try {
+    for (const repo of [mount, local]) {
+      mkdirSync(repo, { recursive: true })
+      git(repo, 'init', '-q')
+      git(repo, 'config', 'core.filemode', 'true')
+    }
+    writeFileSync(smbGitConfigPath(mount), '[core]\nfileMode = false\n')
+    const config = (repo, key) => {
+      const command = workspaceTerminalCommand('true', ['/usr/bin/git', '-C', repo, 'config', '--get', key], mount)
+      return execFileSync('/bin/sh', ['-c', command], { encoding: 'utf8', env: {
+        GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
+        GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'test.preserved', GIT_CONFIG_VALUE_0: 'yes',
+      } }).trim()
+    }
+    assert.equal(config(mount, 'core.filemode'), 'false')
+    assert.equal(config(local, 'core.filemode'), 'true')
+    assert.equal(config(mount, 'test.preserved'), 'yes')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
   }
 })

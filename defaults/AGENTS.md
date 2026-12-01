@@ -617,7 +617,8 @@ The main ones:
   Use `space.new {machine: "lan:<id>"}`
   from scripts, with the host ID from shared `lan-workspace.hosts`.
   Its embedded terminals, tabs and splits open over SSH in the saved SMB
-  project. The remote mount path ends with the project's directory name.
+  project, including nested Git repositories, environment files and dependency
+  directories. The remote mount path ends with the project's directory name.
   New shared terminals run in the remote Herdr Core. The launcher restores
   the SMB connection and reattaches after a network interruption. Removing a
   company host detaches its viewers. Add the host with the original SSH

@@ -22,11 +22,6 @@ type projectFile struct {
 
 func (f *projectFile) Size() int64 { return f.size }
 
-func privateName(name string) bool {
-	name = strings.ToLower(name)
-	return name == ".git" || name == "node_modules" || name == ".env" || strings.HasPrefix(name, ".env.")
-}
-
 func visibleEntry(stat unix.Stat_t) bool {
 	kind := stat.Mode & unix.S_IFMT
 	return kind == unix.S_IFDIR || (kind == unix.S_IFREG && stat.Nlink == 1)
@@ -41,7 +36,7 @@ func (project *projectFS) parent(path string) (int, string, error) {
 		parts[0] = "."
 	} else {
 		for _, part := range parts {
-			if part == "" || part == "." || part == ".." || privateName(part) {
+			if part == "" || part == "." || part == ".." {
 				return -1, "", fs.ErrPermission
 			}
 		}
@@ -93,7 +88,19 @@ func (project *projectFS) open(path string, flags int, perm os.FileMode) (*proje
 }
 
 func (project *projectFS) OpenFile(path string) (filesystem.File, error) {
-	return project.open(path, unix.O_RDWR, 0)
+	file, err := project.open(path, unix.O_RDWR, 0)
+	if err == nil {
+		return file, nil
+	}
+	if !errors.Is(err, unix.EACCES) && !errors.Is(err, unix.EPERM) && !errors.Is(err, unix.EROFS) {
+		return nil, err
+	}
+	// Git packfiles are commonly 0444 and too large for the whole-file fallback.
+	file, err = project.open(path, unix.O_RDONLY, 0)
+	if err != nil {
+		return nil, err
+	}
+	return struct{ filesystem.File }{file}, nil
 }
 
 func (project *projectFS) ReadFile(path string) ([]byte, error) {
@@ -166,10 +173,8 @@ func (project *projectFS) ListDir(path string) ([]filesystem.DirEntry, error) {
 	}
 	entries := make([]filesystem.DirEntry, 0, len(names))
 	for _, child := range names {
-		if !privateName(child) {
-			if stat, err := statEntry(fd, child); err == nil {
-				entries = append(entries, filesystem.NewDirEntry(stat.Ino, child, uint8(stat.Mode>>12)))
-			}
+		if stat, err := statEntry(fd, child); err == nil {
+			entries = append(entries, filesystem.NewDirEntry(stat.Ino, child, uint8(stat.Mode>>12)))
 		}
 	}
 	return entries, nil
