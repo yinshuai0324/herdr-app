@@ -627,8 +627,8 @@ fn brand_leaves_room_for_macos_traffic_lights_only_outside_full_screen(cx: &mut 
     cx.update(herdr_shell::init);
     let staged = Staged::new();
     for (fullscreen, width, zoom, inset, mark, name) in [
-        (false, 268, 1.0, 92., Some(24.), true),
-        (true, 268, 1.0, 14., Some(24.), true),
+        (false, 268, 1.0, 92., Some(28.), true),
+        (true, 268, 1.0, 14., Some(28.), true),
         (false, 268, 0.5, 168., Some(40.), false),
         (false, 160, 1.0, 76., Some(24.), false),
         (false, 76, 1.0, 6., None, false),
@@ -639,12 +639,33 @@ fn brand_leaves_room_for_macos_traffic_lights_only_outside_full_screen(cx: &mut 
         values.get_mut("settings").unwrap()["zoom"] = json!(zoom);
         let tree = describe_with_values(cx, &staged, "mods/workspace-chrome", values, None).unwrap();
         assert!(tree.lines().next().unwrap().contains(&format!(".pl[Number({inset:.1})]")), "{tree}");
-        assert_eq!(tree.contains("duodian-logo.svg"), mark.is_some(), "{tree}");
-        assert_eq!(tree.contains("duodian-badge.svg"), mark.is_some(), "{tree}");
+        assert_eq!(tree.contains(r#"image "mods/workspace-chrome/duodian-logo.png""#), mark.is_some(), "{tree}");
         if let Some(size) = mark {
             assert!(tree.contains(&format!(".size[Number({size:.1})]")), "{tree}");
         }
         assert_eq!(tree.contains("多点终端"), name, "{tree}");
+    }
+}
+
+#[gpui::test]
+fn brand_images_in_the_frame_are_packaged_rgba_pngs(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    for (entry, filename, size) in [
+        ("frame/settings", "duodian-logo-large.png", 96),
+        ("frame/welcome", "duodian-logo.png", 56),
+        ("frame/whatsnew", "duodian-logo.png", 56),
+    ] {
+        let mut p = props();
+        p["section"] = json!("about");
+        let tree = describe(cx, &staged, entry, true, p, updates("current", "current"), None).unwrap();
+        let path = format!("mods/workspace-chrome/{filename}");
+        assert!(tree.contains(&format!("image {path:?}")), "{entry}: {tree}");
+        let png = image::open(staged.0.join(path)).unwrap().into_rgba8();
+        assert_eq!(png.dimensions(), (size, size));
+        assert_eq!(png.get_pixel(0, 0)[3], 0);
+        assert!(png.pixels().any(|p| p[0] > 120 && p[1] < 50 && p[2] < 60 && p[3] == 255));
+        assert!(png.pixels().any(|p| p[0] > 235 && p[1] > 220 && p[2] > 210 && p[3] == 255));
     }
 }
 

@@ -496,7 +496,7 @@ export default class Welcome extends View {
           .items_center()
           .border_b(1)
           .border_color(t.border)
-          .child(image("mods/workspace-chrome/duodian-logo.svg").w(24).h(24).flex_none())
+          .child(image("mods/workspace-chrome/duodian-logo.png").w(24).h(24).flex_none())
           .child(div().text_size(14).font_semibold().text_color(t.foreground).child("欢迎使用多点终端"))
           .child(div().px(6).py(0.5).rounded(5).border_1().border_color(t.input).text_color(t.muted).text_size(10.5).font_semibold().child("测试版"))
           .child(div().flex_1())

@@ -1,4 +1,4 @@
-import { View, div, svg } from "gpui-kit";
+import { View, div, image, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { theme, run, props, window, shared, setShared, updates, layout, settings } from "herdr";
 
@@ -48,7 +48,7 @@ export default class WorkspaceChrome extends View {
         .child(row("machine", "plus", "添加主机", true, () => run("mod.open", { name: "machine-add" })));
     }
     const zoom = settings()?.zoom ?? 1;
-    const iconSize = Math.max(24, 20 / zoom);
+    const iconSize = Math.max(28, 20 / zoom);
     const lights = window()?.platform === "macos" && !window()?.fullscreen && !collapsed;
     // AppKit's window buttons stay at a fixed size even when the UI zooms out.
     const compact = lights && width < 92 / zoom + iconSize + 70;
@@ -60,9 +60,7 @@ export default class WorkspaceChrome extends View {
     const markSize = Math.min(iconSize, brandWidth);
     return h_flex().size_full().bg(t.chrome).pl(left).pr(right).gap(gap).items_center().text_size(13.5)
       .when(!collapsed, el => el.child(h_flex().flex_1().min_w(0).gap(8).items_center()
-        .when(markSize * zoom >= 16, brand => brand.child(div().relative().size(markSize).flex_none()
-          .child(svg("mods/workspace-chrome/duodian-badge.svg").absolute().inset_0().size_full().text_color("#9A0D20"))
-          .child(svg("mods/workspace-chrome/duodian-logo.svg").absolute().inset_0().size_full().text_color("#FFF8EF"))))
+        .when(markSize * zoom >= 16, brand => brand.child(image("mods/workspace-chrome/duodian-logo.png").size(markSize).flex_none()))
         .when(brandWidth >= iconSize + 22, brand => brand.child(div().min_w(0).truncate().font_semibold().text_color(t.foreground).child("多点终端")))))
       .when(!collapsed, el => el.child(this.button("search", svg("mods/workspace-chrome/search.svg").size(15), () => run("mod.open", { name: "picker" }))))
       // On the macOS rail the traffic lights fill the row; the agents list's » unfolds it.

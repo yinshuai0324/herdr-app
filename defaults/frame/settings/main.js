@@ -902,7 +902,7 @@ export default class Settings extends View {
     const paragraph = (text) => div().text_size(13.5).line_height("21px").text_color(t.muted).child(text);
     return v_flex().id("st-about").w_full().max_w(530).gap(14)
       .child(h_flex().items_center().gap(14).pb(4)
-        .child(image("mods/workspace-chrome/duodian-logo.svg").size(44).flex_none())
+        .child(image("mods/workspace-chrome/duodian-logo-large.png").size(44).flex_none())
         .child(v_flex().gap(4)
           .child(div().text_size(22).font_semibold().text_color(t.foreground).child("多点终端"))
           .child(div().text_size(12.5).text_color(t.dim).child(`版本 ${version}`))))
