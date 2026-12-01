@@ -21,8 +21,9 @@ are needed on the local Mac only.
 
 “添加主机” opens “公司内部登录” by default. Enter the remote Mac's IP address, SSH
 user and port, and choose a local project. You can enter the SSH password
-before saving the host. Herdr stores it in the Mac Keychain. Select the host in
-“新建工作区”. Its first terminal, new tabs, and splits open on the remote Mac
+before saving the host. Herdr stores it in the Mac Keychain. Use the plus
+button beside the saved host in the workspace sidebar to create a session
+under that host. Its first terminal, new tabs, and splits open on the remote Mac
 in the mounted project. On the first connection, verify the SSH host
 fingerprint in the embedded terminal. Herdr then uses the saved password,
 associating it with the verified host key. If you leave the password

@@ -40,6 +40,7 @@ const RAIL_CELL = 32;
 const SIDE_MIN = 48;
 const railCell = (el) => h_flex().flex_none().justify_center().child(el);
 const where = (s, ps) => JSON.stringify([s.machine ?? null, place(s, ps)]);
+const spaceGroup = (s) => s.lanHost ? `lan:${s.lanHost}` : s.machine ?? null;
 const base = (path) => path.replace(/\/+$/, "").split("/").pop();
 // A repo's name from its git folder: the folder holding .git, a bare repo's own
 // name, or the folder holding a hidden bare repo (<project>/.bare).
@@ -321,19 +322,22 @@ export default class Spaces extends View {
   // Spaces in order, each worktree space moved under its main checkout's.
   ordered() {
     const sp = spaces(), ps = panes();
-    const ready = (w) => this.shown.has(w.id) || where(w, ps) in this.git || Date.now() - (this.born[w.id] ??= Date.now()) > 1500;
+    const ready = (w) => w.lanHost || this.shown.has(w.id) || where(w, ps) in this.git || Date.now() - (this.born[w.id] ??= Date.now()) > 1500;
     for (const w of sp) if (!this.shown.has(w.id) && ready(w)) this.shown.add(w.id);
     const list = sp.map((w, i) => ({ w, i, g: this.git[where(w, ps)] ?? null }));
-    const mains = new Set(list.filter((r) => r.g && !r.g.linked).map((r) => r.g.repo));
-    const nested = (r) => r.g?.linked && mains.has(r.g.repo);
+    const repo = (r) => JSON.stringify([spaceGroup(r.w), r.g.repo]);
+    const mains = new Set(list.filter((r) => r.g && !r.g.linked).map(repo));
+    const nested = (r) => r.g?.linked && mains.has(repo(r));
     const out = [];
     const placed = new Set(); // repos whose worktrees are listed (under the first of its spaces)
     for (const r of list) {
       if (nested(r)) continue;
       out.push({ ...r, tree: null });
-      if (!r.g || r.g.linked || placed.has(r.g.repo)) continue;
-      placed.add(r.g.repo);
-      const kids = list.filter((k) => nested(k) && k.g.repo === r.g.repo);
+      if (!r.g || r.g.linked) continue;
+      const key = repo(r);
+      if (placed.has(key)) continue;
+      placed.add(key);
+      const kids = list.filter((k) => nested(k) && repo(k) === key);
       kids.forEach((k, n) => out.push({ ...k, tree: n === kids.length - 1 ? "└─" : "├─" }));
     }
     // Simulate the batch so later indexes include earlier moves. An attempted
@@ -362,6 +366,9 @@ export default class Spaces extends View {
   grouped(t, collapsed) {
     const rows = this.ordered();
     const draw = (r) => (collapsed ? this.compact(r, t) : this.row(r, t));
+    const saved = shared("lan-workspace.hosts");
+    const sharedHosts = new Map(Array.isArray(saved) ? saved.map(host => [`lan:${host.id}`, host]) : []);
+    const group = (w) => w.lanHost && sharedHosts.has(spaceGroup(w)) ? spaceGroup(w) : w.machine ?? null;
     // Where the active space's row lands among the children this returns: the list scrolls by its direct
     // children, and machine headers, login notes and loading rows count too.
     this.activeAt = -1;
@@ -370,17 +377,19 @@ export default class Spaces extends View {
     const loading = m => {
       const layout = machines().find(k => k.name === m)?.layout;
       return layout === "loading" || (!layout && this.machines.some(k => k.name === m && k.state === "connected"))
-        || spaces().some(s => (s.machine ?? null) === m && !this.shown.has(s.id));
+        || spaces().some(s => group(s) === m && !this.shown.has(s.id));
     };
     const loadingRow = m => h_flex().id(`machine-loading-${m ?? "local"}`).h(28).flex_none().px(collapsed ? 0 : 8).items_center().when(collapsed, el => el.justify_center()).text_size(12).text_color(t.dim).child(collapsed ? "…" : "正在加载…");
-    if (!remote.length) {
+    if (!remote.length && !sharedHosts.size) {
       if (loading(null) && !rows.length) return [loadingRow(null)];
       this.activeAt = rows.findIndex(r => r.w.active);
       return rows.map(draw);
     }
-    const machineNames = [null, ...remote];
+    const machineNames = [null, ...remote, ...sharedHosts.keys()];
     return machineNames.flatMap((m) => {
-      const mine = rows.filter((r) => (r.w.machine ?? null) === m);
+      const mine = rows.filter((r) => group(r.w) === m);
+      const host = sharedHosts.get(m);
+      const label = host?.name ?? m ?? "本机";
       const repair = this.reconnecting[m];
       const machine = this.machines.find(k => k.name === m) ?? repair?.machine;
       const connected = !m || machine?.state === "connected";
@@ -390,7 +399,10 @@ export default class Spaces extends View {
       const icon = svg(`mods/workspace-chrome/${m ? "server" : "monitor"}.svg`).size(13).flex_none();
       const badge = div().absolute().right(-3).bottom(-2).size(6).rounded(3).border_1().border_color(t.chrome).bg(connected ? t.ansi2 : t.dim);
       const head = h_flex().id(`machine-${m ?? "local"}`).h(26).flex_none().px(collapsed ? 0 : 8).gap(7).items_center().text_size(11).text_color(t.dim)
-        .when(collapsed, el => el.mt(4).w(RAIL_CELL).justify_center().rounded(6).tooltip(login ? `${m} 需要登录。请运行 ${login}。点击可复制。` : m ? `${m} · ${connected ? "已连接" : machineState(machine?.state)}` : "本机"))
+        .when(collapsed, el => el.mt(4).w(RAIL_CELL).justify_center().rounded(6)
+          .tooltip(host ? label : login ? `${m} 需要登录。请运行 ${login}。点击可复制。` : m ? `${m} · ${connected ? "已连接" : machineState(machine?.state)}` : "本机"))
+        .when(!collapsed && Boolean(host), el => el.tooltip(label))
+        .when(collapsed && Boolean(host), el => el.gap(3))
         .cursor_pointer().hover(s => s.bg(t.hover))
         .on_click((_e, cx) => {
           if (collapsed && login) { run("app.settings", { section: "machines" }); return; }
@@ -402,19 +414,32 @@ export default class Spaces extends View {
           .flex_none().text_color(t.blocked).tooltip("断开连接时代理会停止。点击查看解决方式。")
           .on_click((_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "machine-add", kind: "dialog", width: 560 }); }).child("⚠")))
         .when(!collapsed, el => el.child(icon))
-        .when(collapsed, el => el.child(div().relative().flex_none().child(icon).when(Boolean(m), el => el.child(badge))))
-        .when(!collapsed, el => el.child(div().flex_1().truncate().child(m ?? "本机"))
-          .when(!connected && !rebuilt && !login, el => el.child(div().flex_none().child(machineState(machine?.state))))
+        .when(collapsed, el => el.child(div().relative().flex_none().child(icon).when(Boolean(m) && !host, el => el.child(badge))))
+        .when(!collapsed, el => el.child(div().flex_1().min_w(0).truncate().child(label))
+          .when(!host && !connected && !rebuilt && !login, el => el.child(div().flex_none().child(machineState(machine?.state))))
           .when(rebuilt, el => el.child(h_flex().flex_none().gap(3).items_center()
             .child(div().max_w(140).truncate().child(repair?.error || "已重建 ·"))
             .child(div().id(`machine-connect-${m}`).text_color(repair?.error ? t.blocked : t.muted)
               .hover(s => s.text_color(t.foreground))
               .tooltip(repair?.error || "此主机已重建或替换。点击连接到新的主机。")
               .on_click((_e, cx) => { cx.stop_propagation(); this.reconnect(machine, cx); })
-              .child(repair?.busy ? "正在连接…" : "连接"))))
-          .when(connected, el => el.child(div().id(`machine-add-${m ?? "local"}`).flex_none().px(4).rounded(4).hover(s => s.bg(t.hover).text_color(t.foreground))
-            .on_click((_e, cx) => { cx.stop_propagation(); run("space.new", { machine: m ?? "" }); }).child("+")))
-          .child(div().size(6).rounded(3).flex_none().bg(connected ? t.ansi2 : t.dim))
+              .child(repair?.busy ? "正在连接…" : "连接")))))
+        .when(Boolean(host) || (!collapsed && connected), el => el.child(div().id(`machine-add-${m ?? "local"}`).flex_none().px(collapsed ? 2 : 4).rounded(4)
+          .cursor_pointer().tooltip(host ? "新建终端会话" : "在此主机新建工作区").hover(s => s.bg(t.hover).text_color(t.foreground))
+          .on_click((_e, cx) => {
+            cx.stop_propagation();
+            if (!host) { run("space.new", { machine: m ?? "" }); return; }
+            const names = new Set(spaces().filter(s => s.lanHost === host.id).map(s => s.name));
+            let number = 1;
+            while (names.has(`终端 ${number}`)) number += 1;
+            if (this.folded.delete(m)) {
+              localStorage.setItem("machines.folded", JSON.stringify([...this.folded]));
+              cx.notify();
+            }
+            run("space.new", { machine: m, name: `终端 ${number}` });
+          }).child("+")))
+        .when(!collapsed, el => el
+          .when(!host, el => el.child(div().size(6).rounded(3).flex_none().bg(connected ? t.ansi2 : t.dim)))
           .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(11).flex_none()));
       const empty = h_flex().id(`machine-new-${m ?? "local"}`).h(28).flex_none().px(collapsed ? 0 : 8).gap(7).items_center().rounded(7)
         .text_size(12).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))
@@ -433,7 +458,14 @@ export default class Spaces extends View {
             .text_size(11).text_color(t.foreground).bg(t.raised).cursor_pointer().hover(s => s.bg(t.hover))
             .on_click((_e, cx) => { cx.stop_propagation(); cx.write_to_clipboard(login); this.copiedLogin = login; cx.notify(); })
             .child(this.copiedLogin === login ? "已复制" : "复制")))] : [];
-      const items = [cell(head), ...guidance, ...(folded ? [] : mine.length ? mine.map(draw) : [loading(m) ? loadingRow(m) : cell(empty)])];
+      const items = [cell(head), ...guidance];
+      if (!folded) {
+        for (const r of mine) {
+          const row = draw(r);
+          items.push(host && !collapsed ? row.pl(20) : row);
+        }
+        if (!host && !mine.length) items.push(loading(m) ? loadingRow(m) : cell(empty));
+      }
       const first = folded ? -1 : mine.findIndex(r => r.w.active);
       if (first >= 0) this.activeAt = before + 1 + guidance.length + first;
       before += items.length;
@@ -498,7 +530,7 @@ export default class Spaces extends View {
       })
       .on_mouse_move((_e, cx) => {
         const source = spaces().find(s => s.id === this.pressed);
-        const over = source && (source.machine ?? null) === (w.machine ?? null) ? w.id : null;
+        const over = source && spaceGroup(source) === spaceGroup(w) ? w.id : null;
         if (this.pressed !== null && this.over !== over) {
           this.over = over;
           cx.notify();
@@ -543,28 +575,6 @@ export default class Spaces extends View {
       .child(div().absolute().right(5).text_color(tone(t, w.status)).child(glyph(w.status))));
   }
 
-  sharedHostRows(t, collapsed, sp) {
-    const hosts = shared("lan-workspace.hosts");
-    if (!Array.isArray(hosts)) return [];
-    const rows = [];
-    for (const host of hosts) {
-      const matches = (space) => space.lanHost === host.id && space.folder === host.directory;
-      if (sp.some(space => matches(space) && this.shown.has(space.id))) continue;
-      const row = h_flex().id(`shared-host-${host.id}`).h(rowHeight({})).flex_none()
-        .px(8).gap(9).items_center().rounded(8).hover(s => s.bg(t.hover))
-        .cursor_pointer().tooltip(`连接 ${host.name}`)
-        .on_click(() => {
-          const space = spaces().find(matches);
-          if (space) run("space.select", { id: space.id });
-          else run("space.new", { machine: `lan:${host.id}` });
-        })
-        .child(svg("mods/workspace-chrome/server.svg").size(18).flex_none().text_color(t.muted));
-      if (collapsed) rows.push(railCell(row.w(RAIL_CELL).px(0).justify_center()));
-      else rows.push(row.child(div().min_w(0).truncate().text_color(t.foreground).child(host.name)));
-    }
-    return rows;
-  }
-
   render() {
     const t = theme();
     const collapsed = narrow();
@@ -598,6 +608,6 @@ export default class Spaces extends View {
         // A block above (another mod's) growing, or the window resizing, shrinks this list and can push the active space out.
         .on_size_change((_size, cx) => { if (this.activeAt >= 0) { this.scroll.scroll_to_item(this.activeAt); cx.notify(); } })
         .on_mouse_up("left", (_e, cx) => { this.pressed = null; cx.notify(); })
-        .children([...list, ...this.sharedHostRows(t, collapsed, sp)]));
+        .children(list));
   }
 }

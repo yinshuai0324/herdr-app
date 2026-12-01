@@ -15,19 +15,32 @@ function harness(replies: unknown[] = [], storage = new Map<string, string>(), s
   const commands: { name: string; args: unknown }[] = [];
   const sharedValues = new Map<string, unknown>();
   const handlers: Record<string, (...args: any[]) => void> = {};
+  const handlersById = new Map<string, typeof handlers>();
   const env = { layout: null as unknown };
   // The list's scroll position: the requests the view makes are what the sidebar would scroll by.
   const ScrollHandle = { new: () => ({ calls: [] as number[], scroll_to_item(index: number) { this.calls.push(index); } }) };
   const theme = () => new Proxy({}, { get: () => "#000000" });
   const tracked: unknown[] = [];
   const labels: string[] = [];
-  const element: any = new Proxy({}, { get: (_, method) => (...args: any[]) => {
-    if (String(method).startsWith("on_")) handlers[String(method)] = args.at(-1);
-    if (method === "track_scroll") tracked.push(args[0]);
-    if (method === "when" && args[0]) args[1](element);
-    if (method === "child" && typeof args[0] === "string") labels.push(args[0]);
+  const makeElement = () => {
+    let id: string | undefined;
+    const element: any = new Proxy({}, { get: (_, method) => (...args: any[]) => {
+      if (method === "id") id = args[0];
+      if (String(method).startsWith("on_")) {
+        handlers[String(method)] = args.at(-1);
+        if (id) {
+          const byId = handlersById.get(id) ?? {};
+          byId[String(method)] = args.at(-1);
+          handlersById.set(id, byId);
+        }
+      }
+      if (method === "track_scroll") tracked.push(args[0]);
+      if (method === "when" && args[0]) args[1](element);
+      if (method === "child" && typeof args[0] === "string") labels.push(args[0]);
+      return element;
+    } });
     return element;
-  } });
+  };
   const Spaces = new Function("View", "hc", "localStorage", "spaces", "panes", "run", "v_flex", "h_flex", "div", "svg", "shared", "machines", "exec", "window", "watchFolder", "ScrollHandle", "theme", "layout", "setShared", `${source}; return Spaces;`)(
     class {},
     async (args: string[]) => {
@@ -42,7 +55,7 @@ function harness(replies: unknown[] = [], storage = new Map<string, string>(), s
       if (name === "space.move") moves.push(args);
       else commands.push({ name, args });
     },
-    ...Array(4).fill(() => element), (key: string) => sharedValues.get(key) ?? null, () => availability, execGit, () => ({ active: true }), watch,
+    ...Array(4).fill(makeElement), (key: string) => sharedValues.get(key) ?? null, () => availability, execGit, () => ({ active: true }), watch,
     ScrollHandle, theme, () => env.layout, () => {},
   );
   const view = new Spaces();
@@ -50,7 +63,7 @@ function harness(replies: unknown[] = [], storage = new Map<string, string>(), s
   view.folded = new Set(["cloud"]);
   view.refreshMachines = () => {};
   const cx = { timer: { every() {} }, notify() {}, spawn(fn: (cx: unknown) => Promise<unknown>) { tasks.push(fn(cx)); } };
-  return { view, calls, tasks, cx, storage, moves, commands, sharedValues, handlers, snapshot, availability, env, tracked, labels };
+  return { view, calls, tasks, cx, storage, moves, commands, sharedValues, handlers, handlersById, snapshot, availability, env, tracked, labels };
 }
 
 test("git grouping reads refs for normal, detached, unborn and bare worktrees", async () => {
@@ -521,37 +534,52 @@ test("the narrow rail reveals the same child", () => {
   expect(h.view.scroll.calls).toEqual([2]);
 });
 
-test("a saved shared host opens from the sidebar and its workspace takes over the row", () => {
+test("saved shared hosts keep a header and a plus button while sessions open and close", () => {
   const h = withHandle(scrollHarness(spaceList(["local"], "local")));
   const host = { id: "shared", name: "project · dev@example", directory: "/project" };
-  const t = new Proxy({}, { get: () => "#000000" });
-  const shortcuts = (collapsed = false) => h.view.sharedHostRows(t, collapsed, h.snapshot);
-  expect(shortcuts()).toHaveLength(0);
-  h.sharedValues.set("lan-workspace.hosts", [host]);
-  h.view.render();
+  const other = { id: "other", name: "other · dev@example", directory: "/project" };
+  const render = () => {
+    h.handlersById.clear();
+    h.labels.length = 0;
+    h.view.render();
+  };
+  const click = (id: string) => h.handlersById.get(id)!.on_click({}, { ...h.cx, stop_propagation() {} });
+  render();
+  expect(h.handlersById.has("machine-add-lan:shared")).toBe(false);
+  h.sharedValues.set("lan-workspace.hosts", [host, other]);
+  render();
   expect(h.labels).toContain(host.name);
   expect(h.commands).toEqual([]);
-  expect(shortcuts(true)).toHaveLength(1);
-  const click = h.handlers.on_click;
-  click();
-  expect(h.commands.pop()).toEqual({ name: "space.new", args: { machine: "lan:shared" } });
-
-  const space = { id: "sp1", name: host.name, folder: host.directory, lanHost: host.id };
-  h.snapshot.push(space);
-  click(); // The previous row can still be clicked while the new workspace's row settles.
-  expect(h.commands.pop()).toEqual({ name: "space.select", args: { id: space.id } });
-  h.view.shown.add(space.id);
-  expect(shortcuts()).toHaveLength(0);
-
-  h.sharedValues.set("lan-workspace.hosts", [{ ...host, directory: "/other" }]);
-  expect(shortcuts()).toHaveLength(1);
-  h.handlers.on_click();
-  expect(h.commands.pop()).toEqual({ name: "space.new", args: { machine: "lan:shared" } });
-  h.sharedValues.set("lan-workspace.hosts", [host]);
-  h.snapshot.pop();
-  expect(shortcuts()).toHaveLength(1);
+  click("machine-add-lan:shared");
+  expect(h.commands.pop()).toEqual({ name: "space.new", args: { machine: "lan:shared", name: "终端 1" } });
+  h.snapshot.push({ id: "sp1", name: "终端 1", folder: host.directory, lanHost: host.id });
+  render();
+  expect(h.labels).toContain(host.name);
+  click("machine-lan:shared");
+  render();
+  expect(h.labels).not.toContain("终端 1");
+  click("machine-add-lan:shared");
+  expect(h.view.folded.has("lan:shared")).toBe(false);
+  expect(h.commands.pop()).toEqual({ name: "space.new", args: { machine: "lan:shared", name: "终端 2" } });
+  h.snapshot[0].active = false;
+  h.snapshot.push({ id: "sp3", name: "其他主机的会话", folder: other.directory, lanHost: other.id });
+  h.snapshot.push({ id: "sp2", name: "终端 2", folder: host.directory, lanHost: host.id, active: true });
+  render();
+  const relevant = [host.name, other.name, "终端 1", "终端 2", "其他主机的会话"];
+  expect(h.labels.filter(label => relevant.includes(label))).toEqual([
+    host.name, "终端 1", "终端 2", other.name, "其他主机的会话",
+  ]);
+  expect(h.view.scroll.calls.at(-1)).toBe(4);
+  h.env.layout = { id: "sidebar", size: { px: 100 } };
+  render();
+  click("machine-add-lan:other");
+  expect(h.commands.pop()).toEqual({ name: "space.new", args: { machine: "lan:other", name: "终端 1" } });
+  h.snapshot.splice(1);
+  render();
+  expect(h.handlersById.has("machine-add-lan:shared")).toBe(true);
   h.sharedValues.set("lan-workspace.hosts", []);
-  expect(shortcuts()).toHaveLength(0);
+  render();
+  expect(h.handlersById.has("machine-add-lan:shared")).toBe(false);
 });
 
 test("the list reveals the active space again when its own size changes, and only then", () => {
