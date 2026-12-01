@@ -24,7 +24,8 @@ Mac's IP address, SSH user and port, and choose a local project. You can enter t
 before saving the host. Herdr stores it in the Mac Keychain. Use the plus
 button beside the saved host in the workspace sidebar to create a session
 under that host. Its first terminal, new tabs, and splits open on the remote Mac
-in the mounted project. On the first connection, verify the SSH host
+in the mounted project. The mount path ends with the project's directory name,
+which is what the default macOS prompt shows. On the first connection, verify the SSH host
 fingerprint in the embedded terminal. Herdr then uses the saved password,
 associating it with the verified host key. If you leave the password
 blank or the host rejects it, enter a password when prompted. With

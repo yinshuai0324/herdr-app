@@ -614,7 +614,8 @@ The main ones:
   Use `space.new {machine: "lan:<id>"}`
   from scripts, with the host ID from shared `lan-workspace.hosts`.
   Its embedded terminals, tabs and splits open over SSH in the saved SMB
-  project. The local project path is fixed by the saved host. `spaces()`
+  project. The remote mount path ends with the project's directory name.
+  The local project path is fixed by the saved host. `spaces()`
   identifies this kind of workspace with `lanHost`.
 - Tabs: `tab.new {name?, space?, folder?, argv?, task?, focus?}` (argv: an
   agent to run, task: its first message). Agents run in your interactive

@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { createConnection } from 'node:net'
+import { basename } from 'node:path'
 import { createInterface } from 'node:readline'
 import { quoteShell } from './shell.mjs'
 import { buildSmbServer } from './build-smb-server.mjs'
@@ -12,23 +13,28 @@ function reason(code, message) {
   return Object.assign(new Error(message), { name: 'LanWorkspacePrerequisiteError', reason: code })
 }
 
-function mountScript(port, username) {
+function mountScript(port, username, projectName) {
   return `set -eu
 umask 077
 test -x /sbin/mount_smbfs || exit 48
-path=$(/usr/bin/mktemp -d ${mountPath})
+root=$(/usr/bin/mktemp -d ${mountPath})
+path="$root"/${quoteShell(projectName)}
 mounted=0
 cleanup() {
   if [ "$mounted" -eq 1 ]; then
     /sbin/umount "$path" || /sbin/umount -f "$path" || return
   fi
-  /bin/rmdir "$path"
+  if [ -d "$path" ]; then
+    /bin/rmdir "$path"
+  fi
+  /bin/rmdir "$root"
 }
 trap cleanup EXIT
 trap 'exit 130' HUP INT TERM
+/bin/mkdir "$path"
 LC_ALL=C /sbin/mount_smbfs -o nobrowse,soft,forcenewsession "//${username}@${loopback}:${port}/project" "$path"
 mounted=1
-printf '\\nHERDR_SMB_READY %s\\n' "$path"
+printf '\\nHERDR_SMB_READY %s\\n' "$root"
 IFS= read -r stop || true
 `
 }
@@ -72,9 +78,9 @@ export class LanSmbMount {
       )
     }
     signal.throwIfAborted()
-    this.path = await this.#mount(remotePort, username, password)
-    const path = quoteShell(this.path)
-    this.shellDirectory = `/sbin/mount | /usr/bin/grep -F -q " on ${this.path} (smbfs" && cd -- ${path}`
+    this.path = await this.#mount(remotePort, username, password, basename(directory))
+    // A mounted project is on a different device from its private parent.
+    this.shellDirectory = `cd -- ${quoteShell(this.path)} && [ "$(/usr/bin/stat -f '%d' .)" -ne "$(/usr/bin/stat -f '%d' ..)" ]`
     return this.path
   }
 
@@ -153,7 +159,7 @@ export class LanSmbMount {
     })
   }
 
-  #mount(port, username, password) {
+  #mount(port, username, password, projectName) {
     return new Promise((resolve, reject) => {
       let output = ''
       let ready = false
@@ -163,7 +169,7 @@ export class LanSmbMount {
         () => reject(reason('smb-mount', 'The remote SMB mount timed out.')),
         20_000
       )
-      const command = `/bin/sh -c ${quoteShell(mountScript(port, username))}`
+      const command = `/bin/sh -c ${quoteShell(mountScript(port, username, projectName))}`
       this.ssh.exec(command, { pty: { term: 'dumb', rows: 24, cols: 80 } }, (error, channel) => {
         if (error || signal.aborted) {
           clearTimeout(timeout)
@@ -199,7 +205,7 @@ export class LanSmbMount {
             ready = true
             output = ''
             clearTimeout(timeout)
-            resolve(match[1])
+            resolve(`${match[1]}/${projectName}`)
           } else if (!supplied && /(?:^|\n)Password for 127\.0\.0\.1: *$/.test(output)) {
             supplied = true
             channel.write(`${password}\n`)
