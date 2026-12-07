@@ -1,0 +1,351 @@
+//! Native client for the company login gateway. Responses and passwords stay in memory.
+use serde::{Deserialize, Serialize};
+use serde::de::DeserializeOwned;
+use sha2::{Digest, Sha256};
+use std::{io::Write, process::Stdio};
+
+/// The only part of the authenticated session needed by the workbench.
+pub(crate) struct SignedInUser {
+    pub(crate) username: String,
+    pub(crate) display_name: Option<String>,
+    pub(crate) expected_ip: Option<std::net::IpAddr>,
+}
+impl gpui::Global for SignedInUser {}
+
+const BASE: &str = "https://public.duodian.cn/ys-account-hub-dkpv37/api/public/client";
+const MAX_YAML: usize = 4 * 1024 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Error {
+    Invalid, Credentials, Disabled, Expired, Limited, Offline, Gateway, Response, Storage, Profile, GuestLogout,
+}
+
+impl Error {
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::Invalid => "请输入有效的邮箱和 1–128 个字符的密码。",
+            Self::Credentials => "邮箱或密码错误。",
+            Self::Disabled => "账号已禁用或已过期，请联系管理员。",
+            Self::Expired => "登录已失效，请重新登录。",
+            Self::Limited => "账号已锁定或请求过于频繁，请稍后再试。",
+            Self::Offline => "无法连接公司登录服务，请检查网络后重试。",
+            Self::Gateway => "公司登录网关暂不可用，请稍后重试。",
+            Self::Response => "公司服务返回的数据有误，请联系管理员。",
+            Self::Storage => "无法访问登录钥匙串，请解锁后重试。",
+            Self::Profile => "无法读取或保存此邮箱的虚拟环境绑定，请检查本机工作区配置。",
+            Self::GuestLogout => "无法断开当前虚拟环境，请重试。",
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Session {
+    access_token: String,
+    refresh_token: String,
+    expires_in: u64,
+    user: User,
+    // Only populated locally after the server recognizes a pre-email session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    legacy_guest: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct User {
+    email: Option<String>,
+    #[serde(rename = "username", skip_serializing)]
+    username: Option<String>,
+    #[serde(rename = "realName", skip_serializing)]
+    real_name: Option<String>,
+}
+
+fn canonical_email(value: &str) -> Option<String> {
+    let value = value.trim();
+    let (local, domain) = value.split_once('@')?;
+    (!local.is_empty() && !domain.is_empty() && !domain.contains('@') &&
+        !value.chars().any(|c| c.is_whitespace() || c.is_control())).then(|| value.to_lowercase())
+}
+
+impl User {
+    fn email(&self) -> Result<String, Error> {
+        self.email.as_deref().and_then(canonical_email).ok_or(Error::Response)
+    }
+}
+
+impl Session {
+    fn check(&self) -> Result<(), Error> {
+        if self.refresh_token.is_empty() || self.expires_in == 0
+            || self.access_token.is_empty() || !self.access_token.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(Error::Response);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Config {
+    config_version: String,
+    user: User,
+    accounts: Option<Vec<Subscription>>,
+    proxies: Option<Vec<Proxy>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Subscription {
+    service_type: Option<String>,
+    sk: Option<String>,
+}
+
+impl Subscription {
+    fn claude_token(self) -> Option<String> {
+        let service = self.service_type?.trim().to_ascii_lowercase();
+        if !matches!(service.as_str(), "claude" | "claude code" | "claudecode" | "claude-code" | "claude_code") {
+            return None;
+        }
+        self.sk.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+    }
+}
+
+#[derive(Deserialize)]
+struct Proxy { id: String, host: Option<String>, config: Option<String> }
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Network {
+    #[serde(skip)]
+    email: String,
+    pub(crate) username: String, // Stable profile key used by the existing account registry.
+    pub(crate) guest_username: String,
+    #[serde(skip)]
+    pub(crate) display_name: Option<String>,
+    // Configuration fingerprint. Gateway access and refresh tokens stay on the Mac.
+    token: String,
+    claude_oauth_token: Option<String>,
+    proxy_yaml: String,
+    pub(crate) expected_ip: Option<std::net::IpAddr>,
+}
+
+impl Config {
+    fn network(self, session: &Session, store: &impl Store) -> Result<Network, Error> {
+        let email = self.user.email()?;
+        if email != session.user.email()? || self.config_version.trim().is_empty() {
+            return Err(Error::Response);
+        }
+        let (id, host, yaml) = self.proxies.unwrap_or_default().into_iter().find_map(|proxy| {
+            proxy.config.filter(|s| !s.trim().is_empty()).map(|yaml| (proxy.id, proxy.host, yaml))
+        }).unwrap_or_default();
+        if yaml.len() > MAX_YAML { return Err(Error::Response) }
+        let claude_oauth_token = self.accounts.unwrap_or_default().into_iter().find_map(Subscription::claude_token);
+        let identity = serde_json::to_vec(&(&session.access_token, self.config_version, id)).map_err(|_| Error::Response)?;
+        let display_name = self.user.real_name.as_deref().map(str::trim).filter(|name| !name.is_empty()).map(str::to_owned);
+        let username = store.vm_user(&email, session.legacy_guest.as_deref())?;
+        let guest_username = crate::account_profile::guest_login(&email, &username);
+        Ok(Network { email, username, guest_username, display_name, claude_oauth_token, token: format!("{:x}", Sha256::digest(identity)), proxy_yaml: yaml,
+            expected_ip: host.and_then(|ip| ip.trim().parse().ok()) })
+    }
+}
+
+impl Network {
+    fn claude_digest(&self) -> Option<[u8; 32]> {
+        self.claude_oauth_token.as_ref().map(|sk| Sha256::digest(sk.as_bytes()).into())
+    }
+
+    // The authenticated workbench starts one watcher. Only the digest lives between checks.
+    pub(crate) fn watch_claude_token(&self, cx: &gpui::App) {
+        let (email, owner) = (self.email.clone(), self.username.clone());
+        let mut applied = self.claude_digest();
+        let executor = cx.background_executor().clone();
+        cx.background_executor().spawn(async move {
+            loop {
+                executor.timer(std::time::Duration::from_secs(60)).await;
+                if matches!(refresh_claude_token(&email, &owner, &mut applied),
+                    Ok(false) | Err(Error::Expired | Error::Disabled)) { break }
+            }
+        }).detach();
+    }
+}
+
+fn refresh_claude_token(email: &str, owner: &str, applied: &mut Option<[u8; 32]>) -> Result<bool, Error> {
+    let _lock = session_lock()?;
+    // A different profile may now own the installation's Keychain entry.
+    if !Keychain.load()?.is_some_and(|s| s.user.email().ok().as_deref() == Some(email)) { return Ok(false) }
+    let Some(config) = (Client { base: BASE }).configuration(&Keychain)? else { return Ok(false) };
+    if config.username != owner || config.email != email { return Ok(false) }
+    let digest = config.claude_digest();
+    if digest != *applied {
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "username": owner, "guestUsername": config.guest_username, "claudeOauthToken": config.claude_oauth_token,
+        })).map_err(|_| Error::Response)?;
+        crate::lan_workspace::ubuntu_setup("claude-token", Some(&payload)).map_err(|_| Error::Profile)?;
+        *applied = digest;
+    }
+    Ok(true)
+}
+
+trait Store {
+    fn vm_user(&self, email: &str, legacy: Option<&str>) -> Result<String, Error>;
+    fn load(&self) -> Result<Option<Session>, Error>;
+    fn save(&self, session: &Session) -> Result<(), Error>;
+    fn forget(&self) -> Result<(), Error>;
+}
+
+struct Keychain;
+
+impl Store for Keychain {
+    fn vm_user(&self, email: &str, legacy: Option<&str>) -> Result<String, Error> {
+        crate::account_profile::bind_email(&crate::account_profile::base(), email, legacy).map_err(|_| Error::Profile)
+    }
+    fn load(&self) -> Result<Option<Session>, Error> {
+        let bytes = crate::lan_workspace::company_keychain("get", None).map_err(|_| Error::Storage)?;
+        bytes.map(|b| serde_json::from_slice(&b).map_err(|_| Error::Storage)).transpose()
+    }
+
+    fn save(&self, session: &Session) -> Result<(), Error> {
+        let secret = serde_json::to_string(session).map_err(|_| Error::Storage)?;
+        crate::lan_workspace::company_keychain("save", Some(&secret)).map(|_| ()).map_err(|_| Error::Storage)
+    }
+
+    fn forget(&self) -> Result<(), Error> {
+        crate::lan_workspace::ubuntu_setup("logout", None).map_err(|_| Error::GuestLogout)?;
+        crate::lan_workspace::company_keychain("forget", None).map(|_| ()).map_err(|_| Error::Storage)
+    }
+}
+
+#[derive(Deserialize)]
+struct Envelope {
+    code: i64,
+    #[serde(default)]
+    data: Box<serde_json::value::RawValue>,
+}
+
+enum Request<'a> {
+    Login(&'a str, &'a str),
+    Refresh(&'a str),
+    Config(&'a str),
+}
+
+struct Client<'a> { base: &'a str }
+
+impl Client<'_> {
+    fn request<T: DeserializeOwned>(&self, request: Request<'_>) -> Result<T, Error> {
+        let (route, input, post) = match request {
+            Request::Login(email, password) => ("login", serde_json::json!({ "email": email, "password": password }).to_string(), true),
+            Request::Refresh(token) => ("refresh", serde_json::json!({ "refreshToken": token }).to_string(), true),
+            Request::Config(token) => ("config", format!("Authorization: Bearer {token}\n"), false),
+        };
+        let mut command = crate::spawn::detached_command("/usr/bin/curl");
+        let proto = if cfg!(test) && self.base.starts_with("http://127.0.0.1:") { "=http" } else { "=https" };
+        command.args(["--disable", "--silent", "--proto", proto, "--connect-timeout", "8", "--max-time", "25",
+            "--max-filesize", "16777216", "--header", "Accept: application/json", "--write-out", "\n%{http_code}"]);
+        if post {
+            command.args(["--header", "Content-Type: application/json", "--data-binary", "@-"]);
+        } else {
+            command.args(["--header", "@-"]);
+        }
+        let mut child = command.arg(format!("{}/{route}", self.base)).stdin(Stdio::piped())
+            .stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|_| Error::Offline)?;
+        let sent = child.stdin.take().is_some_and(|mut pipe| pipe.write_all(input.as_bytes()).is_ok());
+        let output = child.wait_with_output().map_err(|_| Error::Offline)?;
+        if !sent || !output.status.success() { return Err(Error::Offline) }
+        let split = output.stdout.iter().rposition(|b| *b == b'\n').ok_or(Error::Response)?;
+        let raw = &output.stdout[..split];
+        let status = &output.stdout[split + 1..];
+        let http: u16 = std::str::from_utf8(status).ok().and_then(|v| v.parse().ok()).ok_or(Error::Response)?;
+        if http == 404 || http >= 500 { return Err(Error::Gateway) }
+        let envelope: Envelope = serde_json::from_slice(raw).map_err(|_| Error::Response)?;
+        match envelope.code {
+            0 if (200..300).contains(&http) => serde_json::from_str(envelope.data.get()).map_err(|_| Error::Response),
+            4001 => Err(Error::Invalid),
+            4010 => Err(Error::Credentials),
+            4011 => Err(Error::Disabled),
+            4012 => Err(Error::Expired),
+            4029 => Err(Error::Limited),
+            _ if http == 429 => Err(Error::Limited),
+            _ => Err(Error::Gateway),
+        }
+    }
+
+    fn login(&self, store: &impl Store, email: &str, password: &str) -> Result<(), Error> {
+        let email = canonical_email(email).ok_or(Error::Invalid)?;
+        if !(1..=128).contains(&password.chars().count()) { return Err(Error::Invalid) }
+        let mut session: Session = self.request(Request::Login(&email, password))?;
+        session.check()?;
+        if session.user.email()? != email { return Err(Error::Response) }
+        session.legacy_guest = None;
+        store.save(&session)
+    }
+
+    fn configuration(&self, store: &impl Store) -> Result<Option<Network>, Error> {
+        let Some(mut session) = store.load()? else { return Ok(None) };
+        session.check()?;
+        // Only the username in a previously saved pre-email Keychain entry
+        // identifies an old VM. In v1.5 this field is a mutable display name.
+        let legacy = if session.user.email.is_none() {
+            session.user.username.clone()
+        } else {
+            session.user.email()?;
+            session.legacy_guest.clone()
+        };
+        let fetch = |s: &Session| self.request::<Config>(Request::Config(&s.access_token));
+        let result = match fetch(&session) {
+            Err(Error::Expired) => (|| {
+                let mut next: Session = self.request(Request::Refresh(&session.refresh_token))?;
+                next.check()?;
+                let email = next.user.email()?;
+                if session.user.email.is_some() && session.user.email()? != email { return Err(Error::Response) }
+                next.legacy_guest = legacy.clone();
+                // Refresh rotates both tokens. Commit the pair before retrying the GET.
+                store.save(&next)?;
+                session = next;
+                fetch(&session)
+            })(),
+            other => other,
+        };
+        if matches!(result, Err(Error::Expired | Error::Disabled)) { store.forget()? }
+        let config = result?;
+        if session.user.email.is_none() {
+            session.user.email = Some(config.user.email()?);
+            session.legacy_guest = legacy;
+            store.save(&session)?;
+        }
+        config.network(&session, store).map(Some)
+    }
+}
+
+// Multiple launches can reach the login window before the workbench owns its
+// control socket. Serialize refresh + Keychain replacement across those launches.
+fn session_lock() -> Result<std::fs::File, Error> {
+    let file = std::fs::File::options().read(true).write(true).create(true).truncate(false)
+        .open(crate::account_profile::base().join("company-login.lock")).map_err(|_| Error::Storage)?;
+    file.lock().map_err(|_| Error::Storage)?;
+    Ok(file)
+}
+
+pub(crate) fn login(email: &str, password: &str) -> Result<(), Error> {
+    let _lock = session_lock()?;
+    Client { base: BASE }.login(&Keychain, email, password)
+}
+pub(crate) fn configuration() -> Result<Option<Network>, Error> {
+    let _lock = session_lock()?;
+    Client { base: BASE }.configuration(&Keychain)
+}
+pub(crate) fn select_profile(network: &Network) -> Result<bool, String> {
+    let _lock = session_lock().map_err(|e| e.message())?;
+    let session = Keychain.load().map_err(|e| e.message())?;
+    if !session.is_some_and(|s| s.user.email().ok().as_ref() == Some(&network.email)) {
+        return Err("登录账号已改变，请重试。".into());
+    }
+    let proof = serde_json::to_vec(&serde_json::json!({"username":network.username,"token":network.token}))
+        .map_err(|_| Error::Response.message())?;
+    crate::lan_workspace::select_profile(&proof)
+}
+
+pub(crate) fn logout() -> Result<(), Error> {
+    let _lock = session_lock()?;
+    Keychain.forget()
+}
+
+#[cfg(test)]
+mod tests;

@@ -3317,7 +3317,7 @@ mod tests {
 
         let menu_action = |title: &str| {
             crate::macos::menus(&[], None).into_iter()
-                .find(|menu| menu.name == "Edit").unwrap().items.into_iter()
+                .find(|menu| menu.name == "编辑").unwrap().items.into_iter()
                 .find_map(|item| match item {
                     MenuItem::Action { name, action, .. } if name == title => Some(action.as_any().downcast_ref::<ShellAction>().unwrap().clone()),
                     _ => None,
@@ -3349,11 +3349,11 @@ mod tests {
         }));
         cx.run_until_parked();
 
-        cx.dispatch_action(menu_action("Copy"));
+        cx.dispatch_action(menu_action("复制"));
         cx.run_until_parked();
         cx.update(|_, app| assert_eq!(app.read_from_clipboard().unwrap().text().as_deref(), Some("field selection")));
         cx.update(|_, app| app.write_to_clipboard(ClipboardItem::new_string("pasted\ntext".into())));
-        cx.dispatch_action(menu_action("Paste"));
+        cx.dispatch_action(menu_action("粘贴"));
         cx.run_until_parked();
         root.read_with(cx, |root, app| {
             assert_eq!(root.input.read(app).value().as_str(), "pastedtext");
@@ -3368,7 +3368,7 @@ mod tests {
             }));
             cx.run_until_parked();
             if from_menu {
-                cx.dispatch_action(menu_action("Paste"));
+                cx.dispatch_action(menu_action("粘贴"));
             } else {
                 cx.simulate_keystrokes("cmd-v");
             }
@@ -3378,7 +3378,7 @@ mod tests {
                 assert_eq!(root.input.read(app).value().as_str(), "pastedtext");
             });
             if from_menu {
-                cx.dispatch_action(menu_action("Copy"));
+                cx.dispatch_action(menu_action("复制"));
             } else {
                 cx.simulate_keystrokes("cmd-c");
             }
@@ -3390,10 +3390,10 @@ mod tests {
             terminal.focus_handle().focus(window, cx);
         }));
         cx.run_until_parked();
-        cx.dispatch_action(menu_action("Copy"));
+        cx.dispatch_action(menu_action("复制"));
         cx.run_until_parked();
         cx.update(|_, app| assert_eq!(app.read_from_clipboard().unwrap().text().as_deref(), Some("terminal selection")));
-        cx.dispatch_action(menu_action("Paste"));
+        cx.dispatch_action(menu_action("粘贴"));
         cx.run_until_parked();
         root.read_with(cx, |root, app| {
             assert!(root.terminal.read(app).typed_at.get().is_some(), "focused terminal did not receive paste");
@@ -3406,7 +3406,7 @@ mod tests {
         }));
         cx.run_until_parked();
         cx.update(|_, app| app.write_to_clipboard(ClipboardItem::new_string("find needle".into())));
-        cx.dispatch_action(menu_action("Paste"));
+        cx.dispatch_action(menu_action("粘贴"));
         cx.run_until_parked();
         root.read_with(cx, |root, app| {
             let terminal = root.terminal.read(app);
@@ -3416,7 +3416,7 @@ mod tests {
         cx.update(|window, app| root.read_with(app, |root, _| root.terminal.clone()).update(app, |terminal, cx| {
             terminal.search_input.as_ref().unwrap().update(cx, |input, cx| input.select_all(window, cx));
         }));
-        cx.dispatch_action(menu_action("Copy"));
+        cx.dispatch_action(menu_action("复制"));
         cx.run_until_parked();
         cx.update(|_, app| assert_eq!(app.read_from_clipboard().unwrap().text().as_deref(), Some("find needle")));
     }

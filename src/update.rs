@@ -87,6 +87,11 @@ pub fn is_duodian() -> bool {
     option_env!("DUODIAN_APP_VERSION").is_some() || root().as_deref().is_some_and(duodian::is_install)
 }
 
+pub(crate) fn bundled_ubuntu() -> Option<PathBuf> {
+    root().filter(|root| duodian::is_install(root))
+        .map(|root| root.join("Contents/Resources/lan-runtime/ubuntu"))
+}
+
 /// The checker marks an update ready only after verifying its signed archive.
 pub fn staged_duodian_changelog() -> Option<String> {
     let root = root().filter(|root| duodian::is_install(root))?;

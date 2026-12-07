@@ -13,7 +13,11 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 fn socket() -> PathBuf {
-    mods::app_dir().join("herdr-app.sock")
+    let home = mods::app_dir();
+    if cfg!(target_os = "macos") && home != crate::account_profile::base() {
+        return crate::account_profile::socket_dir(&home).join("app.sock");
+    }
+    home.join("herdr-app.sock")
 }
 
 /// Serves the socket for this window. A live socket means another window owns this home.

@@ -73,17 +73,6 @@ still fails.
 `hc machine ls` lists machines. Use `hc run --on vps ...`, `hc exec --on vps ...`
 and `hc file ... --on vps ...` for remote work, not your local file tools.
 
-In the Mac LAN workbench, `herdr-app do space.new --machine 'lan:<id>'`
-selects a saved shared-folder SSH host. `herdr-app ls` reports the host ID
-as `lanHost` on an existing workspace. Its wrapped terminals, tabs and
-splits run on the SSH host in the SMB mount. Standard repositories in the
-shared directory expose their Git metadata to the remote terminal. The workspace's folder is
-the project on the local Mac. It is set by the host entry. Removing a company
-host detaches its viewers. Add it back with the original SSH account and
-project on the same Mac to restore the remote Herdr Core sessions and live local
-terminals in their original split layout. A workspace recovery notice identifies
-a different computer or project when the previous shared sessions cannot attach.
-
 When a remote workspace is open, `pane.split --location local` adds a local
 terminal to its tab. Use `--location remote` to explicitly split on the
 workspace's remote host. Omit this option to inherit the source terminal's
@@ -236,3 +225,7 @@ Never experiment with pointer/key automation on the person's real display.
 When developing the app on Linux, its `scripts/sandbox` provides an isolated
 home, core and display: `up`, `do`, `status`, `shot`, then `down` when done.
 Never stop a server or session you didn't start.
+
+## 本地虚拟环境（多点终端 macOS）
+
+使用邮箱登录。各邮箱的虚拟机磁盘独立。可在「设置 → 虚拟机」查看当前磁盘容量并扩容。确认后会重启该虚拟机，终端中运行的任务会中断。Ubuntu 用户名取邮箱前缀，主机名为 `duodian`。旧登录会话通过服务端验证后可继续使用原有系统账号和工作区。每个账号首次登录时从缓存的基础镜像创建独立虚拟机。退出会停止该虚拟机，再次登录同一账号可恢复自己的磁盘、项目挂载和工作区。用 `whoami` 和 `hostname` 可验证。虚拟环境终端通过 `CLAUDE_CODE_OAUTH_TOKEN` 使用分配给账号的 Claude 凭据。每次登录重新注入，工作区打开期间每分钟检查变更，新开的终端读取最新值。启动时先准备 Ubuntu 镜像和 Mihomo 内核，再登录多点终端。环境检查、公司登录和代理配置都在工作区主窗口内完成。配置代理时显示当前操作和已用时间。等待其他配置操作超过 20 秒，或本次代理准备超过 2 分钟，会提示重试。工作区准备页、右上角头像旁、头像菜单和 Windows98 布局统一显示公司账号的真实姓名（`user.realName`）。姓名为空时隐藏姓名文字，头像和操作仍可使用。点击头像可切换本账号在此 Mac 上的头像，或选择「退出登录」并在窗口内确认。macOS 应用菜单和 `app.logout` 也可退出登录。首次登录、账号令牌或服务端配置版本变化时，客户端会在 Ubuntu 内应用登录服务下发的代理配置，确认整机防火墙生效后打开工作区。Ubuntu 仅在 HTTPS 检测到的公网出口 IP 与所选代理记录的 host 完全匹配后联网，离线时仍可使用终端和项目文件。底部状态栏显示虚拟机代理状态。已连接时显示经验证的出口 IP，离线时显示账号分配的 IP。新建虚拟环境终端的默认名称为「多点终端」。侧栏「本地虚拟环境」的加号用于选择 Mac 项目文件夹。运行中选择文件夹即可挂载，其他终端可继续工作。再次打开项目会复用或恢复其挂载。已挂载项目可用 `space.new` 指定 `machine: "vm:ubuntu"` 和本机绝对路径 `folder`，省略目录打开 Ubuntu 主目录。

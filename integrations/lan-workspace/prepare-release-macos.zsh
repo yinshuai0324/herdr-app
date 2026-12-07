@@ -1,5 +1,5 @@
 #!/bin/zsh
-# Build the application and stage its company-login runtime without signing credentials.
+# Build the application and stage its desktop runtime without signing credentials.
 set -euo pipefail
 umask 077
 

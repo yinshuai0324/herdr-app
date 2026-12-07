@@ -5,8 +5,7 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
-import { spaces, machines, panes, terminals, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, window, layout, appHome } from "herdr";
-import { connectedLegacyLanViewers, legacyLanViewers } from "./legacy-lan.js";
+import { spaces, machines, panes, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, window, layout } from "herdr";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -41,7 +40,7 @@ const RAIL_CELL = 32;
 const SIDE_MIN = 48;
 const railCell = (el) => h_flex().flex_none().justify_center().child(el);
 const where = (s, ps) => JSON.stringify([s.machine ?? null, place(s, ps)]);
-const spaceGroup = (s) => s.lanHost ? `lan:${s.lanHost}` : s.machine ?? null;
+const spaceGroup = (s) => s.ubuntu ? "vm:ubuntu" : s.machine ?? null;
 const base = (path) => path.replace(/\/+$/, "").split("/").pop();
 // A repo's name from its git folder: the folder holding .git, a bare repo's own
 // name, or the folder holding a hidden bare repo (<project>/.bare).
@@ -106,8 +105,6 @@ export default class Spaces extends View {
     this.scroll = ScrollHandle.new(); // the list's position: the active space is brought into view through it
     this.activeAt = -1; // the active space's place among the list's children (headers and rows), -1 when not drawn
     this.machines = [];
-    this.legacyLanOnline = new Set();
-    this.lookingAtLegacyLan = false;
     try {
       this.reconnecting = JSON.parse(localStorage.getItem("machines.reconnecting") ?? "{}");
       if (!this.reconnecting || typeof this.reconnecting !== "object" || Array.isArray(this.reconnecting)) this.reconnecting = {};
@@ -115,9 +112,7 @@ export default class Spaces extends View {
     } catch { this.reconnecting = {}; }
     try { this.folded = new Set(JSON.parse(localStorage.getItem("machines.folded") ?? "[]")); } catch { this.folded = new Set(); }
     this.refreshMachines(cx);
-    this.refreshLegacyLan(cx);
     cx.timer.every(15000, cx => this.refreshMachines(cx));
-    cx.timer.every(2000, cx => this.refreshLegacyLan(cx));
     // Refresh only when the refs could have changed (see `due`).
     cx.timer.every(250, (cx) => this.checkNew(cx));
   }
@@ -185,35 +180,6 @@ export default class Spaces extends View {
     cx.spawn(async cx => {
       try { const r = await hc(["machine", "ls", "--json"]); if (r.code === 0) this.machines = (JSON.parse(r.stdout).machines ?? []).filter((m) => !m.temporary); } catch {}
       cx.notify();
-    });
-  }
-
-  refreshLegacyLan(cx) {
-    if (window()?.platform !== "macos" || this.lookingAtLegacyLan) return;
-    const hosts = shared("lan-workspace.hosts");
-    const saved = new Set(Array.isArray(hosts) ? hosts.map(host => host.id) : []);
-    const scoped = new Set(saved.size ? spaces().filter(space => saved.has(space.lanHost)).map(space => space.id) : []);
-    const viewers = scoped.size ? legacyLanViewers(terminals(), scoped, appHome()) : [];
-    if (!viewers.length) {
-      if (this.legacyLanOnline.size) {
-        this.legacyLanOnline.clear();
-        cx.notify();
-      }
-      return;
-    }
-    this.lookingAtLegacyLan = true;
-    cx.spawn(async cx => {
-      let connected = new Set();
-      try {
-        const ids = viewers.map(view => view.pid).join(",");
-        const result = await exec("/usr/sbin/lsof", ["-b", "-nP", "-a", "-p", ids, "-iTCP", "-sTCP:ESTABLISHED", "-Fpn"], { timeout: 1200 });
-        if (result.code === 0) connected = connectedLegacyLanViewers(viewers, result.stdout);
-      } catch {} finally {
-        this.lookingAtLegacyLan = false;
-      }
-      const changed = connected.size !== this.legacyLanOnline.size || [...connected].some(key => !this.legacyLanOnline.has(key));
-      this.legacyLanOnline = connected;
-      if (changed) cx.notify();
     });
   }
 
@@ -356,7 +322,7 @@ export default class Spaces extends View {
   // Spaces in order, each worktree space moved under its main checkout's.
   ordered() {
     const sp = spaces(), ps = panes();
-    const ready = (w) => w.lanHost || this.shown.has(w.id) || where(w, ps) in this.git || Date.now() - (this.born[w.id] ??= Date.now()) > 1500;
+    const ready = (w) => this.shown.has(w.id) || where(w, ps) in this.git || Date.now() - (this.born[w.id] ??= Date.now()) > 1500;
     for (const w of sp) if (!this.shown.has(w.id) && ready(w)) this.shown.add(w.id);
     const list = sp.map((w, i) => ({ w, i, g: this.git[where(w, ps)] ?? null }));
     const repo = (r) => JSON.stringify([spaceGroup(r.w), r.g.repo]);
@@ -396,38 +362,32 @@ export default class Spaces extends View {
     return out.filter(r => this.shown.has(r.w.id));
   }
 
-  // The local workspace group comes first, followed by the remote groups.
+  // The managed build puts the VM first. Its host Mac stays out of the sidebar.
   grouped(t, collapsed) {
     const rows = this.ordered();
     const draw = (r) => (collapsed ? this.compact(r, t) : this.row(r, t));
-    const saved = shared("lan-workspace.hosts");
-    const sharedHosts = new Map(Array.isArray(saved) ? saved.map(host => [`lan:${host.id}`, host]) : []);
-    const group = (w) => w.lanHost && sharedHosts.has(spaceGroup(w)) ? spaceGroup(w) : w.machine ?? null;
-    const onlineSpaces = new Set(sharedHosts.size ? terminals()
-      .filter(t => t.state === "live" && (
-        t.labels?.["duodian.lan.connected"] === "1" || this.legacyLanOnline.has(`${t.address}:${t.pid}`)
-      ))
-      .map(t => t.labels?.["herdr.space"]) : []);
+    const ubuntuId = "vm:ubuntu";
+    const group = spaceGroup;
     // Where the active space's row lands among the children this returns: the list scrolls by its direct
     // children, and machine headers, login notes and loading rows count too.
     this.activeAt = -1;
     let before = 0;
-    const remote = [...new Set([...rows.map(r => r.w.machine).filter(Boolean), ...this.machines.map(m => m.name), ...Object.keys(this.reconnecting)])].sort();
+    const remote = [...new Set([...rows.map(r => r.w.machine), ...this.machines.map(m => m.name), ...Object.keys(this.reconnecting)])].filter(m => m && m !== ubuntuId).sort();
     const loading = m => {
       const layout = machines().find(k => k.name === m)?.layout;
       return layout === "loading" || (!layout && this.machines.some(k => k.name === m && k.state === "connected"))
         || spaces().some(s => group(s) === m && !this.shown.has(s.id));
     };
     const loadingRow = m => h_flex().id(`machine-loading-${m ?? "local"}`).h(28).flex_none().px(collapsed ? 0 : 8).items_center().when(collapsed, el => el.justify_center()).text_size(12).text_color(t.dim).child(collapsed ? "…" : "正在加载…");
-    const machineNames = [null, ...remote, ...sharedHosts.keys()];
+    const machineNames = [shared("duodian.ubuntu") ? ubuntuId : null, ...remote];
     return machineNames.flatMap((m) => {
       const mine = rows.filter((r) => group(r.w) === m);
-      const host = sharedHosts.get(m);
-      const label = host?.name ?? m ?? "本机";
+      const ubuntu = m === ubuntuId;
+      const label = ubuntu ? "本地虚拟环境" : m ?? "本机";
+      const openUbuntu = () => openOverlay({ mod: "ubuntu", kind: "dialog", width: 460 });
       const repair = this.reconnecting[m];
       const machine = this.machines.find(k => k.name === m) ?? repair?.machine;
-      const connected = host ? mine.some(({ w }) => onlineSpaces.has(w.id)) : !m || machine?.state === "connected";
-      const hostTooltip = host ? `${label} · ${connected ? "已连接" : "未连接"}` : null;
+      const connected = !m || machine?.state === "connected";
       const rebuilt = this.rebuilt(machine) || !!repair;
       const login = machine?.state === "needs_login" ? `hc machine login ${m}` : null;
       const folded = this.folded.has(m);
@@ -436,9 +396,8 @@ export default class Spaces extends View {
       const badge = div().id(stateId).absolute().right(-3).bottom(-2).size(6).rounded(3).border_1().border_color(t.chrome).bg(connected ? t.ansi2 : t.dim);
       const head = h_flex().id(`machine-${m ?? "local"}`).h(26).flex_none().px(collapsed ? 0 : 8).gap(7).items_center().text_size(11).text_color(t.dim)
         .when(collapsed, el => el.mt(4).w(RAIL_CELL).justify_center().rounded(6)
-          .tooltip(hostTooltip ?? (login ? `${m} 需要登录。请运行 ${login}。点击可复制。` : m ? `${m} · ${connected ? "已连接" : machineState(machine?.state)}` : "本机")))
-        .when(!collapsed && Boolean(host), el => el.tooltip(hostTooltip))
-        .when(collapsed && (!m || Boolean(host)), el => el.gap(3))
+          .tooltip(login ? `${m} 需要登录。请运行 ${login}。点击可复制。` : ubuntu || !m ? label : `${label} · ${connected ? "已连接" : machineState(machine?.state)}`))
+        .when(collapsed && !m, el => el.gap(3))
         .cursor_pointer().hover(s => s.bg(t.hover))
         .on_click((_e, cx) => {
           if (collapsed && login) { run("app.settings", { section: "machines" }); return; }
@@ -452,7 +411,7 @@ export default class Spaces extends View {
         .when(!collapsed, el => el.child(icon))
         .when(collapsed, el => el.child(div().relative().flex_none().child(icon).when(Boolean(m), el => el.child(badge))))
         .when(!collapsed, el => el.child(div().flex_1().min_w(0).truncate().child(label))
-          .when(!host && !connected && !rebuilt && !login, el => el.child(div().flex_none().child(machineState(machine?.state))))
+          .when(!ubuntu && !connected && !rebuilt && !login, el => el.child(div().flex_none().child(machineState(machine?.state))))
           .when(rebuilt, el => el.child(h_flex().flex_none().gap(3).items_center()
             .child(div().max_w(140).truncate().child(repair?.error || "已重建 ·"))
             .child(div().id(`machine-connect-${m}`).text_color(repair?.error ? t.blocked : t.muted)
@@ -460,27 +419,24 @@ export default class Spaces extends View {
               .tooltip(repair?.error || "此主机已重建或替换。点击连接到新的主机。")
               .on_click((_e, cx) => { cx.stop_propagation(); this.reconnect(machine, cx); })
               .child(repair?.busy ? "正在连接…" : "连接")))))
-        .when(!m || Boolean(host) || (!collapsed && connected), el => el.child(div().id(`machine-add-${m ?? "local"}`).flex_none().px(collapsed ? 2 : 4).rounded(4)
-          .cursor_pointer().tooltip(host ? "新建终端会话" : "在此主机新建工作区").hover(s => s.bg(t.hover).text_color(t.foreground))
+        .when(ubuntu || !m || (!collapsed && connected), el => el.child(div().id(`machine-add-${m ?? "local"}`).flex_none().px(collapsed ? 2 : 4).rounded(4)
+          .cursor_pointer().tooltip("在此主机新建工作区").hover(s => s.bg(t.hover).text_color(t.foreground))
           .on_click((_e, cx) => {
             cx.stop_propagation();
-            if ((!m || host) && this.folded.delete(m)) {
+            if (!m && this.folded.delete(m)) {
               localStorage.setItem("machines.folded", JSON.stringify([...this.folded]));
               cx.notify();
             }
-            if (!host) { run("space.new", { machine: m ?? "" }); return; }
-            const names = new Set(spaces().filter(s => s.lanHost === host.id).map(s => s.name));
-            let number = 1;
-            while (names.has(`终端 ${number}`)) number += 1;
-            run("space.new", { machine: m, name: `终端 ${number}` });
+            if (ubuntu) { openUbuntu(); return; }
+            run("space.new", { machine: m ?? "" });
           }).child("+")))
         .when(!collapsed, el => el
-          .child(div().id(stateId).size(6).rounded(3).flex_none().bg(connected ? t.ansi2 : t.dim))
+          .when(!ubuntu, el => el.child(div().id(stateId).size(6).rounded(3).flex_none().bg(connected ? t.ansi2 : t.dim)))
           .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(11).flex_none()));
       const empty = h_flex().id(`machine-new-${m ?? "local"}`).h(28).flex_none().px(collapsed ? 0 : 8).gap(7).items_center().rounded(7)
         .text_size(12).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))
-        .on_click(() => run("space.new", { machine: m ?? "" }))
-        .when(collapsed, el => el.w(RAIL_CELL).rounded(6).justify_center().tooltip(`在以下主机新建工作区：${m ?? "本机"}`)
+        .on_click(() => ubuntu ? openUbuntu() : run("space.new", { machine: m ?? "" }))
+        .when(collapsed, el => el.w(RAIL_CELL).rounded(6).justify_center().tooltip(`在以下主机新建工作区：${label}`)
           .child(h_flex().size(18).rounded(5).border_1().border_color(t.dim).items_center().justify_center()
             .child(svg("mods/workspace-chrome/plus.svg").size(10))))
         .when(!collapsed, el => el.child(svg("mods/workspace-chrome/plus.svg").size(12)).child("在此主机新建工作区"));
@@ -500,7 +456,7 @@ export default class Spaces extends View {
           const row = draw(r);
           items.push(collapsed ? row : row.pl(20));
         }
-        if (!host && !mine.length) items.push(loading(m) ? loadingRow(m) : cell(empty));
+        if (!mine.length) items.push(loading(m) ? loadingRow(m) : cell(empty));
       }
       const first = folded ? -1 : mine.findIndex(r => r.w.active);
       if (first >= 0) this.activeAt = before + 1 + guidance.length + first;

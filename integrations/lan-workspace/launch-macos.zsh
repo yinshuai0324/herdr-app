@@ -41,37 +41,17 @@ if [[ ! -d "$socket_directory" || -L "$socket_directory" || ! -O "$socket_direct
 fi
 chmod 700 "$socket_directory"
 
-if ! [[ -f "$integration/node_modules/ssh2/package.json" ]]; then
-  npm --prefix "$integration" ci --omit=optional --ignore-scripts --no-audit --no-fund
-fi
 keychain_binary="$integration/.cache/keychain"
 if [[ ! -x "$keychain_binary" || "$integration/keychain.swift" -nt "$keychain_binary" ]]; then
   /usr/bin/swiftc -O "$integration/keychain.swift" -o "$keychain_binary"
 fi
 runtime="$profile/runtime"
 mkdir -p "$runtime"
-smb_binary="$("$node_binary" --input-type=module - "$integration" <<'NODE'
-import { join } from 'node:path'
-import { pathToFileURL } from 'node:url'
-const source = pathToFileURL(join(process.argv[2], 'build-smb-server.mjs'))
-const { buildSmbServer } = await import(source.href)
-console.log(await buildSmbServer())
-NODE
-)"
-# Stage executable content outside macOS's protected Documents folder.
-for runtime_file in workspace.mjs ssh.mjs lan-smb-mount.mjs remote-hc.mjs session-store.mjs shell.mjs build-smb-server.mjs; do
-  /usr/bin/install -m 600 "$integration/$runtime_file" "$runtime/$runtime_file"
-done
-if ! [[ -f "$runtime/node_modules/ssh2/package.json" ]]; then
-  /usr/bin/ditto "$integration/node_modules" "$runtime/node_modules"
-fi
+"$integration/ubuntu/stage.zsh" "$runtime"
 if ! cmp -s "$keychain_binary" "$runtime/keychain"; then
   /usr/bin/install -m 700 "$keychain_binary" "$runtime/keychain"
 fi
 /usr/bin/shasum -a 256 "$integration/keychain.swift" | cut -d' ' -f1 > "$runtime/keychain-source.sha256"
-if ! cmp -s "$smb_binary" "$runtime/herdr-lan-smb"; then
-  /usr/bin/install -m 700 "$smb_binary" "$runtime/herdr-lan-smb"
-fi
 cp "$integration/mod/"{main.js,mod.json} "$profile/mods/lan-workspace/"
 "$node_binary" - "$profile" "$runtime" "$node_binary" <<'NODE'
 const fs = require('node:fs')
@@ -79,10 +59,8 @@ const path = require('node:path')
 const [profile, runtime, node] = process.argv.slice(2)
 fs.writeFileSync(path.join(profile, 'mods/lan-workspace/runtime.json'), JSON.stringify({
   node,
-  workspace: path.join(runtime, 'workspace.mjs'),
+  ubuntu: path.join(runtime, 'ubuntu/vm.mjs'),
   keychain: path.join(runtime, 'keychain'),
-  smbServer: path.join(runtime, 'herdr-lan-smb'),
-  stateDir: path.join(profile, 'ssh-hosts'),
 }), { mode: 0o600 })
 NODE
 if [[ "${1:-}" == '--prepare' ]]; then exit 0; fi

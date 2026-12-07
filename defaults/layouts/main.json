@@ -70,7 +70,7 @@
           "id": "sidebar-footer",
           "type": "block",
           "size": {
-            "px": 69
+            "px": 44
           },
           "content": {
             "mod": "workspace-chrome",

@@ -13,20 +13,6 @@ export interface ExecResult {
  *  Rejects when it can't start (not installed, no such folder, the machine is unreachable). */
 export function exec(command: string, args?: string[], options?: { cwd?: string; on?: string | null; timeout?: number }): Promise<ExecResult>;
 
-/** Local shared-folder host settings only. Null removes the referenced Keychain entry. */
-export function setLanSshPassword(address: { host: string; username: string; port: number }, credential: string, password: string | null): Promise<void>;
-
-/** Checks the selected company's shared project for remote sessions using verified SSH. */
-export interface LanSession {
-  id: string;
-  group: string;
-  tab: string;
-  spaceName: string;
-  tabName: string;
-}
-export function probeLanSessions(host: object, password?: string | null, fingerprint?: string | null): Promise<{ sessions?: LanSession[]; directory?: string; project?: string; directoryMismatch?: boolean; fingerprint?: string; error?: string }>;
-export function restoreLanSessions(hostId: string, sessions: LanSession[], directoryMismatch?: boolean): Promise<void>;
-
 /** Whether the Mac app has its Keychain helper for saved SSH machines. */
 export function machineSshPasswordsAvailable(): boolean;
 /** Machine settings only. Verifies and stores a password, or removes it for null. */
@@ -159,8 +145,8 @@ export interface SpaceInfo {
   folder: string;
   /** The machine it lives on (`hc machine ls`), null for this one. */
   machine: string | null;
-  /** Saved shared-folder SSH host backing this workspace, if any. */
-  lanHost: string | null;
+  /** Runs its shells inside the local Ubuntu VM. */
+  ubuntu: boolean;
   /** The git branch of the terminal it shows first, if any. */
   branch: string | null;
   /** The shown space. */
@@ -331,6 +317,8 @@ export function commands(): { name: string; args: { name: string; required: bool
  *  Null when there is no window (during `herdr-app check`): read it as `window()?.visible`. */
 export function window(): {
   platform: "linux" | "macos" | "windows";
+  /** Current account's Ubuntu egress gate, refreshed while the workbench is open. */
+  proxyStatus: { connected: boolean; label: string } | null;
   titlebar: "system" | "none";
   buttons: boolean;
   maximized: boolean;

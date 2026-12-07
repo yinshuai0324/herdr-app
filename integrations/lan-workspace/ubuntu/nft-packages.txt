@@ -1,0 +1,8 @@
+arm64 a9d513eae76f4efb1c7370413bd21634fcfc0955e103d26af95f298af6c90abd pool/main/j/jansson/libjansson4_2.14-2build2_arm64.deb
+arm64 225938b1455d7807d5d67f2701717f66f48deb792002890f706218bf911786ee pool/main/n/nftables/libnftables1_1.0.9-1ubuntu0.2_arm64.deb
+arm64 678792e1aa102892b594e0ee13ee93b763011674bddba800a3974a68a83c6ed1 pool/main/libn/libnftnl/libnftnl11_1.2.6-2build1_arm64.deb
+arm64 4ac418d92c740363c948db0cf55ad85a29f450e1f7173c77532cdb4bac2b7a69 pool/main/n/nftables/nftables_1.0.9-1ubuntu0.2_arm64.deb
+amd64 0cf79113f5d193ce9af2be2ff4b2c3b30dd4e55a0b6c47f7d28f6c849ff3aa60 pool/main/j/jansson/libjansson4_2.14-2build2_amd64.deb
+amd64 36a9a86d6d6960f83ac4044168ffc0680ac9a1d268b5824131727263a82fd1e4 pool/main/n/nftables/libnftables1_1.0.9-1ubuntu0.2_amd64.deb
+amd64 e5bde5c9cbb95082700011f0b7ef2c0a41900b0a9fd7434f6e90448e2a7b4e50 pool/main/libn/libnftnl/libnftnl11_1.2.6-2build1_amd64.deb
+amd64 f96a115276765bc0bce5348e5ed1727b250e1d3c9a6f1274bc9edb114969c6b7 pool/main/n/nftables/nftables_1.0.9-1ubuntu0.2_amd64.deb

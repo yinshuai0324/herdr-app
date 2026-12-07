@@ -6,7 +6,7 @@
       "title": "选择主机并新建工作区",
       "command": "mod.open",
       "args": { "name": "lan-workspace" },
-      "words": "SSH LAN SMB 共享目录 远端 主机 workspace"
+      "words": "SSH Ubuntu 本机 远端 主机 workspace"
     }
   ]
 }

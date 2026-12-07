@@ -1,0 +1,10 @@
+79f56ca657a0d680549bf9b0c4fdcf2fe824221bee7462c0ecad56baaeca0a21 pool/main/j/jansson/jansson_2.14-2build2.dsc
+c739578bf6b764aa0752db9a2fdadcfe921c78f1228c7ec0bb47fa804c55d17b pool/main/j/jansson/jansson_2.14.orig.tar.gz
+93fb8b5f8c4a8b098622d6865f36f0711a9ee42e104f34457c8503f218078e68 pool/main/j/jansson/jansson_2.14-2build2.debian.tar.xz
+824459cc42ec67dc8baece9ac017afd0c9db8de219c1da0c946b6fe4c5de887f pool/main/libn/libnftnl/libnftnl_1.2.6-2build1.dsc
+ceeaea2cd92147da19f13a35a7f1a4bc2767ff897e838e4b479cf54b59c777f4 pool/main/libn/libnftnl/libnftnl_1.2.6.orig.tar.xz
+3b7f8f72e36d8ad348e78b135cfd40d84fabfd9923a6d33e57153efcb839eed6 pool/main/libn/libnftnl/libnftnl_1.2.6.orig.tar.xz.asc
+7af7d85f6fb71117d22a1187643d2bc193125ff161bc7feb1fdea5da66be69a5 pool/main/libn/libnftnl/libnftnl_1.2.6-2build1.debian.tar.xz
+a3c304cd9ba061239ee0474f9afb938a9bb99d89b960246f66f0c3a0a85e14cd pool/main/n/nftables/nftables_1.0.9.orig.tar.xz
+1b311f10e13e298046f432777878d7517667154c315063b5a3d530c8fa502999 pool/main/n/nftables/nftables_1.0.9-1ubuntu0.2.debian.tar.xz
+8c76fd913ead5deb530e8bed1d0a31c23a336c0f2e419848bd7cdb3bd95c6351 pool/main/n/nftables/nftables_1.0.9-1ubuntu0.2.dsc

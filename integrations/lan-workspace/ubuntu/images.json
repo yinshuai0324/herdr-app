@@ -1,0 +1,12 @@
+{
+  "arm64": {
+    "url": "https://app-build-apk.oss-cn-shenzhen.aliyuncs.com/c/other/duodian-ubuntu-24.04-sg-arm64-20261207.qcow2",
+    "sha256": "0a7b47361e43c797297fddec9b325bcc8577d6cfd7b6decbbc484e2c75fbfbc5",
+    "size": 245697536
+  },
+  "x64": {
+    "url": "https://cloud-images.ubuntu.com/minimal/releases/noble/release-20261203/ubuntu-24.04-minimal-cloudimg-amd64.img",
+    "sha256": "104057a8e744fa36b713544e6b8e73dc7af2ecbfd4fc24914b518b708906041d",
+    "size": 244645888
+  }
+}

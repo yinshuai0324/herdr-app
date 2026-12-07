@@ -62,8 +62,20 @@ if [[ -z "$inputs" ]]; then
   "$integration/prepare-release-macos.zsh" "$version" "$inputs"
 fi
 [[ "$(cat "$inputs/version")" == "$version" && -x "$inputs/herdr-app" ]]
-[[ -f "$inputs/runtime/node_modules/ssh2/package.json" && -x "$inputs/runtime/keychain" && -x "$inputs/runtime/herdr-lan-smb" ]]
-
+[[ -x "$inputs/runtime/keychain" && -s "$inputs/runtime/keychain-source.sha256" ]]
+[[ -x "$inputs/runtime/ubuntu/lima/bin/limactl" && -x "$inputs/runtime/ubuntu/node-runtime/bin/node" \
+   && -f "$inputs/runtime/ubuntu/vm.mjs" && -f "$inputs/runtime/ubuntu/identity.mjs" && -f "$inputs/runtime/ubuntu/disk.mjs" && -f "$inputs/runtime/ubuntu/images.json"
+   && -f "$inputs/runtime/ubuntu/live-share.mjs" && -f "$inputs/runtime/ubuntu/project-sftp.sb" && -f "$inputs/runtime/ubuntu/sshfs.deb"
+   && -f "$inputs/runtime/ubuntu/account-store.mjs" && -f "$inputs/runtime/ubuntu/managed-network.mjs" && -f "$inputs/runtime/ubuntu/kernels.json"
+   && -f "$inputs/runtime/ubuntu/firewall.tar.gz" && -f "$inputs/runtime/ubuntu/mihomo-linux.gz" && -f "$inputs/runtime/ubuntu/mihomo-guest.py" && -f "$inputs/runtime/ubuntu/claude-environment.py" ]]
+bundle_id=dev.herdr.lan.zh
+display_name=多点终端
+preview=${DUODIAN_PREVIEW:-0}
+case "$preview" in
+  1) bundle_id=dev.herdr.lan.zh.preview; display_name=多点终端预览版 ;;
+  0) ;;
+  *) print -u2 'DUODIAN_PREVIEW 仅支持 0 或 1。'; exit 1 ;;
+esac
 app="$work/多点终端.app"
 resources="$app/Contents/Resources"
 mkdir -p "$app/Contents/MacOS" "$resources" "$pending/version"
@@ -72,17 +84,29 @@ mkdir -p "$app/Contents/MacOS" "$resources" "$pending/version"
 cp -- "$work/public.pem" "$resources/duodian-update.pem"
 cp -- "$integration/CHANGELOG.md" "$resources/duodian-changelog.md"
 cp -- LICENSE THIRD-PARTY-NOTICES assets/icons/Duodian.icns "$resources/"
-/usr/bin/ditto "$inputs/runtime" "$resources/lan-runtime"
+mkdir -p "$resources/lan-runtime"
+/usr/bin/ditto "$inputs/runtime/ubuntu" "$resources/lan-runtime/ubuntu"
+cp -p "$inputs/runtime/"{keychain,keychain-source.sha256} "$resources/lan-runtime/"
+# Previous updaters require these paths to be regular files before they can install an update.
+# Ship inert markers only in the bundle. The launcher stages only the active runtime above.
+for marker in workspace.mjs ssh.mjs shell.mjs lan-smb-mount.mjs remote-hc.mjs build-smb-server.mjs \
+    herdr-lan-smb node_modules/ssh2/package.json mutagen-sync.mjs mutagen/mutagen \
+    mutagen/transport/ssh mutagen/darwin_arm64 mutagen/darwin_amd64; do
+  file="$resources/lan-runtime/$marker"
+  mkdir -p "${file:h}"
+  : > "$file"
+  chmod 644 "$file"
+done
 /usr/bin/ditto "$integration/mod" "$resources/lan-mod"
-"$node_binary" -e 'require("node:fs").writeFileSync(process.argv[1], JSON.stringify({feed:process.argv[2]}))' "$resources/duodian-update.json" "$feed_url"
+"$node_binary" -e 'require("node:fs").writeFileSync(process.argv[1], JSON.stringify({feed:process.argv[2], ...(process.argv[3] === "1" ? {preview:true} : {})}))' "$resources/duodian-update.json" "$feed_url" "$preview"
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>CFBundleExecutable</key><string>Herdr</string>
-  <key>CFBundleIdentifier</key><string>dev.herdr.lan.zh</string>
-  <key>CFBundleName</key><string>多点终端</string>
-  <key>CFBundleDisplayName</key><string>多点终端</string>
+  <key>CFBundleIdentifier</key><string>$bundle_id</string>
+  <key>CFBundleName</key><string>$display_name</string>
+  <key>CFBundleDisplayName</key><string>$display_name</string>
   <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleIconFile</key><string>Duodian</string>

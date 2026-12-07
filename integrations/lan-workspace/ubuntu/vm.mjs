@@ -1,0 +1,437 @@
+import { createHash } from 'node:crypto'
+import { createReadStream } from 'node:fs'
+import { lookup } from 'node:dns/promises'
+import { isIP } from 'node:net'
+import { access, mkdir, readFile, realpath, rename, rm, stat } from 'node:fs/promises'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { spawn, spawnSync } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
+import { setTimeout as delay } from 'node:timers/promises'
+import { configureAccount, readAccount } from './managed-network.mjs'
+import { accountStore, baseFor, save, vmHomeFor } from './account-store.mjs'
+import { ensureProject } from './live-share.mjs'
+import { manageDisk } from './disk.mjs'
+import { guestIdentity, loginName } from './identity.mjs'
+
+const here = dirname(fileURLToPath(import.meta.url))
+const instance = 'ubuntu'
+const exists = async path => access(path).then(() => true, () => false)
+const json = async path => JSON.parse(await readFile(path, 'utf8'))
+export function imageFor(manifest, arch) {
+  const image = manifest[arch]
+  if (!image || !/^https:\/\//.test(image.url) || !/^[a-f0-9]{64}$/.test(image.sha256)) {
+    throw new Error('此架构缺少有效的 Ubuntu 镜像地址或 SHA-256。')
+  }
+  return image
+}
+
+async function matchesDigest(path, expected) {
+  const hash = createHash('sha256')
+  for await (const chunk of createReadStream(path)) hash.update(chunk)
+  return hash.digest('hex') === expected
+}
+
+// Read the same expiring nftables set that admits guest traffic. A running
+// proxy process or a previously successful probe alone cannot open this gate.
+export function proxyStatus(snapshot) {
+  const newline = snapshot.indexOf('\n')
+  if (newline < 0) throw new Error('无法读取虚拟机代理状态。')
+  const ip = snapshot.slice(0, newline).trim()
+  const { nftables } = JSON.parse(snapshot.slice(newline + 1))
+  const gate = nftables.find(entry => entry.set?.family === 'inet' &&
+    entry.set.table === 'duodian' && entry.set.name === 'online')?.set
+  if (!gate || gate.type !== 'ifname' || (ip && !isIP(ip))) throw new Error('虚拟机代理状态无效。')
+  const connected = Boolean(ip) && (gate.elem ?? []).some(entry => entry.elem?.val === 'duodian0' && entry.elem.expires > 0)
+  return { connected, ip: ip || null }
+}
+
+export function projectMount(folder) {
+  const key = createHash('sha256').update(folder).digest('hex').slice(0, 16)
+  return { location: folder, mountPoint: '/workspace/' + key + '/' + basename(folder), writable: true }
+}
+
+// Lima rejects overlapping exports. A nested project can reuse its parent's share.
+export function mountsFor(projects) {
+  return projects.filter(folder => !projects.some(other => folder.startsWith(other + sep))).map(projectMount)
+}
+
+// Keep established guest paths even if a parent folder is added later.
+export function projectFor(folder, roots) {
+  const location = roots.filter(root => folder === root || folder.startsWith(root + sep))
+    .sort((a, b) => b.length - a.length)[0] ?? folder
+  const mount = projectMount(location)
+  return { mount, cwd: join(mount.mountPoint, relative(location, folder)) }
+}
+
+// Cloud-init runs this before project setup on a new image. Keep Lima SSH and
+// address configuration available until the persistent guest firewall is installed.
+const bootstrapFirewall = `#!/bin/sh
+set -eu
+# These temporary kernel policies survive DHCP and networkd route changes.
+# Remove them only after the nft rules have committed in boot_guard().
+if /usr/local/lib/duodian-egress/nft list table inet duodian >/dev/null 2>&1; then exit 0; fi
+policy() {
+  family=$1; index=$2; priority=$3; action=$4; shift 4
+  ip "$family" xfrm policy update dir out index "$index" priority "$priority" action "$action" "$@"
+}
+policy -4 0xda0001 100 allow src 127.0.0.0/8 dst 127.0.0.0/8
+policy -4 0xda0009 100 allow proto tcp sport 22
+policy -4 0xda0011 100 allow proto udp sport 68 dport 67
+policy -6 0xda0019 100 allow src ::1/128 dst ::1/128
+policy -6 0xda0021 100 allow src ::/0 dst ::/0 proto tcp sport 22
+policy -6 0xda0029 100 allow src ::/0 dst ::/0 proto udp sport 546 dport 547
+policy -6 0xda0031 100 allow src ::/0 dst ff02::/16 proto ipv6-icmp
+policy -6 0xda0039 100 allow src ::/0 dst fe80::/10 proto ipv6-icmp
+policy -4 0xda0041 200 block src 0.0.0.0/0 dst 0.0.0.0/0
+policy -6 0xda0049 200 block src ::/0 dst ::/0
+ip -4 xfrm policy update dir fwd index 0xda0052 priority 200 action block src 0.0.0.0/0 dst 0.0.0.0/0
+ip -6 xfrm policy update dir fwd index 0xda005a priority 200 action block src ::/0 dst ::/0`
+
+export function template(image, disk, mounts, username) {
+  const name = loginName(username)
+  return {
+    vmType: 'vz', mountType: 'virtiofs', mounts, images: [{ location: disk, digest: 'sha256:' + image.sha256 }],
+    cpus: 2, memory: '2GiB', disk: '20GiB', containerd: { system: false, user: false },
+    user: { name, home: '/home/' + name },
+    // All boot and mount prerequisites ship in the Minimal image. In particular,
+    // first boot must not wait on apt before the user has configured their proxy.
+    provision: [{ mode: 'dependency', skipDefaultDependencyResolution: true, script: '#!/bin/sh\ntrue' },
+      { mode: 'boot', script: bootstrapFirewall }],
+    ssh: { loadDotSSHPubKeys: false, forwardAgent: false }, propagateProxyEnv: false,
+  }
+}
+
+function command(program, args, env, input, signal) {
+  return new Promise((ok, fail) => {
+    const p = spawn(program, args, { env, signal, stdio: ['pipe', 'pipe', 'pipe'] })
+    let out = '', err = ''
+    p.stdout.on('data', data => { out = (out + data).slice(-65536) })
+    p.stderr.on('data', data => { err = (err + data).slice(-65536) })
+    p.once('error', fail)
+    p.on('close', code => code === 0 ? ok(out) : fail(Object.assign(new Error(err.trim().slice(-1400) || '命令未完成。'), { exitCode: code })))
+    p.stdin.on('error', () => {})
+    p.stdin.end(input)
+  })
+}
+
+// Installing the firewall changes routing while the installing SSH connection
+// is still open. The guest writes the revision only after the rules commit.
+export async function waitForFirewallInstall(install, readRevision, revision,
+  { timeoutMs = 95_000, intervalMs = 750, reconnectMs = 5_000 } = {}) {
+  const transport = new AbortController()
+  const deadline = AbortSignal.timeout(timeoutMs)
+  let endedAt, failure
+  const installing = install(transport.signal).catch(error => { failure = error })
+    .finally(() => { endedAt = Date.now() })
+  try {
+    while (!deadline.aborted) {
+      const current = await readRevision(deadline).catch(() => '')
+      if (current.trim() === revision) return
+      // An SSH disconnect (255) can race the final write. Other installer
+      // failures, such as unpacking the bundle, belong to the guest itself.
+      if (failure && failure.exitCode !== 255) throw failure
+      if (endedAt !== undefined && Date.now() - endedAt >= reconnectMs) {
+        throw failure ?? new Error('虚拟机尚未确认网络保护组件安装完成。')
+      }
+      await delay(intervalMs, undefined, { signal: deadline })
+    }
+  } catch (error) {
+    if (!deadline.aborted) throw error
+  } finally {
+    transport.abort()
+    await installing
+  }
+  throw Object.assign(new Error('等待虚拟机确认网络保护组件安装超时，请重试。'), { exitCode: 124 })
+}
+
+// Bound the entire setup, including Lima's SSH child and time spent waiting for
+// the lock. Only this invocation gets a new process group, never the running VM.
+export function boundedSetup(program, args, env, timeoutMs = 120_000) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(program, args, { env, detached: true, stdio: 'inherit' })
+    let expired = false
+    const stop = () => {
+      if (child.pid) {
+        try { process.kill(-child.pid, 'SIGKILL') }
+        catch (error) { if (error.code !== 'ESRCH') throw error }
+      }
+    }
+    const timer = setTimeout(() => { expired = true; stop() }, timeoutMs)
+    process.once('SIGTERM', stop)
+    process.once('SIGINT', stop)
+    child.once('error', reject)
+    child.once('close', code => {
+      clearTimeout(timer)
+      process.off('SIGTERM', stop)
+      process.off('SIGINT', stop)
+      resolve(expired ? 124 : code ?? 1)
+    })
+  })
+}
+
+async function main() {
+  const [profileArg, action, ...args] = process.argv.slice(2)
+  if (!profileArg || !isAbsolute(profileArg)) throw new Error('缺少工作台配置目录。')
+  const profile = await realpath(profileArg)
+  const data = join(profile, 'ubuntu')
+  await mkdir(data, { recursive: true, mode: 0o700 })
+  const base = baseFor(profile)
+  const cache = join(base, 'ubuntu')
+  await mkdir(cache, { recursive: true, mode: 0o700 })
+  const vmHome = vmHomeFor(profile)
+  const lima = join(here, 'lima/bin/limactl')
+  const env = { ...process.env, LIMA_HOME: vmHome }
+  // Use independent management connections so a transport stranded by a rule
+  // change cannot block verification or disrupt the user's terminal sessions.
+  const guestControl = (args, input, signal) => {
+    const remote = args.map(arg => "'" + arg.replaceAll("'", "'\\''") + "'").join(' ')
+    return command('/usr/bin/ssh', ['-T', '-F', join(vmHome, instance, 'ssh.config'),
+      '-o', 'ControlPath=none', '-o', 'ControlMaster=no', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5',
+      '-o', 'ServerAliveInterval=3', '-o', 'ServerAliveCountMax=3', 'lima-' + instance, remote], env, input, signal)
+  }
+  const guestNetwork = async (operation, args = [], input, signal) => {
+    const script = await readFile(join(here, 'mihomo-guest.py'), 'utf8')
+    return guestControl(['sudo', '-n', 'timeout', '-k', '5s', '90s',
+      'python3', '-c', script, operation, ...args], input, signal)
+  }
+  const report = step => { if (action === 'locked-account-proxy') console.log(step) }
+  const ctl = (...args) => command(lima, args, env)
+  const kernel = imageFor(await json(join(here, 'kernels.json')), process.arch)
+  async function verifiedKernel(download) {
+    const bundled = join(here, 'mihomo-linux.gz')
+    const cached = join(cache, kernel.sha256 + '.gz')
+    for (const path of [bundled, cached]) {
+      const bytes = await readFile(path).catch(e => { if (e.code !== 'ENOENT') throw e })
+      if (bytes && createHash('sha256').update(bytes).digest('hex') === kernel.sha256) return bytes
+    }
+    if (!download) throw new Error('代理内核需要重新下载。')
+    const part = cached + '.part'
+    await phase('正在下载代理内核…')
+    try {
+      await command('/usr/bin/curl', ['--fail', '--silent', '--show-error', '--location', '--proto', '=https',
+        '--proto-redir', '=https', '--connect-timeout', '20', '--max-time', '600', '--output', part, kernel.url], env)
+      const bytes = await readFile(part)
+      if (createHash('sha256').update(bytes).digest('hex') !== kernel.sha256) throw new Error('代理内核校验失败。')
+      await rename(part, cached)
+      return bytes
+    } finally { await rm(part, { force: true }) }
+  }
+  async function ensureFirewall() {
+    report('firewall-check')
+    const script = await readFile(join(here, 'mihomo-guest.py'))
+    const revision = createHash('sha256').update(script).digest('hex')
+    const readRevision = signal => guestControl(['sudo', '-n', 'cat', '/usr/local/lib/duodian-egress/revision'], undefined, signal)
+    const current = await readRevision().catch(() => '')
+    if (current.trim() !== revision) {
+      report('firewall-install')
+      await guestControl(['sudo', '-n', 'sh', '-c', bootstrapFirewall])
+      const archive = await readFile(join(here, 'firewall.tar.gz'))
+      await waitForFirewallInstall(signal => guestNetwork('initialize', [], archive, signal), readRevision, revision)
+    }
+    report('firewall-verify')
+    await guestNetwork('ensure')
+  }
+  async function applyProxy(raw, fingerprint, addresses, expectedIp) {
+    report('proxy-prepare')
+    await guestNetwork('quiesce')
+    const archive = await verifiedKernel(false)
+    const installed = await ctl('shell', '--workdir=/', instance, 'test', '-x', '/usr/local/lib/duodian-mihomo/' + kernel.sha256)
+      .then(() => true, () => false)
+    if (!installed) {
+      report('kernel-install')
+      await guestNetwork('install', [kernel.sha256], archive)
+    }
+    report('proxy-apply')
+    await guestNetwork('apply', [kernel.sha256, fingerprint], JSON.stringify({ yaml: raw.toString(), addresses, expectedIp }))
+  }
+  async function resolveNodes(raw) {
+    // Resolve only assigned node names on the Mac. The guest firewall permits
+    // the proxy service to dial just these addresses and ports.
+    const hosts = JSON.parse(await guestNetwork('hosts', [], raw))
+    const addresses = Object.fromEntries(await Promise.all(hosts.map(async host => {
+      if (isIP(host)) return [host, [host]]
+      try { return [host, (await lookup(host, { all: true })).map(r => r.address)] }
+      catch { return [host, []] }
+    })))
+    return addresses
+  }
+  const stateFile = join(data, 'state.json')
+  const state = await exists(stateFile) ? await json(stateFile) : { ready: false, projects: [] }
+  const config = join(vmHome, instance, 'lima.yaml')
+  const phase = (text, fraction, downloading = false) => save(join(data, 'progress.json'), { text, fraction, downloading })
+  async function start() {
+    if (!await exists(config)) throw new Error('请先完成 Ubuntu 初始化。')
+    await ctl('start', '--tty=false', '--timeout=5m', instance)
+  }
+  const lockArgs = (operation, ...params) => [
+    '-k', '-t', ['account-proxy', 'claude-token', 'resize-disk'].includes(operation) ? '20' : '540', join(cache, 'vm.lock'), process.execPath, fileURLToPath(import.meta.url),
+    profile, 'locked-' + operation, ...params,
+  ]
+  const locked = (operation, ...params) => spawnSync('/usr/bin/lockf', lockArgs(operation, ...params), { env, stdio: 'inherit' })
+
+  if (action === 'account-proxy' || action === 'claude-token') {
+    process.exitCode = await boundedSetup('/usr/bin/lockf', lockArgs(action), env)
+    return
+  }
+  if (['download', 'select-account', 'logout', 'boot', 'mount', 'ensure', 'resize-disk'].includes(action)) {
+    const p = locked(action, ...args)
+    if (p.error) throw p.error
+    process.exitCode = p.status ?? 1
+    return
+  }
+  const store = await accountStore(base, target => (...params) =>
+    command(lima, params, { ...env, LIMA_HOME: vmHomeFor(target) }))
+  if (action === 'locked-select-account') {
+    console.log(JSON.stringify(await store.select(await readAccount(process.stdin))))
+    return
+  }
+  if (action === 'locked-logout') { await store.logout(profile); return }
+  const owner = store.active(profile)
+  if (action !== 'locked-download' && !owner) throw new Error('此虚拟环境未登录。')
+  if (action === 'proxy-status') {
+    const snapshot = await guestControl(['sudo', '-n', 'sh', '-ec',
+      'cat /etc/duodian-mihomo/expected-ip; echo; exec /usr/local/lib/duodian-egress/nft -j list set inet duodian online'],
+      undefined, AbortSignal.timeout(4500))
+    console.log(JSON.stringify(proxyStatus(snapshot)))
+    return
+  }
+  const bootName = action === 'locked-boot' ? loginName(args[1] ?? state.pendingGuestUsername ?? state.guestUsername ?? args[0]) : null
+  if (bootName && args[0] !== owner) throw new Error('当前账号与虚拟环境不匹配。')
+  const identity = guestIdentity({ ctl, instance, config, state, saveState: value => save(stateFile, value) })
+  if (action === 'locked-download' || action === 'locked-boot') {
+    if (action === 'locked-download') {
+      await access(lima, 1)
+      await phase('正在检查代理内核…')
+      await verifiedKernel(true)
+    }
+    if (bootName && await exists(config)) {
+      if (!await exists(join(dirname(config), 'disk'))) throw new Error('找不到已有 Ubuntu 的磁盘，请恢复虚拟机文件后重试。')
+      await identity.verify(owner, bootName)
+      return
+    }
+    const image = imageFor(await json(join(here, 'images.json')), process.arch)
+    const disk = join(cache, image.sha256 + '.img')
+    const cached = await exists(disk)
+    if (cached && action === 'locked-download') await phase('正在校验 Ubuntu 镜像…')
+    if (!cached || (action === 'locked-download' && !await matchesDigest(disk, image.sha256))) {
+      if (action !== 'locked-download') throw new Error('请重新下载镜像。')
+      const part = disk + '.part'
+      const reportDownload = async () => {
+        const size = await stat(part).then(s => s.size, () => 0)
+        const hasTotal = Number.isSafeInteger(image.size) && image.size > 0
+        await phase('下载镜像 · ' + Math.floor(size / 1048576) + ' MiB' + (hasTotal ? ' / ' + Math.ceil(image.size / 1048576) + ' MiB' : ''),
+          hasTotal ? Math.min(size / image.size, 1) : undefined, true)
+      }
+      await reportDownload()
+      let pending
+      const progress = setInterval(() => {
+        if (!pending) pending = reportDownload().catch(() => {}).finally(() => { pending = undefined })
+      }, 800)
+      try {
+        await command('/usr/bin/curl', ['--fail', '--silent', '--show-error', '--location',
+          '--proto', '=https', '--proto-redir', '=https', '--connect-timeout', '20',
+          '--speed-time', '60', '--speed-limit', '1024', '--continue-at', '-', '--output', part, image.url], env)
+      } finally {
+        clearInterval(progress)
+        await pending
+      }
+      await phase('正在校验镜像…')
+      if (!await matchesDigest(part, image.sha256)) {
+        await rm(part)
+        throw new Error('镜像校验失败，请重新下载。')
+      }
+      await rename(part, disk)
+    }
+    if (action === 'locked-boot') {
+      const source = join(data, 'template.yaml')
+      await save(source, template(image, disk, [], bootName))
+      await ctl('create', '--tty=false', '--name=' + instance, source)
+      await identity.verify(owner, bootName)
+    }
+    return
+  }
+  if (action === 'locked-account-proxy' || action === 'locked-claude-token') {
+    report('guest-connect')
+    const account = await readAccount(process.stdin)
+    const expected = account.guestUsername ?? account.username
+    const pending = state.guestUsername === owner && state.pendingGuestUsername === expected
+    if (owner !== account.username || (state.profileId ?? state.guestUsername) !== owner ||
+        (state.guestUsername !== expected && !pending) || (await ctl('shell', '--workdir=/', instance, 'id', '-un')).trim() !== state.guestUsername) {
+      throw new Error('虚拟机用户与当前登录账号不一致，请重试。')
+    }
+    if (Object.hasOwn(account, 'claudeOauthToken')) {
+      report('claude-token')
+      const token = account.claudeOauthToken
+      if (token !== null && typeof token !== 'string') throw new Error('Claude 凭据格式无效。')
+      const script = await readFile(join(here, 'claude-environment.py'), 'utf8')
+      await guestControl(['sudo', '-n', 'python3', '-c', script, state.guestUsername], token ?? '', AbortSignal.timeout(20_000))
+    } else if (action === 'locked-claude-token') throw new Error('缺少 Claude 凭据配置。')
+    if (action === 'locked-claude-token') return
+    await ensureFirewall()
+    // Revoke an old assignment before resolving the newly issued nodes.
+    report('assignment-check')
+    await guestNetwork('align', [], JSON.stringify(account.expectedIp ?? null))
+    if (account.expectedIp) report('node-resolve')
+    const addresses = account.expectedIp ? await resolveNodes(account.proxyYaml) : {}
+    report('config-check')
+    await configureAccount(account, {
+      receipt: async () => (await guestNetwork('receipt')).trim(),
+      ensure: () => { report('firewall-verify'); return guestNetwork('ensure') },
+      apply: (fingerprint, raw) => applyProxy(raw, fingerprint, addresses, account.expectedIp),
+    }, addresses)
+    await save(stateFile, { ...state, ready: true, network: 'protected' })
+    return
+  }
+  if (!state.ready) throw new Error('请先完成 Ubuntu 代理设置。')
+  if (action === 'disk-info' || action === 'locked-resize-disk') {
+    if ((state.profileId ?? state.guestUsername) !== owner) throw new Error('虚拟环境用户不匹配。')
+    if (action === 'locked-resize-disk' && args.length !== 1) throw new Error('请指定目标磁盘容量。')
+    const disk = await manageDisk({ ctl, instance, data, start, ensureFirewall },
+      action === 'locked-resize-disk' ? args[0] : undefined)
+    console.log(JSON.stringify(disk))
+    return
+  }
+  // Older workspaces recorded projects only. Their original VirtioFS roots
+  // continue to work alongside live mounts in the same running VM.
+  const roots = state.mountRoots ?? mountsFor(state.projects).map(mount => mount.location)
+  const guest = (params, input) => command(lima, ['shell', '--workdir=/', instance, ...params], env, input)
+  if (action === 'locked-ensure' || action === 'locked-mount') {
+    if ((state.profileId ?? state.guestUsername) !== owner) throw new Error('虚拟环境用户不匹配。')
+    if (state.pendingGuestUsername) await identity.verify(owner, state.pendingGuestUsername)
+    else await start()
+    await ensureFirewall()
+    if (action === 'locked-ensure' && !args[0]) return
+    if (!args[0] || !isAbsolute(args[0])) throw new Error('请选择一个项目文件夹。')
+    const folder = await realpath(args[0])
+    if (folder === '/' || !(await stat(folder)).isDirectory()) throw new Error('请选择一个项目文件夹。')
+    if (action === 'locked-ensure' && !state.projects.includes(folder)) throw new Error('此项目尚未挂载。')
+    const { mount, cwd } = projectFor(folder, roots)
+    await ensureProject(mount, cwd, guest, env)
+    if (action === 'locked-mount') {
+      const projects = [...new Set([...state.projects, folder])]
+      const mountRoots = [...new Set([...roots, mount.location])]
+      await save(stateFile, { ...state, projects, mountRoots })
+      console.log(JSON.stringify({ folder }))
+    }
+    return
+  }
+  if (action === 'shell') {
+    const [folder, ...argv] = args
+    if (folder && !state.projects.includes(folder)) throw new Error('此项目尚未挂载。')
+    const p = locked('ensure', folder || '')
+    if (p.status !== 0) throw new Error('Ubuntu 启动失败。')
+    const cwd = folder ? projectFor(folder, roots).cwd : '/'
+    const cmd = ['shell', '--workdir=' + cwd, instance, 'sh', '-c',
+      '. /etc/profile.d/duodian-network.sh || exit; if [ -r /etc/profile.d/duodian-claude.sh ]; then . /etc/profile.d/duodian-claude.sh || exit; fi; if [ -z "$1" ]; then cd "$HOME" || exit; elif ! findmnt -T "$1" -t virtiofs,fuse.sshfs >/dev/null; then echo "项目挂载不可用" >&2; exit 1; fi; shift; if [ "$#" -eq 0 ] && [ -t 1 ] && [ -s /run/duodian-network-status ]; then cat /run/duodian-network-status >&2; echo >&2; fi; if [ "$#" -gt 0 ]; then exec "$@"; else exec "$SHELL" -l; fi',
+      'sh', folder ? cwd : '', ...argv]
+    const session = spawnSync(lima, cmd, { env, stdio: 'inherit' })
+    if (session.error) throw session.error
+    process.exitCode = session.status ?? 1
+    return
+  }
+  throw new Error('未知的 Ubuntu 操作。')
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch(error => { console.error(error.message); process.exitCode = error.exitCode === 124 ? 124 : 1 })
+}

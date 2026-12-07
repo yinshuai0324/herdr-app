@@ -15,7 +15,7 @@ pub struct Document {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SharedSpace {
-    id: String,
+    pub(crate) id: String,
     name: String,
     folder: String,
     tabs: Vec<SharedTab>,

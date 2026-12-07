@@ -5,6 +5,7 @@
 //! anything: keys, mods, menus and agents all run them.
 
 use crate::hc::Core;
+mod account;
 mod floats;
 mod movable;
 mod pane_drag;
@@ -203,6 +204,22 @@ fn state_path(name: &str) -> PathBuf {
 /// The clicks on a layout (layout_sync.rs), none if unreadable.
 fn read_state(name: &str) -> layout_sync::State {
     std::fs::read_to_string(state_path(name)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+/// Resolve the saved workbench appearance before a core or any workspace mods are attached.
+pub(crate) fn prepare_startup_look(window: &Window, cx: &mut App) {
+    settings::install_themes();
+    let name = mods::shared("layout").and_then(|v| v.as_str().map(str::to_owned))
+        .filter(|n| mods::valid_name(n) && layout_path(n).is_file() && missing_mods(n).is_empty())
+        .unwrap_or_else(|| "main".into());
+    let mut layout = std::fs::read_to_string(layout_path(&name)).ok()
+        .and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(|| default_layout(&name));
+    let mut state = read_state(&name);
+    state.forget_since_saved(&layout);
+    state.apply(&mut layout);
+    let person = settings::load_person().unwrap_or_default();
+    settings::set(settings::Settings::compose(&person, &layout.look, is_dark(window.appearance())));
+    mods::apply_theme(cx);
 }
 
 fn state_text(s: &layout_sync::State) -> String {
@@ -493,6 +510,7 @@ pub struct AppWindow {
     tab_shown: bool,
     pane_history: Vec<String>,
     window_active: bool,
+    proxy_status: Option<Value>,
     /// The system's appearance; a layout with a light and a dark theme follows it.
     system_dark: bool,
     /// The OS tells us when files change (`files.rs`); else the disk is polled.
@@ -610,6 +628,7 @@ impl AppWindow {
             tab_shown: true,
             pane_history: Vec::new(),
             window_active: true,
+            proxy_status: None,
             system_dark: is_dark(window.appearance()),
             file_events,
             polls: 0,
@@ -855,6 +874,25 @@ impl AppWindow {
             cx.defer_in(window, |this, window, cx| this.open_whats_new(false, window, cx));
         } else {
             w.update_success = crate::update_notes::changed();
+        }
+        if crate::lan_workspace::ubuntu_available() {
+            mods::set_shared("duodian.ubuntu".into(), json!(true));
+            if let Some(user) = cx.try_global::<crate::company_account::SignedInUser>() {
+                let assigned = user.expected_ip;
+                w.proxy_status = Some(json!({ "connected": false, "label": "正在检测代理…" }));
+                cx.spawn(async move |this, cx| {
+                    loop {
+                        let status = cx.background_executor().spawn(async move { crate::lan_workspace::ubuntu_proxy_status(assigned) }).await;
+                        if this.update(cx, |this, cx| {
+                            if this.proxy_status.as_ref() != Some(&status) {
+                                this.proxy_status = Some(status);
+                                cx.notify();
+                            }
+                        }).is_err() { break }
+                        cx.background_executor().timer(std::time::Duration::from_secs(5)).await;
+                    }
+                }).detach();
+            }
         }
         crate::telemetry::window_open();
         w
@@ -1886,7 +1924,7 @@ impl AppWindow {
             copy.error = Some(format!("no mod folder ~/.config/herdr-app/mods/{}", copy.inst.name));
             return copy;
         };
-        copy.id = mods::prepare_load(&copy.inst);
+        copy.id = mods::prepare_load(&copy.inst, cx);
         self.mod_stamps.borrow_mut().entry(copy.inst.name.clone()).or_insert_with(|| crate::files::mod_stamp(&folder.dir));
         match runtime.try_load(&folder.dir, window, cx) {
             Ok(root) => {
@@ -2246,7 +2284,7 @@ impl AppWindow {
             changed |= before != self.model.spaces.len();
         }
         if !listing {
-            changed |= self.detach_removed_lan_workspaces(window, cx);
+            changed |= self.archive_legacy_workspaces(cx);
         }
         if !listing || changed || shown(&self.documents) != was {
             self.publish(cx);
@@ -2748,24 +2786,31 @@ impl AppWindow {
         })
     }
 
+    fn terminal_name(requested: &str, vm_shell: bool) -> &str {
+        match requested.trim() {
+            "" if vm_shell => "多点终端",
+            name => name,
+        }
+    }
+
     /// A space with its first tab and terminal, shown at once unless focus is false.
     /// `machine`: another machine (`hc machine ls`). Without `folder`, it starts in the
     /// focused pane's folder when that pane is on the same machine, else in that machine's home.
     fn new_space(&mut self, name: &str, folder: Option<String>, ctx_name: Option<&str>, argv: Option<Vec<String>>, task: Option<&str>, machine: Option<String>, focus: bool, window: &Window) -> Result<Value, String> {
-        let shared = machine.as_deref().and_then(crate::lan_workspace::target_id).map(crate::lan_workspace::host).transpose()?;
         let follow = folder.is_none();
-        let on = machine.as_deref().filter(|_| shared.is_none());
+        let ubuntu = machine.as_deref() == Some(crate::lan_workspace::UBUNTU);
+        let ubuntu_folder = ubuntu.then(|| folder.as_deref().unwrap_or("").to_owned());
+        let on = machine.as_deref().filter(|_| !ubuntu);
         // The focused pane's folder only means something on its own machine.
         let here = || self.model.focused_pane().and_then(|p| self.model.address_of(&p))
             .filter(|a| a.split_once('/').map(|(m, _)| m) == on)
             .and_then(|a| self.cwds.get(&a).cloned());
-        let ctx_name = ctx_name.or_else(|| shared.as_ref().map(|_| "远端 SSH")).map(str::trim).unwrap_or_default();
-        let name = shared.as_ref().filter(|_| name.trim().is_empty()).map_or(name, |host| &host.name);
-        let session = shared.as_ref().map(|_| crate::lan_workspace::Session::new(
-            crate::lan_workspace::fresh_id(), crate::lan_workspace::fresh_id(), name.trim(), ctx_name,
-        ));
-        let (argv, folder, follow) = if let (Some(host), Some(session)) = (&shared, &session) {
-            (Some(host.launch(argv.unwrap_or_default(), task, session, false)?), host.directory.clone(), false)
+        let vm_shell = ubuntu && argv.as_ref().is_none_or(Vec::is_empty);
+        let name = Self::terminal_name(name, vm_shell && ubuntu_folder.as_deref() == Some(""));
+        let ctx_name = Self::terminal_name(ctx_name.unwrap_or_default(), vm_shell);
+        let (argv, folder, follow) = if let Some(project) = &ubuntu_folder {
+            (Some(crate::lan_workspace::ubuntu_terminal(project, argv, task)?),
+                if project.is_empty() { home() } else { project.clone() }, false)
         } else {
             let folder = folder.or_else(here).unwrap_or_else(|| if on.is_some() { String::new() } else { home() });
             (Self::agent_argv(argv.clone(), task, on).or(argv), folder, follow)
@@ -2774,93 +2819,12 @@ impl AppWindow {
         let size = self.initial_size(&Tab::new(&ctx, "", &pane, "").root, &pane, window);
         let (addr, folder) = self.spawn(argv, folder, follow, &space, &ctx, on, false, size, window)?;
         let tab = Tab::new(&ctx, ctx_name, &pane, &addr);
-        if focus { self.model.add_space(&space, name.trim(), &folder, tab) } else { self.model.add_space_unshown(&space, name.trim(), &folder, tab) }
+        if focus { self.model.add_space(&space, name, &folder, tab) } else { self.model.add_space_unshown(&space, name, &folder, tab) }
         if let Some(p) = self.model.space_mut(&space) {
             p.machine = on.map(str::to_owned);
-            if let Some(host) = shared {
-                p.rest.insert("lanHost".into(), json!(host.id));
-                if let Some(key) = host.project { p.rest.insert("lanProject".into(), json!(key)); }
-            }
-        }
-        if let Some(session) = session {
-            self.remember_lan_session(&space, &ctx, &addr, &session);
+            if let Some(project) = ubuntu_folder { p.rest.insert("ubuntuFolder".into(), json!(project)); }
         }
         Ok(json!({ "space": space, "tab": ctx, "terminal": addr }))
-    }
-
-    fn remember_lan_session(&mut self, space: &str, tab: &str, address: &str, session: &crate::lan_workspace::Session) {
-        if let Some(space) = self.model.space_mut(space) {
-            space.rest.insert("lanGroup".into(), json!(session.group));
-            let sessions = space.rest.entry("lanSessions").or_insert_with(|| json!({}));
-            if let Some(sessions) = sessions.as_object_mut() {
-                sessions.retain(|address, _| space.tabs.iter().any(|tab| {
-                    tab.root.terminals().iter().any(|pane| pane.terminal() == Some(address.as_str()))
-                }));
-                sessions.insert(address.into(), json!(session.id));
-            }
-        }
-        if let Some(tab) = self.model.tab_mut(tab) {
-            tab.rest.insert("lanTab".into(), json!(session.tab));
-        }
-    }
-
-    fn shared_terminal(&self, space: &str, tab: Option<&str>, name: &str, argv: Option<&Vec<String>>, task: Option<&str>) -> Result<Option<(Vec<String>, String, crate::lan_workspace::Session)>, String> {
-        let Some(space) = self.model.space(space) else { return Ok(None) };
-        let Some(id) = space.lan_host() else { return Ok(None) };
-        let host = crate::lan_workspace::host(id)?;
-        if host.directory != space.folder {
-            return Err("共享目录已变更，请为该主机创建新的工作区。".into());
-        }
-        let tab = tab.and_then(|id| self.model.tab(id));
-        let group = space.rest.get("lanGroup").and_then(Value::as_str).map(str::to_owned).unwrap_or_else(crate::lan_workspace::fresh_id);
-        let key = tab.and_then(|tab| tab.rest.get("lanTab")?.as_str()).map(str::to_owned).unwrap_or_else(crate::lan_workspace::fresh_id);
-        let session = crate::lan_workspace::Session::new(group, key, &space.name, tab.map_or(name, |tab| &tab.name));
-        let command = host.launch(argv.cloned().unwrap_or_default(), task, &session, false)?;
-        Ok(Some((command, host.directory, session)))
-    }
-
-    fn restore_lan_sessions(&mut self, host_id: &str, sessions: Vec<crate::lan_workspace::Session>, window: &Window) -> Result<(), String> {
-        let host = crate::lan_workspace::host(host_id)?;
-        for session in sessions.into_iter().filter(crate::lan_workspace::Session::valid) {
-            let existing = self.model.spaces.iter().filter(|space| space.lan_host() == Some(host_id));
-            let placed = existing.clone().any(|space| space.tabs.iter().any(|tab| tab.root.terminals().iter().any(|pane| {
-                pane.terminal().and_then(|address| space.rest.get("lanSessions")?.get(address)?.as_str()) == Some(&session.id)
-            })));
-            if placed { continue; }
-            let space = existing.into_iter().find(|space| space.rest.get("lanGroup").and_then(Value::as_str) == Some(&session.group));
-            let tab = space.and_then(|space| space.tabs.iter().find(|tab| tab.rest.get("lanTab").and_then(Value::as_str) == Some(&session.tab)));
-            let pending = tab.and_then(|tab| tab.root.panes().into_iter().find(|pane|
-                crate::lan_workspace::pending_session(pane).is_some_and(|s| s.id == session.id)).map(|p| p.id.clone()));
-            let new_space = space.is_none();
-            let target = tab.and_then(|tab| tab.root.terminals().first().map(|pane| pane.id.clone()));
-            let addr_space = space.map(|space| space.id.clone());
-            let addr_tab = tab.map(|tab| tab.id.clone());
-            let addr_space = addr_space.unwrap_or_else(|| self.model.fresh_id_on("sp", None));
-            let addr_tab = addr_tab.unwrap_or_else(|| self.model.fresh_id_on("tb", None));
-            let pane = self.model.fresh_id_on("p", None);
-            let argv = host.launch(Vec::new(), None, &session, true)?;
-            // The viewer can wait for a temporarily unmounted Mac project.
-            let cwd = if std::path::Path::new(&host.directory).is_dir() { host.directory.clone() } else { home() };
-            let (address, _) = self.spawn(Some(argv), cwd, false, &addr_space, &addr_tab, None, false, None, window)?;
-            if new_space {
-                let name = if session.space_name.is_empty() { &host.name } else { &session.space_name };
-                let tab = Tab::new(&addr_tab, &session.tab_name, &pane, &address);
-                self.model.add_space_unshown(&addr_space, name, &host.directory, tab);
-                if let Some(space) = self.model.space_mut(&addr_space) {
-                    space.rest.insert("lanHost".into(), json!(host_id));
-                    if let Some(key) = &host.project { space.rest.insert("lanProject".into(), json!(key)); }
-                }
-            } else if let Some(pending) = pending {
-                self.model.tab_mut(&addr_tab).unwrap().root.find_mut(&pending).unwrap().kind =
-                    Kind::Block { content: Content::Terminal { terminal: address.clone() } };
-            } else if let Some(target) = target {
-                self.model.split(&target, Axis::Row, &pane, &address);
-            } else {
-                self.add_new_tab(&addr_space, Tab::new(&addr_tab, &session.tab_name, &pane, &address), false);
-            }
-            self.remember_lan_session(&addr_space, &addr_tab, &address, &session);
-        }
-        Ok(())
     }
 
     /// A tab in a space (default: the shown one), shown at once unless focus is false.
@@ -2874,15 +2838,15 @@ impl AppWindow {
         let on = self.machine_of(&space);
         let (ctx, pane) = (self.model.fresh_id_on("tb", on.as_deref()), self.model.fresh_id_on("p", on.as_deref()));
         let size = self.initial_size(&Tab::new(&ctx, "", &pane, "").root, &pane, window);
-        let (argv, folder, follow, session) = match self.shared_terminal(&space, None, name.trim(), argv.as_ref(), task)? {
-            Some((argv, directory, session)) => (Some(argv), directory, false, Some(session)),
-            None => (Self::agent_argv(argv.clone(), task, on.as_deref()).or(argv), folder, follow, None),
+        let project = self.model.space(&space).and_then(|s| s.ubuntu_folder());
+        let name = Self::terminal_name(name, project.is_some() && argv.as_ref().is_none_or(Vec::is_empty));
+        let (argv, folder, follow) = if let Some(project) = project {
+            (Some(crate::lan_workspace::ubuntu_terminal(project, argv, task)?), self.model.space(&space).unwrap().folder.clone(), false)
+        } else {
+            (Self::agent_argv(argv.clone(), task, on.as_deref()).or(argv), folder, follow)
         };
         let (addr, _) = self.spawn(argv, folder, follow, &space, &ctx, on.as_deref(), false, size, window)?;
-        self.add_new_tab(&space, Tab::new(&ctx, name.trim(), &pane, &addr), focus);
-        if let Some(session) = session {
-            self.remember_lan_session(&space, &ctx, &addr, &session);
-        }
+        self.add_new_tab(&space, Tab::new(&ctx, name, &pane, &addr), focus);
         Ok(json!({ "space": space, "tab": ctx, "terminal": addr }))
     }
 
@@ -2932,6 +2896,11 @@ impl AppWindow {
         let same_location = target_is_local == local_pane;
         let inherited = target_addr.as_ref().filter(|_| same_location).and_then(|a| self.cwds.get(a));
         let cwd = folder.or_else(|| inherited.cloned()).unwrap_or(fallback);
+        let (argv, cwd, follow) = if !local_pane && let Some(project) = p.ubuntu_folder() {
+            (Some(crate::lan_workspace::ubuntu_terminal(project, argv, None)?), p.folder.clone(), false)
+        } else {
+            (argv, cwd, follow)
+        };
         let new = self.model.fresh_id_on("p", owning_machine.as_deref().or(on.as_deref()));
         let mut root = self.model.tab(&ctx).expect("target tab").root.clone();
         let mut pane = crate::model::pane(&new, "");
@@ -2939,18 +2908,10 @@ impl AppWindow {
         root.split(&target, axis, pane, "initial-size".into());
         let size = self.model.active_tab().filter(|tab| tab.id == ctx)
             .and_then(|_| self.initial_size(&root, &new, window));
-        let shared = if local_pane { None } else { self.shared_terminal(&space, Some(&ctx), "", argv.as_ref(), None)? };
-        let (argv, cwd, follow, session) = match shared {
-            Some((argv, directory, session)) => (Some(argv), directory, false, Some(session)),
-            None => (argv, cwd, follow, None),
-        };
         let (addr, _) = self.spawn(argv, cwd, follow, &space, &ctx, on.as_deref(), local_pane, size, window)?;
         let mut pane = crate::model::pane(&new, &addr);
         pane.local_terminal = local_pane;
         self.model.split_with(&target, axis, pane);
-        if let Some(session) = session {
-            self.remember_lan_session(&space, &ctx, &addr, &session);
-        }
         Ok(json!({ "pane": new, "terminal": addr }))
     }
 
@@ -3129,20 +3090,21 @@ impl AppWindow {
     /// An explicit terminal.kill follows sub-agents until it reaches one placed in the window.
     fn kill_tree(&mut self, address: &str, cx: &mut Context<Self>) {
         let doomed = kill_targets(vec![address.to_owned()], &self.model, &self.live, |_| true);
-        self.kill(doomed, true, cx);
+        self.kill(doomed, cx);
     }
 
     fn close_terminals(&mut self, addresses: Vec<String>, cx: &mut Context<Self>) {
         let legacy = |address: &str| legacy_terminal_core(address, &self.core.hello, &self.documents);
         let doomed = kill_targets(addresses, &self.model, &self.live, legacy);
-        self.kill(doomed, true, cx);
+        self.kill(doomed, cx);
     }
 
-    fn detach_removed_lan_workspaces(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+    fn archive_legacy_workspaces(&mut self, cx: &mut Context<Self>) -> bool {
         if self.draining || !self.documents.get("").is_some_and(|slot| slot.available) {
             return false;
         }
         let removed = crate::lan_workspace::removed_workspaces(&self.model);
+        if removed.is_empty() { return false; }
         let mut archived = Model::default();
         let mut detach = Vec::new();
         let recent = self.model.recent.clone();
@@ -3151,43 +3113,31 @@ impl AppWindow {
             let notice_only = space.rest.get("lanDirectoryMismatch") == Some(&Value::Bool(true))
                 && space.tabs.iter().all(|tab| tab.root.terminals().is_empty());
             if !notice_only {
-                detach.extend(crate::lan_workspace::detach_viewers(space));
+                detach.extend(crate::lan_workspace::legacy_viewers(space).map(|addr| (id.clone(), addr.to_owned())));
                 archived.spaces.push(space.clone());
             }
             self.model.remove_space(id);
         }
         self.model.recent = recent;
         crate::lan_workspace::archive_workspaces(&archived);
-        if !detach.is_empty() { self.kill(detach, false, cx); }
-
-        let restored = crate::lan_workspace::restore_workspaces(&mut self.model);
-        for id in &restored {
-            let space = self.model.space(id).unwrap();
-            let Some(host) = space.lan_host().map(str::to_owned) else { continue };
-            let sessions = space.tabs.iter().flat_map(|t| t.root.panes())
-                .filter_map(crate::lan_workspace::pending_session).collect();
-            if let Err(error) = self.restore_lan_sessions(&host, sessions, window) {
-                tracing::warn!("Could not restore shared workspace: {error}");
-            }
+        if !detach.is_empty() {
+            let core = self.core.clone();
+            let runtime = crate::mods::app_dir().join("runtime");
+            cx.background_executor().spawn(async move {
+                for (space, address) in detach {
+                    let args = json!({"terminal": address});
+                    if core.call("terminal.get", args.clone()).is_ok_and(|record|
+                        crate::lan_workspace::is_legacy_viewer(&record, &space, &runtime))
+                    {
+                        let _ = core.call("terminal.kill", args);
+                    }
+                }
+            }).detach();
         }
-        !removed.is_empty() || !restored.is_empty()
+        true
     }
 
-    fn show_directory_mismatch(&mut self, host_id: &str) -> Result<(), String> {
-        let host = crate::lan_workspace::host(host_id)?;
-        if self.model.spaces.iter().any(|s| s.lan_host() == Some(host_id)) { return Ok(()); }
-        let id = self.model.fresh_id_on("sp", None);
-        let tab = self.model.fresh_id_on("tb", None);
-        let pane = self.model.fresh_id_on("p", None);
-        let content = Content::Mod { name: "lan-workspace".into(), props: json!({"action":"directory-mismatch"}) };
-        self.model.add_space(&id, "会话恢复", &host.directory, Tab::with_pane(&tab, "会话恢复", Node::block(pane, content)));
-        let space = self.model.space_mut(&id).unwrap();
-        space.rest.insert("lanHost".into(), json!(host_id));
-        space.rest.insert("lanDirectoryMismatch".into(), json!(true));
-        Ok(())
-    }
-
-    fn kill(&mut self, addresses: Vec<String>, explicit: bool, cx: &mut Context<Self>) {
+    fn kill(&mut self, addresses: Vec<String>, cx: &mut Context<Self>) {
         self.closing_terminals.extend(addresses.iter().cloned().map(|a| (a, false)));
         // Off the UI thread: a kill waits for the program to go, and for slow machines.
         let core = self.core.clone();
@@ -3197,11 +3147,6 @@ impl AppWindow {
                 let addr = address.clone();
                 let result = cx.background_executor().spawn(async move {
                     let params = json!({ "terminal": addr });
-                    if explicit && !addr.contains('/') && crate::lan_workspace::available() {
-                        if let Ok(record) = core.call("terminal.get", params.clone()) {
-                            crate::lan_workspace::request_terminal_close(&record)?;
-                        }
-                    }
                     core.call("terminal.kill", params)
                 }).await;
                 let _ = this.update(cx, |this, _| {
@@ -3342,21 +3287,24 @@ impl AppWindow {
         }
         if name == "space.new" {
             if person && (args.is_null() || args.as_object().is_some_and(|args| args.is_empty()))
-                && self.view_mod("lan-workspace").is_some() && crate::lan_workspace::has_hosts()
+                && crate::lan_workspace::ubuntu_available()
             {
                 self.open_overlay(mods::new_overlay_id(), json!({
-                    "mod": "lan-workspace", "kind": "dialog", "width": 510, "props": {"action": "pick"}
+                    "mod": "ubuntu", "kind": "dialog", "width": 460
                 }), window, cx);
-                return json!({"asked": "machine"});
+                return json!({"asked": "folder"});
             }
             let machine = new_space_machine(&args, person, &self.model);
+            if machine.as_deref().is_some_and(|name| name.starts_with("lan:")) {
+                return json!({"error": "此主机类型已移除，请添加 SSH 主机。"});
+            }
             if !args.is_object() { args = json!({}); }
             args["machine"] = json!(machine);
         }
         if matches!(name, "space.new" | "space.close" | "space.rename" | "space.move" | "tab.new" | "tab.close" | "tab.rename" | "tab.move" | "pane.split" | "pane.close" | "pane.swap" | "pane.rename" | "pane.resize" | "terminal.keep" | "terminal.park") {
             let node = ["id", "space", "pane"].into_iter().find_map(|k| Self::arg(&args, k));
             let target = node.and_then(|id| self.model.space(id).or_else(|| self.model.space_of(id))).or_else(|| self.model.active_space());
-            let machine = if name == "space.new" { Self::arg(&args, "machine").filter(|m| crate::lan_workspace::target_id(m).is_none()) }
+            let machine = if name == "space.new" { Self::arg(&args, "machine").filter(|m| *m != crate::lan_workspace::UBUNTU) }
                 else if name == "terminal.park" { Self::arg(&args, "terminal").and_then(|a| a.split_once('/').map(|(m, _)| m)) }
                 else { target.and_then(|s| s.machine.as_deref()) };
             if let Err(error) = self.require_document(machine) { return json!({"error":error}); }
@@ -3565,8 +3513,7 @@ impl AppWindow {
                     && let Some(space) = self.model.space_of(&target).filter(|space| space.is_remote())
                     && self.view_mod("split-location").is_some()
                 {
-                    let host = space.lan_host().and_then(|id| crate::lan_workspace::host(id).ok()).map(|host| host.name)
-                        .or_else(|| space.machine.clone());
+                    let host = space.machine.clone();
                     if !self.overlays.iter().any(|overlay| overlay.id == "split-location") {
                         let mut args = a.clone();
                         args["pane"] = json!(target);
@@ -3938,13 +3885,6 @@ impl AppWindow {
                 let Some(f) = self.view_mod(name) else { return self.fail(format!("no mod folder {name:?}")) };
                 let mut spec = mod_overlay(&f.dir);
                 spec["mod"] = json!(name);
-                if name == "machine-add"
-                    && let Some(lan) = self.view_mod("lan-workspace").filter(|_| crate::lan_workspace::available())
-                {
-                    spec = mod_overlay(&lan.dir);
-                    spec["mod"] = json!("lan-workspace");
-                    spec["props"] = json!({ "action": "add" });
-                }
                 // One popup per mod: running mod.open again toggles it, like app.settings.
                 let id = format!("mod-{name}");
                 if self.overlays.iter().any(|o| o.id == id) {
@@ -4043,6 +3983,28 @@ impl AppWindow {
                     _ => 0,
                 });
                 self.write_person(|p| p.zoom = zoom, window, cx);
+            }
+            "app.logout" => {
+                if !cfg!(target_os = "macos") { return self.fail("公司账号登录仅支持 macOS。") }
+                if a["confirmed"] != true {
+                    self.confirm("退出当前公司账号？", "退出会关闭当前虚拟机和正在运行的程序。再次登录此账号可继续使用原来的文件和项目。",
+                        "app.logout", json!({"confirmed":true}), window, cx);
+                    return;
+                }
+                cx.spawn_in(window, async move |this, cx| {
+                    let result = cx.background_executor().spawn(async { crate::company_account::logout() }).await;
+                    let _ = this.update_in(cx, |this, window, cx| match result {
+                        Ok(()) => {
+                            this.drain_documents(window, cx);
+                            if let Err(error) = crate::account_profile::reopen() {
+                                tracing::warn!("无法重新打开登录页: {error}");
+                            }
+                            cx.quit();
+                        }
+                        Err(error) => this.open_overlay(mods::new_overlay_id(), json!({"kind":"toast",
+                            "notification":{"title":"退出登录失败","body":error.message(),"level":"error"}}), window, cx),
+                    });
+                }).detach();
             }
             "app.quit" => cx.quit(),
             "app.update" => {
@@ -4453,22 +4415,7 @@ impl AppWindow {
             Request::CloseOverlay { id } => self.close_overlay(&id, window, cx),
             Request::SetWindowTitle(title) => window.set_window_title(title.as_deref().unwrap_or(crate::PRODUCT_NAME)),
             Request::SetBadge(text) => crate::badge::set(text.as_deref()),
-            Request::RestoreLanSessions { host, sessions, mismatch, reply } => {
-                self.detach_removed_lan_workspaces(window, cx);
-                let result = if mismatch && sessions.is_empty() { self.show_directory_mismatch(&host) }
-                    else { self.restore_lan_sessions(&host, sessions, window) };
-                self.sync(window, cx);
-                self.flush_documents(false, window, cx);
-                let _ = reply.try_send(result);
-            }
-            Request::Refresh => {
-                if self.detach_removed_lan_workspaces(window, cx) {
-                    self.sync(window, cx);
-                    self.flush_documents(false, window, cx);
-                } else {
-                    self.refresh_mods(cx);
-                }
-            }
+            Request::Refresh => self.refresh_mods(cx),
             Request::Control { cmd, reply } => {
                 let _ = reply.send(self.control(cmd, window, cx));
             }
@@ -4558,7 +4505,7 @@ impl AppWindow {
                         json!({ "id": c.id, "name": Model::tab_name(p, c), "active": Some(&c.id) == active.as_ref(), "settled": c.settled.is_some(), "terminals": terms })
                     })
                     .collect();
-                json!({ "id": p.id, "name": m.space_name(p, &home()), "folder": p.folder, "machine": p.machine, "lanHost": p.lan_host(), "active": m.active.as_deref() == Some(&p.id), "tabs": tabs })
+                json!({ "id": p.id, "name": m.space_name(p, &home()), "folder": p.folder, "machine": p.machine, "active": m.active.as_deref() == Some(&p.id), "tabs": tabs })
             })
             .collect();
         json!({ "spaces": spaces, "recent": m.recent })
@@ -4907,9 +4854,19 @@ impl AppWindow {
         let el = match &n.kind {
             Kind::Block { content } => {
                 let inner = self.render_block(n, content, focused, rendered_dividers, cx);
-                match frame.filter(|_| n.is_pane()) {
-                    Some(f) => el.child(self.frame_pane(n, f, focused.contains(&n.id), inner, cx)),
-                    None => el.child(inner),
+                if frame.is_none() && account::is_tab_bar(n)
+                    && let Some(profile) = self.account_button(cx)
+                {
+                    let main_bar = matches!(content, Content::Mod { name, .. } if name == "tabs");
+                    el.flex_row()
+                        .child(div().flex_1().min_w_0().h_full().flex().child(inner))
+                        .child(div().h_full().flex_none().flex().items_center().pr(settings::z(8.0))
+                            .when(main_bar, |bar| bar.bg(c("chrome")).border_b_1().border_color(c("border")))
+                            .child(profile))
+                } else if let Some(f) = frame.filter(|_| n.is_pane()) {
+                    el.child(self.frame_pane(n, f, focused.contains(&n.id), inner, cx))
+                } else {
+                    el.child(inner)
                 }
             }
             Kind::Row { children } | Kind::Column { children } => {
@@ -6105,6 +6062,13 @@ fn reconcile_core_update_error(dismissed: &mut Option<String>, core: &crate::upd
 mod tests {
     use gpui::{div, point, px, size, Context, IntoElement, Render, TestAppContext, Window};
     use gpui::prelude::*;
+
+    #[test]
+    fn vm_shell_gets_a_default_terminal_name() {
+        assert_eq!(super::AppWindow::terminal_name("", true), "多点终端");
+        assert_eq!(super::AppWindow::terminal_name(" 项目 ", true), "项目");
+        assert_eq!(super::AppWindow::terminal_name("", false), "");
+    }
 
     #[test]
     fn close_only_walks_hidden_children_on_older_cores() {
@@ -7438,8 +7402,14 @@ mod tests {
             this.documents.entry(String::new()).or_default().available = true;
             this.documents.entry("ssh".into()).or_default().available = true;
 
-            for pane in ["office-pane", "ssh/pane"] {
-                let args = json!({"direction":"down", "pane":pane});
+            assert!(this.archive_legacy_workspaces(cx));
+            assert!(this.model.space("office").is_none());
+            assert!(this.model.space("ssh/sp").is_some());
+            assert!(this.model.space("here").is_some());
+            assert!(!this.archive_legacy_workspaces(cx));
+            assert!(this.run_as("space.new", json!({"machine":"lan:office"}), false, window, cx)["error"].is_string());
+            {
+                let args = json!({"direction":"down", "pane":"ssh/pane"});
                 assert_eq!(this.run_as("pane.split", args.clone(), true, window, cx), json!({"asked":"location"}));
                 assert_eq!(this.run_as("pane.split", args, true, window, cx), json!({"asked":"location"}));
                 assert_eq!(this.overlays.iter().filter(|o| o.id == "split-location").count(), 1);

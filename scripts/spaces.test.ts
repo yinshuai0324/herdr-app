@@ -6,7 +6,7 @@ import { join } from "node:path";
 const source = (await readFile(new URL("../defaults/mods/spaces/main.js", import.meta.url), "utf8"))
   .replace(/^import .*;\n/gm, "").replace("export default class Spaces", "class Spaces").replace(/^export /gm, "");
 
-type Space = { id: string; name: string; folder: string; machine?: string | null; active?: boolean; lanHost?: string | null };
+type Space = { id: string; name: string; folder: string; machine?: string | null; active?: boolean };
 function harness(replies: unknown[] = [], storage = new Map<string, string>(), snapshot: Space[] = [], execGit?: (...args: any[]) => Promise<unknown>, watch?: (repo: string) => Promise<string[]>) {
   const calls: string[][] = [];
   const tasks: Promise<unknown>[] = [];
@@ -545,58 +545,6 @@ test("the local group can create a workspace even with no saved hosts or workspa
   expect(h.commands).toEqual([{ name: "space.new", args: { machine: "" } }]);
   expect(h.view.folded.has(null)).toBe(false);
   expect(h.storage.get("machines.folded")).toBe("[]");
-});
-
-test("saved shared hosts keep a header and a plus button while sessions open and close", () => {
-  const h = withHandle(scrollHarness(spaceList(["local"], "local")));
-  const host = { id: "shared", name: "project · dev@example", directory: "/project" };
-  const other = { id: "other", name: "other · dev@example", directory: "/project" };
-  const render = () => {
-    h.handlersById.clear();
-    h.leftPadding.clear();
-    h.labels.length = 0;
-    h.view.render();
-  };
-  const click = (id: string) => h.handlersById.get(id)!.on_click({}, { ...h.cx, stop_propagation() {} });
-  render();
-  expect(h.handlersById.has("machine-add-lan:shared")).toBe(false);
-  h.sharedValues.set("lan-workspace.hosts", [host, other]);
-  render();
-  expect(h.labels).toContain(host.name);
-  expect(h.commands).toEqual([]);
-  click("machine-add-lan:shared");
-  expect(h.commands.pop()).toEqual({ name: "space.new", args: { machine: "lan:shared", name: "终端 1" } });
-  h.snapshot.push({ id: "sp1", name: "终端 1", folder: host.directory, lanHost: host.id });
-  render();
-  expect(h.labels).toContain(host.name);
-  click("machine-lan:shared");
-  render();
-  expect(h.labels).not.toContain("终端 1");
-  click("machine-add-lan:shared");
-  expect(h.view.folded.has("lan:shared")).toBe(false);
-  expect(h.commands.pop()).toEqual({ name: "space.new", args: { machine: "lan:shared", name: "终端 2" } });
-  h.snapshot[0].active = false;
-  h.snapshot.push({ id: "sp3", name: "其他主机的会话", folder: other.directory, lanHost: other.id });
-  h.snapshot.push({ id: "sp2", name: "终端 2", folder: host.directory, lanHost: host.id, active: true });
-  render();
-  const relevant = [host.name, other.name, "终端 1", "终端 2", "其他主机的会话"];
-  expect(h.labels.filter(label => relevant.includes(label))).toEqual([
-    host.name, "终端 1", "终端 2", other.name, "其他主机的会话",
-  ]);
-  for (const id of ["local", "sp1", "sp2", "sp3"]) expect(h.leftPadding.get(`space-${id}`)).toBe(20);
-  expect(h.view.scroll.calls.at(-1)).toBe(4);
-  h.env.layout = { id: "sidebar", size: { px: 100 } };
-  render();
-  expect(h.leftPadding.has("space-local")).toBe(false);
-  expect(h.leftPadding.has("space-sp1")).toBe(false);
-  click("machine-add-lan:other");
-  expect(h.commands.pop()).toEqual({ name: "space.new", args: { machine: "lan:other", name: "终端 1" } });
-  h.snapshot.splice(1);
-  render();
-  expect(h.handlersById.has("machine-add-lan:shared")).toBe(true);
-  h.sharedValues.set("lan-workspace.hosts", []);
-  render();
-  expect(h.handlersById.has("machine-add-lan:shared")).toBe(false);
 });
 
 test("the list reveals the active space again when its own size changes, and only then", () => {

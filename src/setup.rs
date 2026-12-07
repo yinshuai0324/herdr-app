@@ -73,29 +73,19 @@ pub struct Setup {
     icon: Arc<Image>,
 }
 
-pub fn open(need: Need, requests: async_channel::Receiver<Request>, cx: &mut App) {
-    let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(620.0), px(460.0)), cx))),
-        titlebar: Some(TitlebarOptions { title: Some(crate::PRODUCT_NAME.into()), ..Default::default() }),
-        app_id: Some("herdr-app".into()),
-        ..Default::default()
-    };
+pub fn open(need: Need, requests: async_channel::Receiver<Request>, window: Option<&mut Window>, cx: &mut App) {
     let icon = Arc::new(Image::from_bytes(ImageFormat::Png, ICON.to_vec()));
-    cx.open_window(options, |_, cx| cx.new(|_| Setup { need, state: State::Ready, requests: Some(requests), icon }))
-        .expect("cannot open the Herdr window");
-    cx.activate(true);
+    crate::show_in_main_window(window, cx, |_, _| Setup { need, state: State::Ready, requests: Some(requests), icon });
 }
 
 impl Setup {
-    /// Connects to the core; if it serves this app, closes this window and
-    /// opens the main one, else says what's still needed.
+    /// Shows the workbench in this window once the core is ready.
     fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match Core::connect() {
             Ok(core) => match crate::hc::check(&core.hello) {
                 Ok(()) => {
                     let Some(requests) = self.requests.take() else { return };
-                    window.remove_window();
-                    crate::open_main(core, requests, cx);
+                    crate::show_main(core, requests, Some(window), cx);
                     return;
                 }
                 Err(m) => {

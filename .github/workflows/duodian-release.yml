@@ -57,7 +57,7 @@ jobs:
         if: steps.plan.outputs.version != ''
         with:
           node-version: 22
-      - name: Build app and company-login components
+      - name: Build app and Ubuntu runtime
         if: steps.plan.outputs.version != ''
         shell: bash
         env:

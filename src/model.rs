@@ -47,7 +47,11 @@ pub struct Space {
 
 impl Space {
     pub fn is_remote(&self) -> bool {
-        self.machine.is_some() || self.lan_host().is_some()
+        self.machine.is_some()
+    }
+
+    pub fn ubuntu_folder(&self) -> Option<&str> {
+        self.rest.get("ubuntuFolder").and_then(Value::as_str)
     }
 
     pub fn lan_host(&self) -> Option<&str> {
@@ -709,7 +713,7 @@ pub fn space_json(m: &Model, p: &Space, index: usize, branch: Option<&str>, home
         "named": !p.name.is_empty(),
         "folder": p.folder,
         "machine": p.machine,
-        "lanHost": p.lan_host(),
+        "ubuntu": p.ubuntu_folder().is_some(),
         "branch": branch,
         "active": m.active.as_deref() == Some(&p.id),
         "status": m.rollup(&all),

@@ -5,7 +5,7 @@
 
 import { div, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { spaces, panes, agents, run, shared, setShared, nextCommand, exec, layouts, home, settings, openOverlay, closeOverlay } from "herdr";
+import { spaces, panes, agents, run, shared, setShared, nextCommand, exec, layouts, settings, window, openOverlay, closeOverlay } from "herdr";
 import {
   C, ASSETS, unit, root, bevel, button, etch, grip, icon, programIcon, sfx, apps, setApp, label, own,
   fitLayout, openMenu, openDialog, dither, perform,
@@ -58,14 +58,9 @@ async function appAge() {
   }
 }
 
-export function userName() {
-  const h = home() ?? "";
-  const n = h.split(/[\\/]/).filter(Boolean).pop() ?? "用户";
-  return n.charAt(0).toUpperCase() + n.slice(1);
-}
-
 export default class Taskbar {
-  init(_p, cx) {
+  init(p, cx) {
+    this.displayName = p.displayName;
     this.now = new Date();
     this.installed = [];
     this.zoom = null;
@@ -258,7 +253,7 @@ export default class Taskbar {
       { label: "帮助(&H)", icon: "help", act: { run: ["app.help", {}] } },
       { label: "运行(&R)…", icon: "run", act: { dialog: { kind: "run" } } },
       { sep: true },
-      { label: `注销(&L) ${userName()}...`, icon: "logoff", act: { dialog: { kind: "logoff" } } },
+      { label: this.displayName ? `注销(&L) ${this.displayName}…` : "注销(&L)…", icon: "logoff", act: { dialog: { kind: "logoff" } } },
       { label: "关闭(&U)…", icon: "shutdown", act: { dialog: { kind: "shutdown" } } },
     ];
   }
@@ -399,6 +394,7 @@ export default class Taskbar {
 
   tray(u) {
     const list = agents().slice(0, 10);
+    const proxy = window()?.proxyStatus;
     const mute = shared("win98.mute") === true;
     const icons = list.map((a) => {
       const badge = a.status === "working" ? "hourglass" : a.status === "blocked" ? "warn-badge" : a.status === "done" ? "check-badge" : null;
@@ -427,6 +423,7 @@ export default class Taskbar {
       .items_center()
       .gap(u(3))
       .px(u(2))
+      .when(Boolean(proxy), row => row.child(div().id("proxy-status").whitespace_nowrap().child(proxy.label)))
       .children(icons)
       .child(
         own(div().id("tray-speaker").flex_none().tooltip(mute ? "声音：关闭" : "音量").on_click((_e, cx) => {

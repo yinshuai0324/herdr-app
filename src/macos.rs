@@ -1,15 +1,21 @@
 use gpui::*;
 use herdr_shell::action::ShellAction;
 
-actions!(herdr, [Quit, Hide, HideOthers, ShowAll, Settings]);
+actions!(herdr, [Quit, Hide, HideOthers, ShowAll, Settings, CompanyLogout]);
 
 pub fn init(cx: &mut App) {
     cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.on_action(|_: &CompanyLogout, _| crate::mods::request(crate::mods::Request::Run {
+        name: "app.logout".into(), args: serde_json::Value::Null,
+    }));
     cx.on_action(|_: &Hide, cx| cx.hide());
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
     cx.on_action(|_: &Settings, _| crate::mods::request(crate::mods::Request::Run { name: "app.settings".into(), args: serde_json::Value::Null }));
-    refresh_menus(cx);
+    cx.set_menus(vec![Menu::new(crate::PRODUCT_NAME).items([
+        command("隐藏多点终端", "app.hide"),
+        command("退出多点终端", "app.quit"),
+    ])]);
 }
 
 pub fn action(name: &str) -> Option<Box<dyn Action>> {
@@ -82,6 +88,7 @@ pub(crate) fn menus(layouts: &[String], shown: Option<&str>) -> Vec<Menu> {
             command("检查更新…", "app.settings:updates"),
             MenuItem::separator(),
             command("设置…", "app.settings"),
+            MenuItem::action("退出登录…", CompanyLogout),
             MenuItem::separator(),
             MenuItem::os_submenu("服务", SystemMenuType::Services),
             MenuItem::separator(),

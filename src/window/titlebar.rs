@@ -89,6 +89,7 @@ impl AppWindow {
         };
         json!({
             "platform": platform,
+            "proxyStatus": self.proxy_status,
             "titlebar": if self.titlebar() == Titlebar::Layout { "none" } else { "system" },
             "buttons": buttons,
             "maximized": window.is_maximized(),
@@ -142,8 +143,13 @@ impl AppWindow {
         #[cfg(target_os = "macos")]
         {
             let _ = window;
-            if self.titlebar() == Titlebar::System {
-                let strip = self.window_drag(div().flex_none().h(px(MAC_STRIP)).w_full(), cx);
+            let profile = if !self.chrome.visible_blocks().into_iter().any(account::is_tab_bar) {
+                self.account_button(cx)
+            } else { None };
+            if self.titlebar() == Titlebar::System || profile.is_some() {
+                let height = if profile.is_some() { settings::z(34.).max(px(MAC_STRIP)) } else { px(MAC_STRIP) };
+                let strip = self.window_drag(div().flex_none().h(height).w_full().flex()
+                    .items_center().justify_end().pr(settings::z(8.)).children(profile), cx);
                 return div().size_full().flex().flex_col().child(strip).child(div().flex_1().min_h_0().flex().child(tree)).into_any_element();
             }
             tree

@@ -19,6 +19,10 @@ fn walk(dir: &Path, base: &Path, root: &Path, out: &mut Vec<String>) {
             let path = p.strip_prefix(base).unwrap().to_string_lossy().replace('\\', "/");
             println!("cargo:rerun-if-changed={path}");
             let rel = p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+            // gpui-shell regenerates this declaration when it loads a mod.
+            if root.ends_with("defaults/mods") && rel.split_once('/').is_some_and(|(_, file)| file == "gpui-kit.d.ts") {
+                continue;
+            }
             out.push(format!("    ({rel:?}, include_bytes!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/{path}\"))),"));
         }
     }

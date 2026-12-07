@@ -2,7 +2,7 @@
 
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, InputState, Input, Popup } from "gpui-base";
-import { hc, run, theme, themes, fonts, updates, settings, layouts, shared, setShared, appHome, readTextFile, writeTextFile, playSound, props, closeOverlay, openOverlay, notify, window, machineSshPasswordsAvailable, setMachineSshPassword } from "herdr";
+import { hc, run, exec, theme, themes, fonts, updates, settings, layouts, shared, setShared, appHome, readTextFile, writeTextFile, playSound, props, closeOverlay, openOverlay, notify, window, machineSshPasswordsAvailable, setMachineSshPassword } from "herdr";
 
 const I = (name) => `frame/settings/${name}.svg`;
 const SSH_PASSWORDS = "ssh-machine.passwords";
@@ -10,6 +10,7 @@ const SSH_PASSWORDS = "ssh-machine.passwords";
 const SECTIONS = [
   { id: "look", title: "外观", icon: "palette" },
   ...(window()?.platform === "macos" ? [{ id: "keyboard", title: "键盘", icon: "keyboard" }] : []),
+  ...(shared("duodian.ubuntu") ? [{ id: "vm", title: "虚拟机", icon: "server" }] : []),
   { id: "machines", title: "主机", icon: "server" },
   { id: "alerts", title: "提醒", icon: "bell" },
   { id: "updates", title: "更新", icon: "refresh" },
@@ -52,6 +53,8 @@ export default class Settings extends View {
         if (edit?.action === "password") this.saveMachinePassword(edit.entry, this.sshPasswordInput.value(), cx);
       });
     }
+    this.diskInput = InputState.new({ placeholder: "输入目标容量" });
+    this.diskInput.on("change", (_e, cx) => { this.diskError = ""; cx.notify(); });
     this.person = {};
     this.raw = null;
     this.previews = {}; // layout name -> its "preview" picture
@@ -70,6 +73,7 @@ export default class Settings extends View {
       if (this.section === "machines") await this.loadMachines();
       cx.notify();
     });
+    if (this.section === "vm") this.readDisk(cx);
     // After "Check now": follow the look (the answer comes from the app), then
     // "Up to date" for a moment.
     cx.timer.every(300, (cx) => {
@@ -792,26 +796,13 @@ export default class Settings extends View {
 
   machines(t) {
     const version = updates().core.version;
-    const hosts = shared("lan-workspace.hosts");
-    const sharedHosts = Array.isArray(hosts) ? hosts : [];
-    const manage = (host, action) => openOverlay({
-      mod: "lan-workspace", kind: "dialog", width: 510, props: { action, hostId: host.id },
-    });
     return v_flex().w_full()
       .child(this.heading(t, "主机"))
       .child(div().pb(8).text_size(12.5).line_height("18px").text_color(t.dim).child("通过 SSH 连接其他主机，在工作区查看和操作终端。"))
       .child(this.row(t, "本机", `已连接 · ${version ? `hc ${version}` : "hc 版本未知"}`, div().w(7).h(7).rounded(4).bg(t.ansi2)))
       .children((this.machineList ?? []).map((m) => this.machineRow(t, m, version)))
-      .children(sharedHosts.map(host => {
-        const endpoint = host.host?.includes(":") ? `[${host.host}]` : host.host;
-        const address = host.customName ? `${host.username}@${endpoint}:${host.port}` : null;
-        const about = ["公司内部登录", address, host.directory].filter(Boolean).join(" · ");
-        return this.row(t, host.name, about,
-          h_flex().gap(6).child(this.button(t, "st-lan-edit-" + host.id, "编辑", () => manage(host, "edit")))
-            .child(this.button(t, "st-lan-remove-" + host.id, "移除", () => manage(host, "remove"))));
-      }))
       .when(this.machineList === null && !this.machineError, (el) => el.child(h_flex().py(14).gap(8).items_center().child(svg("mods/workspace-chrome/spinner.svg").size(12).text_color(t.working).spin(900)).child(div().text_size(12.5).text_color(t.dim).child("正在读取主机列表…"))))
-      .when(this.machineList?.length === 0 && !sharedHosts.length, (el) => el.child(div().py(14).text_size(12.5).text_color(t.dim).child("尚未添加其他主机。")))
+      .when(this.machineList?.length === 0, (el) => el.child(div().py(14).text_size(12.5).text_color(t.dim).child("尚未添加其他主机。")))
       .when(Boolean(this.machineError), (el) => el.child(div().py(10).text_size(12.5).text_color(t.blocked).child(this.machineError)))
       .when(Boolean(this.machineNotice), (el) => el.child(div().py(10).text_size(12.5).text_color(t.ansi2).child(this.machineNotice)))
       .child(h_flex().pt(16).child(this.button(t, "st-m-add", "添加主机", () => run("mod.open", { name: "machine-add" }))));
@@ -898,6 +889,88 @@ export default class Settings extends View {
   }
 
 
+  async diskCommand(action, ...args) {
+    const home = appHome();
+    const runtime = JSON.parse(await readTextFile(home + "/mods/lan-workspace/runtime.json"));
+    if (!runtime?.ubuntu || !runtime.node) throw Error("请先完成虚拟环境初始化。");
+    const result = await exec(runtime.node, [runtime.ubuntu, home, action, ...args], { timeout: 600000 });
+    if (result.code !== 0) {
+      if (result.code === 75) throw Error("另一项虚拟机操作正在进行，请稍后重试。");
+      throw Error(result.stderr.trim().split("\n").pop() || "虚拟机操作失败，请重试。");
+    }
+    return JSON.parse(result.stdout);
+  }
+
+  readDisk(cx) {
+    if (this.diskBusy) return;
+    this.diskBusy = "read";
+    this.diskError = "";
+    cx.spawn(async cx => {
+      try { this.disk = await this.diskCommand("disk-info"); }
+      catch (e) { this.disk = null; this.diskError = e.message; }
+      finally { this.diskBusy = null; cx.notify(); }
+    });
+  }
+
+  resizeDisk(cx) {
+    if (this.diskBusy || !this.diskForm || !this.disk) return;
+    const target = String(this.disk.pendingGiB ?? this.diskInput.value()).trim();
+    if (!/^[1-9][0-9]*$/.test(target) || !Number.isSafeInteger(Number(target) * 1024 ** 3) ||
+        (!this.disk.pendingGiB && Number(target) <= this.disk.capacityGiB)) {
+      this.diskError = "目标容量须为大于当前容量的整数。";
+      cx.notify();
+      return;
+    }
+    this.diskBusy = "grow";
+    this.diskError = "";
+    this.diskNotice = "";
+    this.diskForm = false;
+    cx.notify();
+    cx.spawn(async cx => {
+      try {
+        this.disk = await this.diskCommand("resize-disk", target);
+        this.diskNotice = "扩容完成，虚拟机已启动。";
+      } catch (e) {
+        this.diskError = e.message;
+        try { this.disk = await this.diskCommand("disk-info"); } catch { this.disk = null; }
+      } finally {
+        this.diskBusy = null;
+        cx.notify();
+      }
+    });
+  }
+
+  virtualMachine(t) {
+    const disk = this.disk;
+    const pending = disk?.pendingGiB;
+    const panel = v_flex().w_full().child(this.heading(t, "存储空间"));
+    const openForm = (_e, cx) => {
+      this.diskError = "";
+      this.diskNotice = "";
+      this.diskInput.set_value("");
+      this.diskForm = true;
+      if (!pending) this.diskInput.focus();
+      cx.notify();
+    };
+    const action = this.diskBusy || this.diskForm ? div() : disk
+      ? this.button(t, "st-vm-grow", pending ? "继续扩容…" : "扩容…", openForm)
+      : this.button(t, "st-vm-refresh", "重试", (_e, cx) => this.readDisk(cx));
+    panel.child(this.row(t, "虚拟磁盘", disk ? `当前容量 ${disk.capacityGiB} GiB` : this.diskBusy ? "正在读取容量…" : null, action));
+    if (this.diskForm && disk) {
+      panel.child(v_flex().w_full().pt(14).gap(10)
+        .child(div().text_size(13).text_color(t.foreground).child(pending ? `继续扩容至 ${pending} GiB` : "目标总容量（GiB）"))
+        .when(!pending, el => el.child(Input.new(this.diskInput).w(170).h(32).px(10).rounded(7)
+          .border_1().border_color(t.input).bg(t.background).text_size(13).text_color(t.foreground)))
+        .child(div().text_size(12.5).text_color(t.muted).child(pending ? "继续扩容时可能需要重启虚拟机。请先保存工作。" : "虚拟机会重启，正在运行的终端任务会中断。请先保存工作。"))
+        .child(h_flex().gap(8)
+          .child(this.button(t, "st-vm-cancel", "取消", (_e, cx) => { this.diskForm = false; this.diskError = ""; cx.notify(); }))
+          .child(this.button(t, "st-vm-confirm", pending ? "继续扩容" : "重启并扩容", (_e, cx) => this.resizeDisk(cx)))));
+    }
+    const detail = this.diskError || (this.diskBusy === "grow" ? "正在扩容并验证 Ubuntu 根分区…" : this.diskNotice);
+    if (detail) panel.child(div().pt(10).text_size(12.5).text_color(this.diskError ? t.blocked : t.muted).child(detail));
+    return panel;
+  }
+
   about(t, version) {
     const paragraph = (text) => div().text_size(13.5).line_height("21px").text_color(t.muted).child(text);
     return v_flex().id("st-about").w_full().max_w(530).gap(14)
@@ -907,7 +980,7 @@ export default class Settings extends View {
           .child(div().text_size(22).font_semibold().text_color(t.foreground).child("多点终端"))
           .child(div().text_size(12.5).text_color(t.dim).child(`版本 ${version}`))))
       .child(paragraph("基于 Herdr 构建的远程开发终端。你可以在一个窗口里管理本机和 SSH 工作区，运行 Claude Code、Codex 等命令行工具。"))
-      .child(paragraph("通过「公司内部登录」，远端可以访问你在 Mac 上选定的项目目录。网络恢复后，应用会重新连接并接回仍在运行的远端会话。"));
+      .child(paragraph("创建本地虚拟环境 工作区时，可以选择 Mac 上的项目目录，在虚拟机终端中直接开发。"));
   }
 
   // ----------------------------------------------------------------------
@@ -938,7 +1011,9 @@ export default class Settings extends View {
             .bg(on ? t.raised : "#00000000")
             .hover((st) => st.bg(t.raised))
             .on_click((_e, cx) => {
+              if (s.id !== this.section) this.diskForm = false;
               this.section = s.id;
+              if (s.id === "vm") this.readDisk(cx);
               this.picking = null;
               this.machineEdit = null;
               this.handle.focus();
@@ -1004,6 +1079,8 @@ export default class Settings extends View {
                   .child(
                     this.section === "look"
                       ? this.look(t, cx)
+                      : this.section === "vm"
+                        ? this.virtualMachine(t)
                       : this.section === "keyboard"
                         ? this.keyboard(t)
                       : this.section === "machines"

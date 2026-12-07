@@ -110,6 +110,10 @@ fn edited_name(parent: &Path, name: &str, suffix: &str) -> String {
 fn sync_defaults(mods: &Path, installed_path: &Path, shipped_mods: &[(&str, &[u8])]) -> std::io::Result<()> {
     let text = std::fs::read_to_string(installed_path).unwrap_or_default();
     let mut installed: Installed = serde_json::from_str(&text).unwrap_or_default();
+    // Older builds embedded the generated declarations and recorded their build-time hashes.
+    for files in installed.values_mut() {
+        files.remove("gpui-kit.d.ts");
+    }
     let names: std::collections::BTreeSet<&str> = shipped_mods.iter().filter_map(|(p, _)| p.split('/').next()).collect();
     let dropped: Vec<String> = installed.keys().filter(|n| !n.starts_with("layout:") && !names.contains(n.as_str())).cloned().collect();
     for name in dropped {
@@ -443,12 +447,6 @@ pub enum Request {
     /// The app icon's badge (the Dock on macOS); `None` clears it.
     SetBadge(Option<String>),
     Refresh,
-    RestoreLanSessions {
-        host: String,
-        sessions: Vec<crate::lan_workspace::Session>,
-        mismatch: bool,
-        reply: async_channel::Sender<Result<(), String>>,
-    },
     /// From `herdr-app do` / `herdr-app status` (control.rs); answer on `reply`.
     Control { cmd: Value, reply: std::sync::mpsc::Sender<Value> },
 }
@@ -1126,7 +1124,6 @@ fn module(inst: Instance, copy: u64) -> HostModule {
     });
     let props = inst.props.clone();
     let feedback_frame = inst.name == "frame-feedback";
-    let lan_workspace = inst.name == "lan-workspace";
     let machine_settings = inst.name == "frame-settings";
     let feedback_from = inst.props.get("from").and_then(Value::as_str).unwrap_or("person").to_owned();
     let feedback_layout = inst.props.get("layout").and_then(Value::as_str).unwrap_or("other").to_owned();
@@ -1155,63 +1152,6 @@ fn module(inst: Instance, copy: u64) -> HostModule {
             });
             Ok(async move {
                 rx.recv().await.map_err(|_| HostError::new("无法更新 SSH 密码。"))?.map_err(HostError::new)?;
-                Ok(HostValue::Null)
-            })
-        })
-        .async_function("setLanSshPassword", move |a| {
-            if !lan_workspace || checking() {
-                return Err(HostError::new("SSH 密码只能在共享目录主机设置中更新。"));
-            }
-            let address = a.get(0).and_then(|value| serde_json::from_value(from_host(value)).ok())
-                .ok_or_else(|| HostError::new("SSH 主机信息无效。"))?;
-            let credential = a.string(1)?.to_owned();
-            let password = match a.get(2) {
-                Some(HostValue::Str(s)) => Some(s.clone()),
-                Some(HostValue::Null) => None,
-                _ => return Err(HostError::new("SSH 密码无效。")),
-            };
-            let (tx, rx) = async_channel::bounded(1);
-            std::thread::spawn(move || {
-                let _ = tx.send_blocking(crate::lan_workspace::form_password(address, credential, password));
-            });
-            Ok(async move {
-                rx.recv().await.map_err(|_| HostError::new("macOS 钥匙串操作失败。"))?.map_err(HostError::new)?;
-                Ok(HostValue::Null)
-            })
-        })
-        .async_function("probeLanSessions", move |a| {
-            if !lan_workspace || checking() {
-                return Err(HostError::new("远端会话只能在公司内部主机设置中查询。"));
-            }
-            let host = a.get(0).and_then(|value| serde_json::from_value(from_host(value)).ok())
-                .ok_or_else(|| HostError::new("远端主机信息无效。"))?;
-            let optional_text = |index| a.get(index).and_then(|value| match value {
-                HostValue::Str(s) if !s.is_empty() => Some(s.clone()),
-                _ => None,
-            });
-            let (password, fingerprint) = (optional_text(1), optional_text(2));
-            let others = crate::lan_workspace::other_directories(&host);
-            let (tx, rx) = async_channel::bounded(1);
-            std::thread::spawn(move || {
-                let _ = tx.send_blocking(crate::lan_workspace::discover(host, password, fingerprint, others));
-            });
-            Ok(async move {
-                let value = rx.recv().await.map_err(|_| HostError::new("无法检查远端会话。"))?.map_err(HostError::new)?;
-                Ok(to_host(&value))
-            })
-        })
-        .async_function("restoreLanSessions", move |a| {
-            if !lan_workspace || checking() {
-                return Err(HostError::new("远端会话只能在公司内部主机设置中恢复。"));
-            }
-            let host = a.string(0)?.to_owned();
-            let sessions = serde_json::from_value(from_host(a.value(1)?))
-                .map_err(|_| HostError::new("远端会话记录无效。"))?;
-            let (reply, rx) = async_channel::bounded(1);
-            let mismatch = matches!(a.get(2), Some(HostValue::Bool(true)));
-            request(Request::RestoreLanSessions { host, sessions, mismatch, reply });
-            Ok(async move {
-                rx.recv().await.map_err(|_| HostError::new("无法恢复远端会话。"))?.map_err(HostError::new)?;
                 Ok(HostValue::Null)
             })
         })
@@ -1550,13 +1490,13 @@ pub fn install_policy() -> async_channel::Receiver<Request> {
 /// view a copy of the default, so each copy needs a fresh policy for its host
 /// module. Persistent storage is shared by path.
 /// Readies the next load of `inst`; returns the copy's number (for commands).
-pub fn prepare_load(inst: &Instance) -> u64 {
-    let (copy, policy) = mod_policy(inst);
+pub fn prepare_load(inst: &Instance, cx: &App) -> u64 {
+    let (copy, policy) = mod_policy(inst, cx);
     herdr_shell::policy::set_default(policy);
     copy
 }
 
-fn mod_policy(inst: &Instance) -> (u64, herdr_shell::policy::Policy) {
+fn mod_policy(inst: &Instance, cx: &App) -> (u64, herdr_shell::policy::Policy) {
     let copy = COPY_SEQ.with(|s| {
         s.set(s.get() + 1);
         s.get()
@@ -1571,12 +1511,19 @@ fn mod_policy(inst: &Instance) -> (u64, herdr_shell::policy::Policy) {
         inst.props.to_string().hash(&mut h);
         format!("store-{:016x}.json", h.finish())
     };
+    // The name is a presentation prop, independent of the mod's storage and layout identity.
+    let mut view = inst.clone();
+    if view.name == "win98" && (view.props["role"] == "taskbar" ||
+        (view.props["role"] == "dialog" && view.props["kind"] == "about")) {
+        view.props["displayName"] = json!(cx.try_global::<crate::company_account::SignedInUser>()
+            .and_then(|user| user.display_name.as_deref()));
+    }
     let policy = herdr_shell::policy::Policy::new()
         .with_application(inst.key())
         // The shipped palette reads manifests even when the app home is outside the login home.
         .with_capabilities(capabilities_at(home(), app_dir(), inst.name == "frame-palette"))
         .with_shared_storage_path(dir.join(file))
-        .with_host_module(module(inst.clone(), copy))
+        .with_host_module(module(view, copy))
         .expect("herdr module is valid");
     (copy, policy)
 }
@@ -1589,7 +1536,7 @@ pub fn handle_link(
     cx: &mut App,
 ) -> impl std::future::Future<Output = anyhow::Result<String>> + use<> {
     use std::{future::{Future, poll_fn}, pin::pin, task::Poll};
-    let (_, policy) = mod_policy(&Instance { name: name.to_owned(), props: Value::Null });
+    let (_, policy) = mod_policy(&Instance { name: name.to_owned(), props: Value::Null }, cx);
     let call = herdr_shell::ShellRuntime::call_module(dir, "link.js", "handleLink", click, Rc::new(policy), window, cx);
     let timeout = cx.background_executor().timer(Duration::from_secs(30));
     async move {
@@ -2263,6 +2210,31 @@ mod tests {
         std::fs::remove_file(dir.join("a.json")).unwrap();
         sync_layouts(&root, &[("a", "a3")]).unwrap();
         assert_eq!(std::fs::read_to_string(dir.join("a.json")).unwrap(), "a3");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn regenerated_declarations_do_not_create_backup_copies_on_upgrade_or_restart() {
+        assert!(!DEFAULT_MODS.iter().any(|(path, _)| path.split_once('/').is_some_and(|(_, file)| file == "gpui-kit.d.ts")));
+        let root = crate::test_tmp().join(format!("generated-mod-declarations-{}", std::process::id()));
+        let mods = root.join("mods");
+        let record = root.join("installed.json");
+        let old: &[(&str, &[u8])] = &[("status/main.js", b"original"), ("status/gpui-kit.d.ts", b"build types")];
+        let new: &[(&str, &[u8])] = &[("status/main.js", b"updated")];
+        sync_defaults(&mods, &record, old).unwrap();
+        let types = mods.join("status/gpui-kit.d.ts");
+        std::fs::write(&types, "runtime types").unwrap();
+
+        sync_defaults(&mods, &record, new).unwrap();
+        assert_eq!(std::fs::read(mods.join("status/main.js")).unwrap(), b"updated");
+        assert!(!std::fs::read_to_string(&record).unwrap().contains("gpui-kit.d.ts"));
+        std::fs::write(&types, "regenerated types").unwrap();
+        sync_defaults(&mods, &record, new).unwrap();
+        assert!(!mods.join("status-edited").exists());
+
+        std::fs::write(mods.join("status/main.js"), "my change").unwrap();
+        sync_defaults(&mods, &record, new).unwrap();
+        assert_eq!(std::fs::read(mods.join("status-edited/main.js")).unwrap(), b"my change");
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -231,11 +231,15 @@ fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostMod
     module = module.async_function("pickFiles", |_| Ok(async { Ok(HostValue::Null) }));
     module = module.async_function("nextCommand", |_| Ok(std::future::pending::<herdr_shell::HostResult>()));
     module = module.cancellable_async_function("watchFolder", HostValue::Array(vec![]), |_| Ok(std::future::pending::<herdr_shell::HostResult>()));
-    for name in ["exec", "hc", "readTextFile", "writeTextFile", "sendFeedback", "setLanSshPassword", "probeLanSessions", "restoreLanSessions"] {
+    for name in ["exec", "hc", "readTextFile", "writeTextFile", "sendFeedback"] {
         let calls = calls.clone();
         module = module.async_function(name, move |a| {
             let first = a.get(0).map(from_host).unwrap_or(Value::Null);
             let reply = match name {
+                "readTextFile" if first == "/fixture/app/mods/lan-workspace/runtime.json" =>
+                    Some(json!(r#"{"node":"/fixture/node","ubuntu":"/fixture/vm.mjs"}"#)),
+                "exec" if first == "/fixture/node" && strings(a.get(1)) == ["/fixture/vm.mjs", "/fixture/app", "disk-info"] =>
+                    Some(json!({"code":0, "stdout":r#"{"capacityGiB":20,"pendingGiB":null}"#, "stderr":""})),
                 "readTextFile" if first == "/fixture/app/settings.json" || first == "/fixture/.ssh/config" => Some(Value::Null),
                 "readTextFile" => first
                     .as_str()
@@ -248,6 +252,11 @@ fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostMod
                 }
                 "hc" if first == json!(["machine", "add", "host", "--json"]) => {
                     Some(json!({"code":1,"stdout":"{\"error\":{\"kind\":\"host_key\",\"message\":\"unknown host key\"}}","stderr":""}))
+                }
+                "exec" if first == "sh" && strings(a.get(1)).get(1).is_some_and(|cmd|
+                    cmd == "ps -o etime= -p \"$PPID\"" || (cmd.starts_with("for c in ") && cmd.contains("command -v"))) => {
+                    // The Win98 taskbar queries application age and available launchers on mount.
+                    Some(json!({"code":1,"stdout":"","stderr":""}))
                 }
                 // The files panel lists a folder with sh: kind and name pairs.
                 "exec" if first == "sh" && a.get(1).map(from_host).and_then(|v| v.get(2).cloned()) == Some(json!("files")) => {
@@ -1262,38 +1271,15 @@ fn long_space_names_use_the_sidebar_width(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn company_host_dot_requires_a_live_connected_terminal(cx: &mut TestAppContext) {
+fn sidebar_ignores_saved_company_hosts(cx: &mut TestAppContext) {
     cx.update(herdr_shell::init);
     let staged = Staged::new();
-    for sidebar in [120, 260] {
-        for (state, signal, legacy, connected) in [
-            ("live", "1", false, true),
-            ("live", "", false, false),
-            ("finished", "1", false, false),
-            ("live", "", true, true),
-            ("finished", "", true, false),
-        ] {
-            let mut values = fixture(false, props(), updates("current", "current"));
-            values.insert("layout".into(), json!({"id":"sidebar", "size":{"px":sidebar}}));
-            values.insert("shared".into(), json!({
-                "lan-workspace.hosts":[{"id":"office","name":"公司开发机"},{"id":"saved","name":"已保存主机"}]
-            }));
-            values.insert("spaces".into(), json!([
-                {"id":"office-space","lanHost":"office","name":"终端 1","folder":"/fixture/project","tabs":[]}
-            ]));
-            values.insert("terminals".into(), json!([
-                {"address":"t1","pid":1234,"state":state,"labels":{"herdr.space":"office-space","duodian.lan.connected":signal}}
-            ]));
-            let expected_color = values["theme"][if connected { "ansi2" } else { "dim" }].as_str().unwrap().to_owned();
-            let setup = legacy.then_some("this.legacyLanOnline.add('t1:1234');");
-            let tree = describe_with_values(cx, &staged, "mods/spaces", values, setup).unwrap();
-            let dot = tree.lines().find(|line| line.contains("machine-state-lan:office"))
-                .expect("company host should have a status dot");
-            assert!(dot.contains(&expected_color), "{dot}");
-            assert!(tree.contains(if connected { "公司开发机 · 已连接" } else { "公司开发机 · 未连接" }), "{tree}");
-            assert!(tree.contains("已保存主机 · 未连接"), "{tree}");
-        }
-    }
+    let mut values = fixture(false, props(), updates("current", "current"));
+    values.insert("shared".into(), json!({"lan-workspace.hosts":[{"id":"office","name":"旧公司主机"}]}));
+    let tree = describe_with_values(cx, &staged, "mods/spaces", values, None).unwrap();
+    assert!(tree.contains("machine-local"));
+    assert!(!tree.contains("旧公司主机"));
+    assert!(!tree.contains("machine-lan:office"));
 }
 
 #[gpui::test]
@@ -1312,8 +1298,8 @@ fn rebuilt_machine_offers_connect_only_for_identity_mismatch(cx: &mut TestAppCon
         );
         let tree = describe(cx, &staged, "mods/spaces", false, props(), updates("current", "current"), Some(&setup)).unwrap();
         assert_eq!(tree.contains("machine-connect-cloud"), offered, "{state}/{why}: {tree}");
-        assert_eq!(tree.contains("rebuilt ·"), offered, "{tree}");
-        assert_eq!(tree.contains("This machine was rebuilt or replaced. Click to connect to the new one."), offered, "{tree}");
+        assert_eq!(tree.contains("已重建 ·"), offered, "{tree}");
+        assert_eq!(tree.contains("此主机已重建或替换。点击连接到新的主机。"), offered, "{tree}");
         assert!(!tree.contains("machine-reconnect-"), "reconnect belongs in the machine row: {tree}");
     }
 }
@@ -1325,7 +1311,7 @@ fn machine_logout_warning_tracks_current_remote_state(cx: &mut TestAppContext) {
     for state in ["false", "true", "null", "undefined"] {
         let setup = format!("this.hosts = []; this.added = [{{name:'cloud', target:'host', keeps_running_after_logout:{state}, logout_linger_user:'-alice'}}];");
         let tree = describe(cx, &staged, "mods/machine-add", false, props(), updates("current", "current"), Some(&setup)).unwrap();
-        assert_eq!(tree.contains("Agents on cloud stop when you disconnect"), state == "false", "{tree}");
+        assert_eq!(tree.contains("主机 cloud 上的代理会在断开连接时停止"), state == "false", "{tree}");
         assert_eq!(tree.contains("ma-logout-copy-cloud"), state == "false", "{tree}");
         if state == "false" { assert!(tree.contains("sudo loginctl enable-linger -- -alice"), "{tree}"); }
         let setup = format!("this.machines = [{{name:'cloud', target:'host', state:'connected', keeps_running_after_logout:{state}}}];");
@@ -1470,6 +1456,32 @@ fn settings_sections_and_updates(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn settings_vm_shows_current_disk_and_requires_confirmation(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let mut p = props();
+    p["section"] = json!("vm");
+    let calls = Rc::new(RefCell::new(Calls::default()));
+    calls.borrow_mut().shared.insert("duodian.ubuntu".into(), json!(true));
+    let policy = Policy::new().with_host_module(module(fixture(false, p, updates("current", "current")), calls.clone())).unwrap();
+    let window = cx.add_window(|_, _| Empty);
+    let root = staged.wrapper("frame/settings", "this.diskForm = true;");
+    let mut session = window.update(cx, |_, window, cx| {
+        DescriptionSession::load(ShellRuntime::new_isolated().unwrap(), root, policy, window, cx).unwrap()
+    }).unwrap();
+    cx.run_until_parked();
+    window.update(cx, |_, window, cx| {
+        let tree = session.describe(window, cx).unwrap();
+        for text in ["st-s-vm", "当前容量 20 GiB", "目标总容量", "终端任务会中断", "重启并扩容", "st-vm-cancel"] {
+            assert!(tree.contains(text), "missing {text}: {tree}");
+        }
+        window.remove_window();
+    }).unwrap();
+    // The fixture permits disk-info only. Opening the confirmation must never stop the guest.
+    assert!(calls.borrow().unexpected.is_empty(), "{:?}", calls.borrow().unexpected);
+}
+
+#[gpui::test]
 fn settings_about_shows_the_product_and_removes_the_privacy_entry(cx: &mut TestAppContext) {
     cx.update(herdr_shell::init);
     let staged = Staged::new();
@@ -1478,7 +1490,7 @@ fn settings_about_shows_the_product_and_removes_the_privacy_entry(cx: &mut TestA
     let mut p = props();
     p["section"] = json!("about");
     let about = describe(cx, &staged, "frame/settings", true, p.clone(), update.clone(), None).unwrap();
-    for text in ["st-s-about", "多点终端", "版本 0.1.0", "基于 Herdr", "公司内部登录", "接回仍在运行"] {
+    for text in ["st-s-about", "多点终端", "版本 0.1.0", "基于 Herdr", "本地虚拟环境", "项目目录"] {
         assert!(about.contains(text), "missing {text}: {about}");
     }
     assert!(!about.contains("st-s-privacy"), "{about}");
@@ -1667,7 +1679,7 @@ fn local_state_and_overlay_initial_descriptions(cx: &mut TestAppContext) {
             );
         } else {
             assert!(
-                tree.contains(if setup.contains("sent") { "Sent. Thanks" } else { "Fixture error" }),
+                tree.contains(if setup.contains("sent") { "已发送。感谢你帮助改进多点终端。" } else { "Fixture error" }),
                 "{tree}"
             );
         }
@@ -1684,7 +1696,7 @@ fn local_state_and_overlay_initial_descriptions(cx: &mut TestAppContext) {
         )
         .unwrap();
         // The query sits in a native text field; what the list shows tells it apart.
-        let expected = if query == "settings" { "Settings" } else { "Nothing matches" };
+        let expected = if query == "settings" { "设置" } else { "没有与“no-such-command”匹配的命令" };
         assert!(tree.contains(expected), "palette query {query}: {tree}");
     }
     // Reviewed overlay contract table, not extracted from arbitrary JS call sites.
@@ -1714,7 +1726,7 @@ fn local_state_and_overlay_initial_descriptions(cx: &mut TestAppContext) {
         let tree = describe(cx, &staged, entry, true, p, updates("current", "current"), None).unwrap();
         if patch["tab"] == "pane" {
             let at = |label: &str| tree.find(label).unwrap_or_else(|| panic!("{label} missing: {tree}"));
-            assert!(at("Rename") < at("Split right"), "Rename leads the pane menu: {tree}");
+            assert!(at("重命名") < at("向右分屏"), "Rename leads the pane menu: {tree}");
         }
     }
     eprintln!("18 local-state/overlay cases, each twice: {:?}", start.elapsed());
@@ -1804,6 +1816,61 @@ fn shipped_layouts_and_keys() {
 }
 
 #[gpui::test]
+fn win98_about_displays_only_the_account_real_name(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    for name in [Some("李明"), None] {
+        let props = json!({"role":"dialog", "kind":"about", "displayName":name});
+        let tree = describe(cx, &staged, "mods/win98", true, props, updates("current", "current"), None).unwrap();
+        assert!(tree.contains("Windows98"), "{tree}");
+        assert_eq!(tree.contains("此产品授权给"), name.is_some(), "{tree}");
+        assert_eq!(tree.contains("李明"), name.is_some(), "{tree}");
+    }
+}
+
+#[gpui::test]
+fn account_menu_selects_an_avatar_and_requests_logout_confirmation(cx: &mut TestAppContext) {
+    use gpui::{Modifiers, VisualTestContext, point, px};
+
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let props = json!({"overlay":"account-popup","displayName":"张三","preference":"duodian.avatar.test-user",
+        "selected":"panda","avatars":[
+            {"id":"panda","glyph":"🐼","label":"熊猫","color":"#e2e9ec"},
+            {"id":"fox","glyph":"🦊","label":"狐狸","color":"#ffe2ce"}]});
+    let tree = describe(cx, &staged, "frame/account", true, props.clone(), updates("current", "current"), None).unwrap();
+    for item in ["张三", "avatar-fox", "account-logout", "退出登录"] {
+        assert!(tree.contains(item), "{tree}");
+    }
+    assert!(!tree.contains("test-user"), "{tree}");
+    let mut unnamed = props.clone();
+    unnamed["displayName"] = Value::Null;
+    let tree = describe(cx, &staged, "frame/account", true, unnamed, updates("current", "current"), None).unwrap();
+    assert!(tree.contains("退出登录") && tree.contains("avatar-fox") && !tree.contains("张三") && !tree.contains("test-user"), "{tree}");
+
+    let calls = Rc::new(RefCell::new(Calls::default()));
+    let host = module(fixture(true, props, updates("current", "current")), calls.clone());
+    let runtime = ShellRuntime::new_isolated().unwrap();
+    let window = cx.add_window(|window, cx| {
+        herdr_shell::policy::set_default(Policy::new().with_host_module(host).unwrap());
+        let view = runtime.try_load(staged.0.join("frame/account"), window, cx);
+        herdr_shell::policy::set_default(Policy::new());
+        RootedView(view.unwrap())
+    });
+    let mut context = VisualTestContext::from_window(window.into(), cx);
+    context.update(|window, cx| window.draw(cx).clear(cx));
+    context.simulate_click(point(px(68.), px(50.)), Modifiers::default());
+    context.run_until_parked();
+    assert_eq!(calls.borrow().shared.get("duodian.avatar.test-user"), Some(&json!("fox")));
+    assert_eq!(calls.borrow().effects, [("closeOverlay".into(), vec![json!("account-popup")])]);
+
+    context.simulate_keystrokes("up enter");
+    context.run_until_parked();
+    let calls = calls.borrow();
+    assert_eq!(calls.effects.last(), Some(&("run".into(), vec![json!("app.logout")])));
+}
+
+#[gpui::test]
 fn picker_scrolls_the_selection_into_view(cx: &mut TestAppContext) {
     cx.update(herdr_shell::init);
     let staged = Staged::new();
@@ -1841,26 +1908,61 @@ fn status_bar_shows_the_real_palette_key(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn managed_vm_sidebar_omits_host_workspaces_in_both_widths(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    for width in [100, 240] {
+        let mut values = fixture(true, props(), updates("current", "current"));
+        values.insert("shared".into(), json!({"duodian.ubuntu":true}));
+        values.insert("layout".into(), json!({"id":"sidebar","size":{"px":width}}));
+        values.get_mut("spaces").unwrap().as_array_mut().unwrap().push(
+            json!({"id":"guest","name":"多点终端","ubuntu":true,"folder":"/guest","active":false,"tabs":[]})
+        );
+        let tree = describe_with_values(cx, &staged, "mods/spaces", values, None).unwrap();
+        for present in ["本地虚拟环境", "machine-vm:ubuntu", "space-guest", "machine-remote", "space-s2"] {
+            assert!(tree.contains(present), "width={width}, missing {present}: {tree}");
+        }
+        for hidden in ["machine-local", "machine-add-local", "machine-new-local", "space-s1"] {
+            assert!(!tree.contains(hidden), "width={width}, found {hidden}: {tree}");
+        }
+    }
+}
+
+#[gpui::test]
+fn status_bar_win98_tray_shows_offline_proxy_and_assigned_ip(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let mut values = fixture(false, json!({"role":"taskbar"}), updates("current", "current"));
+    let label = "代理离线 · 分配 IP 2001:db8::2";
+    values.get_mut("window").unwrap()["proxyStatus"] = json!({"connected":false,"label":label});
+    let tree = describe_with_values(cx, &staged, "mods/win98", values, None).unwrap();
+    assert!(tree.contains(label), "{tree}");
+}
+
+#[gpui::test]
 fn status_bar_counts_agents_per_host(cx: &mut TestAppContext) {
     cx.update(herdr_shell::init);
     let staged = Staged::new();
     let mut values = fixture(false, props(), updates("current", "current"));
+    values.get_mut("window").unwrap()["proxyStatus"] = json!({"connected":true,"label":"网络代理已连接：192.0.2.5"});
     values.insert("shared".into(), json!({
         "lan-workspace.hosts":[{"id":"office","name":"公司开发机"},{"id":"idle","name":"测试机"}]
     }));
     values.insert("spaces".into(), json!([
         {"id":"local","machine":null,"active":false},
-        {"id":"office-one","machine":null,"lanHost":"office","active":true,"branch":"main"},
-        {"id":"office-two","machine":null,"lanHost":"office","active":false},
+        {"id":"office-one","machine":null,"ubuntu":true,"active":true,"branch":"main"},
+        {"id":"office-two","machine":null,"ubuntu":true,"active":false},
         {"id":"ssh","machine":"build","active":false}
     ]));
     values.insert("agents".into(), json!([
         {"address":"t1","space":"office-one","status":"working"},
         {"address":"t2","space":"office-two","status":"blocked"},
+        {"address":"t4","space":"local","status":"blocked"},
         {"address":"build/t3","space":"ssh","status":"working"}
     ]));
     let tree = describe_with_values(cx, &staged, "mods/workspace-status", values, None).unwrap();
-    for label in ["本机 0 个代理", "公司开发机 2 个代理", "build 1 个代理", "测试机 0 个代理", "1 个需要你处理", "main"] {
+    assert!(!tree.contains("本机"), "local host appears in the status bar: {tree}");
+    for label in ["网络代理已连接：192.0.2.5", "本地虚拟环境 2 个代理", "build 1 个代理", "1 个需要你处理", "main"] {
         assert!(tree.contains(label), "missing {label}: {tree}");
     }
 }

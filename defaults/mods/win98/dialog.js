@@ -21,7 +21,6 @@ import {
   C, ASSETS, FONT, DOS, unit, root, win, bevel, button, field, well, label, plain, icon, programIcon, sfx, perform, etch,
   scale, gradient, openDialog, dosPath, setApp,
 } from "./kit.js";
-import { userName } from "./taskbar.js";
 
 const KIND_TITLE = {
   run: "运行",
@@ -477,8 +476,7 @@ export default class Dialog {
               .child(`版本 ${up?.app?.version ?? "4.10.1998"} 第二版`)
               .child("Copyright \u00a9 1981-2026 The Herd Corp.")
               .child(div().h(u(6)))
-              .child("此产品授权给：")
-              .child(div().pl(u(12)).child(userName()))
+              .when(Boolean(this.p.displayName), (el) => el.child("此产品授权给：").child(div().pl(u(12)).child(this.p.displayName)))
               .child(div().pl(u(12)).child("个人使用版"))
               .child(div().h(u(6)))
               .child(etch(u))

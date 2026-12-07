@@ -9,6 +9,7 @@ use feed::Feed;
 
 const BUNDLE: &str = "多点终端.app";
 const IDENTIFIER: &str = "dev.herdr.lan.zh";
+const PREVIEW_IDENTIFIER: &str = "dev.herdr.lan.zh.preview";
 const CHANNEL: &str = "duodian-terminal";
 const CONFIG: &str = "duodian-update.json";
 const KEY: &str = "duodian-update.pem";
@@ -26,11 +27,14 @@ pub(super) fn is_install(root: &Path) -> bool {
 #[derive(Deserialize, Eq, PartialEq)]
 struct Settings {
     feed: String,
+    #[serde(default)]
+    preview: bool,
 }
 
 pub(super) struct Config {
     feed: Feed,
     key: Vec<u8>,
+    preview: bool,
 }
 
 impl Config {
@@ -43,7 +47,7 @@ impl Config {
         if key.is_empty() || key.len() > 8192 {
             return Err("多点终端更新公钥无效。".into());
         }
-        Ok(Self { feed, key })
+        Ok(Self { feed, key, preview: settings.preview })
     }
 
     fn verify_bundle(&self, app: &Path) -> Result<(), String> {
@@ -51,22 +55,25 @@ impl Config {
         let plist = app.join("Contents/Info.plist");
         let out = Command::new("/usr/bin/plutil").args(["-extract", "CFBundleIdentifier", "raw", "-o", "-"])
             .arg(&plist).output().map_err(|e| e.to_string())?;
-        if !out.status.success() || String::from_utf8_lossy(&out.stdout).trim() != IDENTIFIER {
+        let identifier = if self.preview { PREVIEW_IDENTIFIER } else { IDENTIFIER };
+        if !out.status.success() || String::from_utf8_lossy(&out.stdout).trim() != identifier {
             return Err("下载的软件包不是多点终端。".into());
         }
         let next = Self::load(app)?;
-        if self.feed != next.feed || self.key != next.key {
+        if self.feed != next.feed || self.key != next.key || self.preview != next.preview {
             return Err("下载的软件包缺少匹配的多点终端更新或启动配置。".into());
         }
         let resources = resources(app);
         for file in [
             "duodian-launch.zsh", "lan-mod/main.js", "lan-mod/mod.json",
-            "lan-runtime/workspace.mjs", "lan-runtime/ssh.mjs", "lan-runtime/shell.mjs",
-            "lan-runtime/lan-smb-mount.mjs", "lan-runtime/remote-hc.mjs", "lan-runtime/build-smb-server.mjs",
-            "lan-runtime/keychain", "lan-runtime/herdr-lan-smb", "lan-runtime/node_modules/ssh2/package.json",
+            "lan-runtime/ubuntu/firewall.tar.gz", "lan-runtime/ubuntu/mihomo-linux.gz", "lan-runtime/ubuntu/mihomo-guest.py", "lan-runtime/ubuntu/claude-environment.py",
+            "lan-runtime/ubuntu/managed-network.mjs", "lan-runtime/ubuntu/kernels.json",
+            "lan-runtime/ubuntu/live-share.mjs", "lan-runtime/ubuntu/project-sftp.sb", "lan-runtime/ubuntu/sshfs.deb",
+            "lan-runtime/ubuntu/account-store.mjs", "lan-runtime/ubuntu/identity.mjs", "lan-runtime/ubuntu/disk.mjs", "lan-runtime/ubuntu/vm.mjs", "lan-runtime/ubuntu/images.json", "lan-runtime/ubuntu/node-runtime/bin/node", "lan-runtime/ubuntu/lima/bin/limactl",
+            "lan-runtime/keychain", "lan-runtime/keychain-source.sha256",
         ] {
             if !resources.join(file).is_file() {
-                return Err(format!("下载的软件包缺少公司内部登录组件：{file}"));
+                return Err(format!("下载的软件包缺少多点终端运行组件：{file}"));
             }
         }
         Ok(())
@@ -170,21 +177,28 @@ pub(super) fn unpack(url: &str, sha: &str, work: &Path, config: &Config) -> Resu
 pub fn init_duodian_home() {
     let Some(root) = super::root().filter(|root| packaged(root)) else { return };
     if std::env::var_os("HERDR_APP_HOME").is_some_and(|value| !value.is_empty()) { return; }
-    let installed = root.parent().filter(|parent| parent.join("core-config").is_dir());
-    let profile = installed.map(Path::to_path_buf)
-        .unwrap_or_else(|| crate::mods::home().join("Library/Application Support/Herdr LAN Workspace"));
+    let support = crate::mods::home().join("Library/Application Support");
+    let profile = if Config::load(&root).is_ok_and(|config| config.preview) {
+        support.join("Duodian Preview")
+    } else {
+        root.parent().filter(|parent| parent.join("core-config").is_dir())
+            .map(Path::to_path_buf).unwrap_or_else(|| support.join("Herdr LAN Workspace"))
+    };
     // SAFETY: called once before any app threads start.
     unsafe { std::env::set_var("HERDR_APP_HOME", profile) };
 }
 
 pub fn prepare_duodian_launch() -> Result<(), String> {
-    let Some(root) = super::root().filter(|root| packaged(root)) else { return Ok(()) };
+    let root = super::root().filter(|root| packaged(root));
     let profile = crate::mods::app_dir();
+    let base = crate::account_profile::base();
+    if root.is_none() && (!cfg!(target_os = "macos") || !base.join("mods/lan-workspace/runtime.json").is_file()) {
+        return Ok(())
+    }
     std::fs::create_dir_all(&profile).map_err(|e| e.to_string())?;
     let profile = profile.canonicalize().map_err(|e| e.to_string())?;
-    let id = super::sha256(profile.as_os_str().as_encoded_bytes());
-    let session = format!("herdr-lan-{}", &id[..16]);
-    let socket_dir = Path::new("/private/tmp").join(&session);
+    let socket_dir = crate::account_profile::socket_dir(&profile);
+    let session = socket_dir.file_name().expect("socket directory has a name");
     // SAFETY: the app has not started the core or any app threads.
     unsafe {
         std::env::set_var("HC_SESSION", session);
@@ -193,6 +207,31 @@ pub fn prepare_duodian_launch() -> Result<(), String> {
         std::env::set_var("XDG_STATE_HOME", profile.join("core-state"));
         std::env::set_var("HERDR_TELEMETRY", "off");
     }
-    super::run(Command::new("/bin/zsh").arg(resources(&root).join("duodian-launch.zsh"))
-        .arg(profile).arg(socket_dir))
+    if let Some(root) = root {
+        return super::run(Command::new("/bin/zsh").arg(resources(&root).join("duodian-launch.zsh"))
+            .arg(profile).arg(socket_dir).arg(base));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // Source previews stage these same three files at the installation root.
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        let mut dirs = std::fs::DirBuilder::new();
+        dirs.recursive(true).mode(0o700);
+        dirs.create(&socket_dir).map_err(|e| e.to_string())?;
+        let meta = socket_dir.symlink_metadata().map_err(|e| e.to_string())?;
+        if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
+            return Err("无法打开此账号的工作台连接目录。".into());
+        }
+        let module = Path::new("mods/lan-workspace");
+        for dir in [profile.join(module), profile.join("core-config"), profile.join("core-state")] {
+            dirs.create(dir).map_err(|e| e.to_string())?;
+        }
+        if profile != base {
+            for file in ["main.js", "mod.json", "runtime.json"] {
+                let path = module.join(file);
+                std::fs::copy(base.join(&path), profile.join(path)).map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    Ok(())
 }

@@ -89,14 +89,10 @@ test("picker space choices explicitly target this computer or the selected machi
   ]);
 });
 
-test("a saved shared-folder host appears and starts its own workspace", () => {
+test("old company hosts are absent from workspace targets", () => {
   const view = picker(1);
-  testSharedHosts = [{ id: "fixture", name: "project · dev@192.168.1.2", directory: "/src/project" }];
-  const row = find(view.render(), "pk-space-lan:fixture");
-  expect(row).toBeDefined();
-  commands.length = 0;
-  row.calls.on_click[0]();
-  expect(commands).toEqual([["space.new", { machine: "lan:fixture" }]]);
+  testSharedHosts = [{ id: "fixture", name: "previous host" }];
+  expect(find(view.render(), "pk-space-lan:fixture")).toBeUndefined();
 });
 
 test("picker arrows reach earlier and Enter unfolds without closing or losing selection", () => {

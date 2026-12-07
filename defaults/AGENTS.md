@@ -190,7 +190,7 @@ that starts a terminal or any installed agent, `new-menu`; panes as cards
 with a header; Files and Changes panels on the right, `files` and
 `changes`, opened from the tab bar and remembered per space (which ones:
 shared `"workspace.panels"`, set by the welcome); a status bar,
-`workspace-status`), and as examples `terminals` ("深色": tabs in
+`workspace-status`, with agent counts for the local VM and remote hosts), and as examples `terminals` ("深色": tabs in
 the title bar, panes as cards, a space picker) and `win98`
 ("Windows98": a whole desktop in one mod, `win98`). Add a layout by
 writing a new file. The Files panel supports Windows folder paths with spaces,
@@ -608,28 +608,8 @@ The main ones:
   `space.move {id, index}`, `space.select {index | id}`, `space.next`, `space.prev`.
   With no `argv`, the target core chooses that machine's default shell (PowerShell 7 when available on Windows).
   The sidebar always shows the local group. Its plus button creates a local workspace.
-- On the Mac LAN workbench, “添加主机” opens “公司内部登录” by default. The optional host
-  name appears in Settings and the workspace sidebar. Each saved host has a
-  group in the sidebar. Its dot is green while at least one terminal is
-  connected and gray while none are connected. Click its plus button to
-  create another session in the shared project. The optional password in the host
-  form is kept in the Mac Keychain and used after SSH host verification.
-  Use `space.new {machine: "lan:<id>"}`
-  from scripts, with the host ID from shared `lan-workspace.hosts`.
-  Its embedded terminals, tabs and splits open over SSH in the saved SMB
-  project, including nested Git repositories, environment files and dependency
-  directories. The remote mount path ends with the project's directory name.
-  New shared terminals run in the remote Herdr Core. The launcher restores
-  the SMB connection and reattaches after a network interruption. Removing a
-  company host detaches its viewers. Add the host with the original SSH
-  account and project on the same Mac to restore both remote terminals and live
-  local splits in their original panes. A different Mac or project with
-  unmatched live sessions shows a recovery message in the workspace.
-  Explicitly closing a terminal ends its remote session.
-  For a saved SSH machine on macOS, Settings → Hosts can verify and remember
-  its password in Keychain. The app uses it when the core requests a login.
-  The local project path is fixed by the saved host. `spaces()`
-  identifies this kind of workspace with `lanHost`.
+- Use “添加主机” for ordinary SSH machines. On macOS, Settings → Hosts can
+  verify and remember the SSH password in Keychain for automatic login.
 - Tabs: `tab.new {name?, space?, folder?, argv?, task?, focus?}` (argv: an
   agent to run, task: its first message). Agents run in your interactive
   shell (including fish), which stays open after the agent exits. A terminal
@@ -649,8 +629,7 @@ The main ones:
 - Panes: `pane.split {direction: "right" | "down", pane?, argv? | mod?, props?, location?}`
   creates a terminal or a mod pane. Interactive terminal splits in remote workspaces
   ask where to run. Scripts can pass `location: "local"` or `"remote"` for terminal
-  splits. A local terminal starts in the Mac project directory for company hosts,
-  or in the local home for ordinary SSH hosts. On a shared remote layout, the
+  splits. A local terminal starts in the local home for SSH hosts. On a shared remote layout, the
   local pane belongs to this client. `pane.close {pane?}`,
   `pane.zoom {pane?}`, `pane.focus {pane | terminal}`, `pane.go {direction}`,
   `pane.swap {pane?, direction | target}`, `pane.rename {pane?, name}` ("": unnamed
@@ -1336,3 +1315,7 @@ including a small herdr-core skill you can install with the user's permission.
 - One mod per idea. Don't edit `AGENTS.md` or the `.d.ts` files (the app
   rewrites them). Don't touch other mods unless the request
   needs it.
+
+## 本地虚拟环境（多点终端 macOS）
+
+使用邮箱登录。各邮箱的虚拟机磁盘独立。可在「设置 → 虚拟机」查看当前磁盘容量并扩容。确认后会重启该虚拟机，终端中运行的任务会中断。Ubuntu 用户名取邮箱前缀，主机名为 `duodian`。旧登录会话通过服务端验证后可继续使用原有系统账号和工作区。每个账号首次登录时从缓存的基础镜像创建独立虚拟机。退出会停止该虚拟机，再次登录同一账号可恢复自己的磁盘、项目挂载和工作区。用 `whoami` 和 `hostname` 可验证。虚拟环境终端通过 `CLAUDE_CODE_OAUTH_TOKEN` 使用分配给账号的 Claude 凭据。每次登录重新注入，工作区打开期间每分钟检查变更，新开的终端读取最新值。启动时先准备 Ubuntu 镜像和 Mihomo 内核，再登录多点终端。镜像下载进度条按实际下载量前进，环境检查和校验阶段显示循环动画。环境检查、公司登录和代理配置都在工作区主窗口内完成。配置代理时显示当前操作和已用时间。等待其他配置操作超过 20 秒，或本次代理准备超过 2 分钟，会提示重试。工作区准备页、右上角头像旁、头像菜单和 Windows98 布局统一显示公司账号的真实姓名（`user.realName`）。姓名为空时隐藏姓名文字，头像和操作仍可使用。点击头像可切换本账号在此 Mac 上的头像，或选择「退出登录」并在窗口内确认。macOS 应用菜单和 `app.logout` 也可退出登录。首次登录、账号令牌或服务端配置版本变化时，客户端会在 Ubuntu 内应用登录服务下发的代理配置，确认整机防火墙生效后打开工作区。Ubuntu 仅在 HTTPS 检测到的公网出口 IP 与所选代理记录的 host 完全匹配后联网，离线时仍可使用终端和项目文件。底部状态栏显示虚拟机代理状态。已连接时显示经验证的出口 IP，离线时显示账号分配的 IP。新建虚拟环境终端的默认名称为「多点终端」。侧栏「本地虚拟环境」的加号用于选择 Mac 项目文件夹。运行中选择文件夹即可挂载，其他终端可继续工作。再次打开项目会复用或恢复其挂载。已挂载项目可用 `space.new` 指定 `machine: "vm:ubuntu"` 和本机绝对路径 `folder`，省略目录打开 Ubuntu 主目录。

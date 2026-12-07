@@ -1,7 +1,4 @@
-# 多点终端 LAN workspace
-
-This macOS integration adds “公司内部登录” as a host type in this fork of
-Herdr. The local launcher stages the SMB runtime and the host picker.
+# 多点终端 macOS 集成
 
 To open an isolated workbench:
 
@@ -14,59 +11,7 @@ HERDR_LAN_HOME="$HOME/Library/Application Support/Herdr LAN Workspace" \
 Build with `cargo build --release --locked` first. The launcher uses the
 forked build as `多点终端.app` within the workbench profile.
 
-The local Mac needs Herdr, `hc`, Node.js 22 or later, npm, and the macOS Swift
-command-line tools. On first launch the launcher also builds the pinned SMB
-helper, using a checksum-verified Go toolchain. The toolchain and SMB library
-are needed on the local Mac only.
-
-“添加主机” opens “公司内部登录” by default. Enter an optional display name, the remote
-Mac's IP address, SSH user and port, and choose a local project. You can enter the SSH password
-before saving the host. Herdr stores it in the Mac Keychain. Use the plus
-button beside the saved host in the workspace sidebar to create a session
-under that host. Its first terminal, new tabs, and splits open on the remote Mac
-in the mounted project. The mount path ends with the project's directory name,
-which is what the default macOS prompt shows. New shared terminals use the
-official Herdr Core on the remote account. The launcher installs it in that
-account if a compatible version is missing. A lost SSH connection starts a
-retry. Once the SMB tunnel is available, the launcher restores or reuses the
-mount and reattaches to the same remote terminal. If macOS asks Herdr Core
-for access to network volumes, allow it on the remote Mac. On the first
-connection, verify the SSH host fingerprint in the host form. Herdr then
-uses the saved password, associating it with the verified host key. If you leave the password
-blank or the host rejects it, enter a password when prompted. With
-“在这台 Mac 上记住 SSH 密码” enabled, a successful password is saved.
-Use “设置 → 主机 → 编辑” to update an existing host's saved password.
-
-Removing a company host detaches its local viewers. Herdr Core on the remote
-Mac keeps its terminals running. Add the host again or save its settings
-after reconnecting to restore the sessions for the original SSH account and
-project directory on the same local Mac. The remote account keeps the
-project identifier, mount credentials and session metadata in private files
-under `~/.local/state/duodian/lan`. A reinstalled app can read them over SSH
-and recreate the original SMB endpoint. The terminal's process and working
-directory stay the same. Explicitly closing a workspace, tab, or terminal ends
-the related remote sessions. Terminals started before the remote registry was
-introduced can still be reopened through their original viewers while those
-viewers are running.
-
-Scripts can select a saved shared host with
-`herdr-app do space.new --machine lan:<host-id>`. The project is taken from
-the saved host so a caller cannot override it with a different folder.
-
-The SSH server must allow loopback reverse forwarding. The remote Mac uses
-its existing `mount_smbfs`. SSH and the SMB mount stay active while the
-terminal runs. Only the selected project directory is shared. Regular project files and directories, including
-Git metadata, environment files and dependency folders, are shared by name.
-Symbolic links and multiply linked files are excluded. Git in a new shared
-terminal ignores execute bits synthesized by the macOS SMB client for
-repositories inside that mount.
-
-Remote saves write through to the Mac project directory. Type `exit` in
-the remote terminal to unmount. The workspace uses whichever CLI is already
-present on the remote Mac.
-
-The SMB helper and its build and mount code are adapted from the Orca LAN
-workspace prototype. See [ORCA-LICENSE](ORCA-LICENSE).
+本机构建使用 Herdr、hc、Node.js 22 或更高版本和 macOS Swift 命令行工具。
 
 ## 多点终端更新源
 
@@ -94,4 +39,22 @@ integrations/lan-workspace/publish-macos.zsh <版本号> <更新源目录> <签�
 `DUODIAN_UPDATE_SIGNING_KEY`，验证上一版清单，再签名并发布本次提交的两个更新附件。
 
 首次安装使用可信渠道交付的多点终端安装包。此后在「设置 → 更新」点击「立即检查」，下载完成后点「重启并更新」。
-安装包携带同版本的公司内部登录扩展和挂载运行时，主机列表、终端布局与 SSH 信任记录保存在工作台配置目录，密码由本机钥匙串管理。
+安装包携带 Ubuntu 运行组件和钥匙串助手，主机列表、终端布局与 SSH 信任记录保存在工作台配置目录，密码由本机钥匙串管理。
+
+## 本地虚拟环境
+
+客户端使用邮箱登录，界面展示 `user.realName`。邮箱绑定独立的 Ubuntu 系统账号，主机名为 `duodian`。旧登录会话通过服务端验证后沿用原有系统账号。每个账号首次登录时从缓存的基础镜像创建独立虚拟机。退出会停止该虚拟机，再次登录同一账号可恢复自己的磁盘、项目挂载和工作区。用 `whoami` 和 `hostname` 可验证。
+
+macOS 构建随包提供 Lima 的 VZ 驱动和引导程序使用的 Node。首次打开时，Apple Silicon Mac 从公司 OSS 下载预装 Git 的新加坡版 Ubuntu 24.04 LTS 镜像，Intel Mac 从 Canonical 下载 amd64 Minimal 云镜像。客户端核对镜像的 SHA-256，并检查代理内核。公司登录成功后，客户端启动虚拟机并应用服务端提供的代理配置，随后打开工作区。上游地址、架构和大小记录在 `ubuntu/images.json`。用公司镜像构建时，设置 `DUODIAN_UBUNTU_IMAGES` 指向相同结构的清单；镜像需支持 Lima、cloud-init、SSH、sudo、Python 3（含 PyYAML）、systemd/systemd-resolved、iproute2、TUN 和 VirtioFS。该配置用于新的实例。
+
+新建虚拟环境终端的默认名称为「多点终端」。侧栏「本地虚拟环境」右侧的加号可以打开普通终端，或新建项目并选取 Mac 文件夹。已有的 VirtioFS 挂载继续可用。新文件夹通过 Lima 的 SSH 连接使用 SSHFS 实时读写，Mac 端的 SFTP 子进程仅获得所选目录的文件写权限。已有终端可继续运行，重新打开项目时会复用或恢复挂载。Ubuntu 镜像需提供 FUSE 3、GLib 和 dpkg-deb，SSHFS 客户端随应用分发。配置和镜像缓存在应用配置目录的 `ubuntu/`，虚拟机的持久磁盘保存在 `~/.duodian-vm/` 下按配置目录区分的实例中。
+
+制作带预装工具的公司镜像时，在同架构的 Linux 构建机上复制官方 QCOW2 镜像，用 `virt-customize -a 公司镜像.img --run provision.sh` 执行自己的安装脚本，再用 `qemu-img convert -O qcow2 -c 公司镜像.img 发布镜像.img` 压缩。把成品放到指定的 HTTPS 地址，将地址、成品的 SHA-256 和字节数填入构建清单。客户端首次下载的就是这份成品。安装脚本只加入项目需要的包；项目目录和用户代理在客户端运行时设置。
+
+## Ubuntu 网络
+
+应用包携带 Mihomo v1.19.34 和 Ubuntu 的 nftables 工具，通过 Lima 管理连接在虚拟机内离线安装。虚拟机的出口默认关闭，SSH 管理和本地项目挂载可继续使用。客户端从 YAML 的 `proxies` 和内联提供方选取带固定端口的节点，固定使用第一个可解析节点代理业务流量和 DNS。订阅链接、纯直连及缺少可用节点的配置进入离线模式。Mac 解析节点地址，虚拟机仅允许代理服务连接这些地址和端口。节点域名在下一次登录配置检查时重新解析。
+
+登录使用公司邮箱和密码，两枚令牌按应用配置目录保存在 macOS 钥匙串。启动时通过公司接口获取当前配置。访问令牌失效时刷新一次；刷新失效后重新登录。多份代理配置按服务端顺序选择第一份非空 YAML。在 macOS「多点终端 → 退出登录」中可清除令牌。首次登录、token 更换或服务端配置版本变化时更新代理配置。同一账号和 token 再次登录时会检查已有代理服务。虚拟机通过 systemd 加密凭据保存代理配置。systemd 启动服务时将凭据提供给 Mihomo。Lima 的 SSH 管理回包有单独的路由。独立的探测服务按所选代理记录的 `proxies[].host` 选择 IP 协议族，经 TUN 向 Cloudflare 的 HTTPS trace 服务查询公网出口。校验 TLS、HTTP 200 和回包中的 IP，只有 IP 精确匹配才开放对应协议族的流量。检测间隔 5 秒，单次超时 5 秒。成功续期 18 秒的内核许可，失败或不匹配立即撤销。未下发 IP、只下发域名或检测服务不可用时，Ubuntu 可离线使用。Mihomo 退出时，普通流量没有可直连的出口。上游源码和 GPLv3 许可证随内核标注。
+
+本机用 `DUODIAN_PREVIEW=1` 打预览包，使用独立的 macOS 应用标识和 `~/Library/Application Support/Duodian Preview` 配置目录。将预览应用装到 `~/Applications/多点终端预览版.app`，本地更新源也放在 Application Support。这样启动、加载虚拟机和检查更新都无需读取文稿目录。
