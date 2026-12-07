@@ -18,7 +18,7 @@ const AVATARS: [Avatar; 4] = [
 ];
 
 pub(super) fn is_tab_bar(n: &Node) -> bool {
-    n.window_drag && matches!(n.content(), Some(Content::Mod { name, .. }) if name == "tabs" || name == "terminals-bar")
+    n.window_drag && matches!(n.content(), Some(Content::Mod { name, .. }) if matches!(name.as_str(), "tabs" | "sheet-tabs" | "terminals-bar"))
 }
 
 impl AppWindow {

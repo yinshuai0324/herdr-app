@@ -73,84 +73,91 @@ pub fn open(need: Need, requests: async_channel::Receiver<Request>, window: Opti
 }
 
 impl Setup {
-    /// Shows the workbench in this window once the core is ready.
+    /// All discovery, version probes and connection handshakes run off the UI thread.
     fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.show_details = false;
-        match Core::connect() {
-            Ok(core) => match crate::hc::check(&core.hello) {
-                Ok(()) => {
-                    let Some(requests) = self.requests.take() else { return };
-                    crate::show_main(core, requests, Some(window), cx);
-                    return;
-                }
-                Err(m) => {
-                    self.need = Need::Fix(m);
-                    self.state = State::Ready;
-                }
-            },
-            Err(e) => {
-                self.need = Need::connection(e);
-                self.state = State::Ready;
-            }
-        }
-        cx.notify();
+        self.run("正在连接终端服务…", "无法连接到终端服务，请重试。", || Ok((None, None)), window, cx);
     }
 
-    /// Runs `work` off the UI thread, then `start` again (or shows the error).
-    fn run(&mut self, label: &'static str, failure: &'static str, work: fn() -> Result<Option<PathBuf>, String>, window: &mut Window, cx: &mut Context<Self>) {
+    /// Runs `work` and reconnects off the UI thread, then applies the result once.
+    fn run(&mut self, label: &'static str, failure: &'static str, work: impl FnOnce() -> Result<(Option<PathBuf>, Option<String>), String> + Send + 'static, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.state, State::Busy(_)) { return; }
         self.show_details = false;
         self.state = State::Busy(label);
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
-            let result = cx.background_executor().spawn(async move { work() }).await;
-            let _ = this.update_in(cx, |this, window, cx| match result {
-                Ok(bin) => {
-                    if let Some(bin) = bin {
-                        crate::core_bin::use_core(bin);
+            let result = cx.background_executor().spawn(async move {
+                work().map(|(bin, warning)| (connect(bin), warning))
+            }).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                match result {
+                    Ok((Ok(core), warning)) => {
+                        let Some(requests) = this.requests.take() else { return; };
+                        crate::show_main(core, requests, Some(window), cx);
+                        if let Some(error) = warning {
+                            crate::mods::request(Request::OpenOverlay {
+                                id: crate::mods::new_overlay_id(),
+                                spec: serde_json::json!({
+                                    "kind": "toast",
+                                    "notification": {
+                                        "title": "无法保存所选终端服务",
+                                        "body": format!("本次启动使用所选服务。 {error}"),
+                                        "level": "warning",
+                                    }
+                                }),
+                            });
+                        }
+                        return;
                     }
-                    this.start(window, cx);
+                    Ok((Err(need), warning)) => {
+                        this.need = need;
+                        this.state = warning.map_or(State::Ready, |detail| State::Failed { message: "无法保存所选服务。", detail });
+                    }
+                    Err(error) => this.state = State::Failed { message: failure, detail: error },
                 }
-                Err(e) => {
-                    this.state = State::Failed { message: failure, detail: e };
-                    cx.notify();
-                }
+                cx.notify();
             });
         })
         .detach();
     }
 
     fn install(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.run("正在安装终端服务…", "安装失败，请检查网络连接后重试。", || crate::core_bin::install().map(Some), window, cx);
+        self.run("正在安装终端服务…", "安装失败，请检查网络连接后重试。", || crate::core_bin::install().map(|bin| (Some(bin), None)), window, cx);
     }
 
     fn update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.run("正在更新终端服务，已有会话将继续运行…", "终端服务更新失败，请查看详情后重试。", || crate::core_bin::update().map(|_| None), window, cx);
+        self.run("正在更新终端服务…", "更新终端服务失败，请查看详情后重试。", || crate::core_bin::update().map(|_| (None, None)), window, cx);
     }
 
     fn choose(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.state, State::Busy(_)) { return; }
+        self.state = State::Busy("正在选择终端服务…");
+        cx.notify();
         let paths = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("选择终端服务程序（hc）".into()) });
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(paths))) = paths.await else { return };
-            let Some(bin) = paths.into_iter().next() else { return };
+            let paths = paths.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                if crate::core_bin::version(&bin).is_none() {
-                    this.show_details = false;
-                    this.state = State::Failed {
-                        message: "所选文件无法用作终端服务，请选择已安装的 hc 或 herdr-core 可执行文件。",
-                        detail: bin.display().to_string(),
-                    };
-                    cx.notify();
-                    return;
-                }
-                // Remembered: next time Herdr looks there first.
-                let mut person = settings::load_person().unwrap_or_default();
-                person.core = Some(bin.to_string_lossy().into_owned());
-                let _ = settings::write_person(&person);
-                crate::core_bin::use_core(bin);
-                this.start(window, cx);
+                this.state = State::Ready;
+                cx.notify();
+                let Ok(Ok(Some(paths))) = paths else { return; };
+                let Some(bin) = paths.into_iter().next() else { return; };
+                this.run("正在检查终端服务…", "无法使用所选服务程序。", move || choose_core(bin).map(|(bin, warning)| (Some(bin), warning)), window, cx);
             });
         })
         .detach();
+    }
+
+    fn use_windows(&mut self, cx: &mut Context<Self>) {
+        if let Err(e) = settings::clear_wsl() {
+            self.state = State::Failed { message: "无法保存设置。", detail: e.to_string() };
+            cx.notify();
+            return;
+        }
+        if !crate::update::relaunch() {
+            self.state = State::Failed { message: "请重新打开多点终端以切换到 Windows。", detail: String::new() };
+            cx.notify();
+            return;
+        }
+        cx.quit();
     }
 
     /// Heading and description for the current setup step.
@@ -178,6 +185,35 @@ impl Setup {
             ),
         }
     }
+}
+
+/// Blocking setup work, shared by retry, install, update and file selection.
+fn connect(bin: Option<PathBuf>) -> Result<Arc<Core>, Need> {
+    if let Some(bin) = bin {
+        crate::core_bin::use_core(bin);
+    } else if crate::wsl::active().is_some() {
+        let configured = settings::load_connection_choices().ok().and_then(|p| p.core);
+        let bin = crate::core_bin::find(configured.as_deref())
+            .map_err(Need::Connect)?.ok_or(Need::Install)?;
+        crate::core_bin::use_core(bin);
+    }
+    let core = Core::connect().map_err(Need::connection)?;
+    crate::hc::check(&core.hello).map_err(Need::Fix)?;
+    Ok(core)
+}
+
+fn choose_core(bin: PathBuf) -> Result<(PathBuf, Option<String>), String> {
+    let bin = PathBuf::from(crate::wsl::linux_path_if_active(&bin)?);
+    let version = if crate::wsl::active().is_some() {
+        crate::wsl::version(&bin)?
+    } else {
+        crate::core_bin::version(&bin)
+    };
+    if version.is_none() {
+        return Err(format!("{} 无法用作终端服务，请选择有效的 hc 可执行文件", bin.display()));
+    }
+    let warning = settings::remember_core(&bin.to_string_lossy()).err().map(|e| format!("保存设置失败：{e}"));
+    Ok((bin, warning))
 }
 
 fn button(id: &'static str, label: &'static str, primary: bool) -> Stateful<Div> {
@@ -217,6 +253,8 @@ impl Render for Setup {
                 .gap(px(10.0))
                 .child(button("update", "更新终端服务", true).when(!busy, |d| d.on_click(cx.listener(|this, _, w, cx| this.update(w, cx))))),
         };
+        let actions = actions.when(crate::wsl::active().is_some(), |d| d.child(
+            button("use-windows", "切换到 Windows", false).when(!busy, |d| d.on_click(cx.listener(|this, _, _, cx| this.use_windows(cx))))));
         let detail = match (&self.state, &self.need) {
             (State::Failed { detail, .. }, _) => Some(detail.clone()),
             (State::Ready, Need::Connect(error)) => Some(error.clone()),
@@ -251,7 +289,7 @@ impl Render for Setup {
                         .child(div().text_size(px(14.0)).line_height(px(21.0)).text_color(c("muted")).child(body)))
                     .child(actions)
                     .when(matches!(self.need, Need::Install), |view| view.child(
-                        div().text_size(px(12.5)).text_color(c("dim")).child(format!("默认安装位置为 {CORE_PLACE}"))))
+                        div().text_size(px(12.5)).text_color(c("dim")).child(format!("默认安装位置为 {}", if crate::wsl::active().is_some() { "~/.local/bin" } else { CORE_PLACE }))))
                     .child(match &self.state {
                         State::Ready => div(),
                         State::Busy(what) => div().text_size(px(13.0)).text_color(c("accent")).child(*what),
