@@ -15,15 +15,8 @@ use gpui::*;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-const ICON: &[u8] = include_bytes!("../assets/icons/herdr-ui-icon-clean.png");
-#[cfg(not(windows))]
-const APP_INSTALL: &str = "curl -fsSL https://releases.herdr.dev/app/install.sh | sh";
-#[cfg(windows)]
-const APP_INSTALL: &str = "powershell -c \"irm https://releases.herdr.dev/app/install.ps1 | iex\"";
-#[cfg(not(windows))]
-const CORE_INSTALL: &str = "curl -fsSL https://releases.herdr.dev/core/install.sh | sh";
-#[cfg(windows)]
-const CORE_INSTALL: &str = "powershell -c \"irm https://releases.herdr.dev/core/install.ps1 | iex\"";
+const ICON: &[u8] = include_bytes!("../defaults/mods/workspace-chrome/duodian-logo-large.png");
+const APP_RELEASES: &str = "https://github.com/yinshuai0324/herdr-app/releases/latest";
 const CORE_PLACE: &str = if cfg!(windows) { r"%LOCALAPPDATA%\Programs\herdr-core" } else { "~/.local/bin" };
 
 /// What's missing before the main window can open.
@@ -63,7 +56,7 @@ mod tests {
 enum State {
     Ready,
     Busy(&'static str),
-    Failed(String),
+    Failed { message: &'static str, detail: String },
 }
 
 pub struct Setup {
@@ -71,16 +64,18 @@ pub struct Setup {
     state: State,
     requests: Option<async_channel::Receiver<Request>>,
     icon: Arc<Image>,
+    show_details: bool,
 }
 
 pub fn open(need: Need, requests: async_channel::Receiver<Request>, window: Option<&mut Window>, cx: &mut App) {
     let icon = Arc::new(Image::from_bytes(ImageFormat::Png, ICON.to_vec()));
-    crate::show_in_main_window(window, cx, |_, _| Setup { need, state: State::Ready, requests: Some(requests), icon });
+    crate::show_in_main_window(window, cx, |_, _| Setup { need, state: State::Ready, requests: Some(requests), icon, show_details: false });
 }
 
 impl Setup {
     /// Shows the workbench in this window once the core is ready.
     fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_details = false;
         match Core::connect() {
             Ok(core) => match crate::hc::check(&core.hello) {
                 Ok(()) => {
@@ -102,7 +97,8 @@ impl Setup {
     }
 
     /// Runs `work` off the UI thread, then `start` again (or shows the error).
-    fn run(&mut self, label: &'static str, work: fn() -> Result<Option<PathBuf>, String>, window: &mut Window, cx: &mut Context<Self>) {
+    fn run(&mut self, label: &'static str, failure: &'static str, work: fn() -> Result<Option<PathBuf>, String>, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_details = false;
         self.state = State::Busy(label);
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
@@ -115,7 +111,7 @@ impl Setup {
                     this.start(window, cx);
                 }
                 Err(e) => {
-                    this.state = State::Failed(e);
+                    this.state = State::Failed { message: failure, detail: e };
                     cx.notify();
                 }
             });
@@ -124,21 +120,25 @@ impl Setup {
     }
 
     fn install(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.run("Installing herdr-core…", || crate::core_bin::install().map(Some), window, cx);
+        self.run("正在安装终端服务…", "安装失败，请检查网络连接后重试。", || crate::core_bin::install().map(Some), window, cx);
     }
 
     fn update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.run("Updating herdr-core… your terminals keep running.", || crate::core_bin::update().map(|_| None), window, cx);
+        self.run("正在更新终端服务，已有会话将继续运行…", "终端服务更新失败，请查看详情后重试。", || crate::core_bin::update().map(|_| None), window, cx);
     }
 
     fn choose(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let paths = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("Use this herdr-core".into()) });
+        let paths = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("选择终端服务程序（hc）".into()) });
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(paths))) = paths.await else { return };
             let Some(bin) = paths.into_iter().next() else { return };
             let _ = this.update_in(cx, |this, window, cx| {
                 if crate::core_bin::version(&bin).is_none() {
-                    this.state = State::Failed(format!("{} isn't herdr-core (it should answer `--version` with `hc …`)", bin.display()));
+                    this.show_details = false;
+                    this.state = State::Failed {
+                        message: "所选文件无法用作终端服务，请选择已安装的 hc 或 herdr-core 可执行文件。",
+                        detail: bin.display().to_string(),
+                    };
                     cx.notify();
                     return;
                 }
@@ -153,34 +153,28 @@ impl Setup {
         .detach();
     }
 
-    /// Title, what's going on, and the line under the buttons.
-    fn words(&self) -> (String, String, String) {
-        let app = crate::PRODUCT_NAME;
+    /// Heading and description for the current setup step.
+    fn words(&self) -> (&'static str, String) {
         match &self.need {
             Need::Install => (
-                format!("{app} needs herdr-core"),
-                format!("herdr-core runs your terminals and agents, and keeps them alive when this window closes. {app} couldn't find it on this computer."),
-                format!("Install it for me puts it in {CORE_PLACE} (with hc), like its own installer: {CORE_INSTALL}"),
+                "安装终端服务",
+                "终端服务负责运行终端和代理，关闭窗口后也能保留会话。".into(),
             ),
-            Need::Connect(error) => (
-                format!("{app} can't connect to herdr-core"),
-                error.clone(),
-                "Once you've resolved this, try again.".into(),
+            Need::Connect(_) => (
+                "无法连接到终端服务",
+                "请检查本机的终端服务，然后重试。".into(),
             ),
             Need::Fix(Mismatch::TooOld { have, need }) => (
-                format!("{app} needs a newer herdr-core"),
-                format!("Yours is {have}; {app} needs {need} or newer. Updating keeps your terminals running."),
-                "Or update it yourself: hc update".into(),
+                "更新终端服务",
+                format!("当前版本为 {have}，需要 {need} 或更高版本。更新期间，已有会话会继续运行。"),
             ),
-            Need::Fix(Mismatch::Missing(methods)) => (
-                format!("{app} needs a newer herdr-core"),
-                format!("Your herdr-core can't do everything {app} needs ({}). Updating keeps your terminals running.", methods.join(", ")),
-                "Or update it yourself: hc update".into(),
+            Need::Fix(Mismatch::Missing(_)) => (
+                "更新终端服务",
+                "当前版本缺少运行工作区所需的功能。更新期间，已有会话会继续运行。".into(),
             ),
-            Need::Fix(Mismatch::Newer { generation }) => (
-                format!("{app} is older than your herdr-core"),
-                format!("Your herdr-core speaks a newer protocol (generation {generation}) than {app} understands. Update {app}; your terminals keep running."),
-                format!("Update {app}: {APP_INSTALL}"),
+            Need::Fix(Mismatch::Newer { .. }) => (
+                "更新多点终端",
+                "本机的终端服务版本较新。请下载新版多点终端，再接回已有会话。".into(),
             ),
         }
     }
@@ -205,22 +199,30 @@ fn button(id: &'static str, label: &'static str, primary: bool) -> Stateful<Div>
 impl Render for Setup {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let busy = matches!(self.state, State::Busy(_));
-        let (title, body, foot) = self.words();
+        let (title, body) = self.words();
         let actions = match &self.need {
             Need::Install => div()
-                .flex()
+                .flex().flex_wrap()
                 .gap(px(10.0))
-                .child(button("install", "Install it for me", true).when(!busy, |d| d.on_click(cx.listener(|this, _, w, cx| this.install(w, cx)))))
-                .child(button("choose", "I have it somewhere…", false).when(!busy, |d| d.on_click(cx.listener(|this, _, w, cx| this.choose(w, cx))))),
-            Need::Connect(_) => div().child(button("retry", "Retry", true).on_click(cx.listener(|this, _, w, cx| this.start(w, cx)))),
+                .child(button("install", "立即安装", true).when(!busy, |d| d.on_click(cx.listener(|this, _, w, cx| this.install(w, cx)))))
+                .child(button("choose", "选择已安装的服务…", false).when(!busy, |d| d.on_click(cx.listener(|this, _, w, cx| this.choose(w, cx))))),
+            Need::Connect(_) => div().child(button("retry", "重试", true).on_click(cx.listener(|this, _, w, cx| this.start(w, cx)))),
             Need::Fix(Mismatch::Newer { .. }) => div()
-                .flex()
+                .flex().flex_wrap()
                 .gap(px(10.0))
-                .child(button("quit", "Quit", false).on_click(cx.listener(|_, _, _, cx| cx.quit()))),
+                .child(button("releases", "下载新版", true).on_click(|_, _, cx| cx.open_url(APP_RELEASES)))
+                .child(button("quit", "退出", false).on_click(cx.listener(|_, _, _, cx| cx.quit()))),
             Need::Fix(_) => div()
-                .flex()
+                .flex().flex_wrap()
                 .gap(px(10.0))
-                .child(button("update", "Update herdr-core", true).when(!busy, |d| d.on_click(cx.listener(|this, _, w, cx| this.update(w, cx))))),
+                .child(button("update", "更新终端服务", true).when(!busy, |d| d.on_click(cx.listener(|this, _, w, cx| this.update(w, cx))))),
+        };
+        let detail = match (&self.state, &self.need) {
+            (State::Failed { detail, .. }, _) => Some(detail.clone()),
+            (State::Ready, Need::Connect(error)) => Some(error.clone()),
+            (State::Ready, Need::Fix(Mismatch::Missing(methods))) => Some(format!("缺少的接口：{}", methods.join("、"))),
+            (State::Ready, Need::Fix(Mismatch::Newer { generation })) => Some(format!("终端服务协议版本：{generation}")),
+            _ => None,
         };
         div()
             .size_full()
@@ -232,7 +234,7 @@ impl Render for Setup {
             .font_family(settings::get().ui_font_family.clone())
             .child(
                 div()
-                    .w(px(520.0))
+                    .w_full().max_w(px(568.0)).px(px(24.0))
                     .flex()
                     .flex_col()
                     .gap(px(18.0))
@@ -242,15 +244,30 @@ impl Render for Setup {
                             .items_center()
                             .gap(px(14.0))
                             .child(img(self.icon.clone()).w(px(48.0)).h(px(48.0)))
-                            .child(div().text_size(px(22.0)).font_weight(FontWeight::SEMIBOLD).child(title)),
+                            .child(div().text_size(px(22.0)).font_weight(FontWeight::SEMIBOLD).child(crate::PRODUCT_NAME)),
                     )
-                    .child(div().text_size(px(14.0)).line_height(px(21.0)).text_color(c("muted")).child(body))
+                    .child(div().flex().flex_col().gap(px(6.0))
+                        .child(div().text_size(px(17.0)).font_weight(FontWeight::SEMIBOLD).child(title))
+                        .child(div().text_size(px(14.0)).line_height(px(21.0)).text_color(c("muted")).child(body)))
                     .child(actions)
-                    .child(div().text_size(px(12.5)).line_height(px(19.0)).text_color(c("dim")).child(foot))
+                    .when(matches!(self.need, Need::Install), |view| view.child(
+                        div().text_size(px(12.5)).text_color(c("dim")).child(format!("默认安装位置为 {CORE_PLACE}"))))
                     .child(match &self.state {
                         State::Ready => div(),
                         State::Busy(what) => div().text_size(px(13.0)).text_color(c("accent")).child(*what),
-                        State::Failed(e) => div().text_size(px(13.0)).text_color(c("blocked")).child(e.clone()),
+                        State::Failed { message, .. } => div().text_size(px(13.0)).text_color(c("blocked")).child(*message),
+                    })
+                    .when_some(detail.filter(|s| !s.is_empty()), |view, detail| {
+                        view.child(div().flex().flex_col().items_start().gap(px(6.0))
+                            .child(div().id("setup-details").cursor_pointer().text_size(px(13.0)).text_color(c("muted"))
+                                .child(if self.show_details { "收起详情" } else { "查看详情" })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_details = !this.show_details;
+                                    cx.notify();
+                                })))
+                            .when(self.show_details, |details| details.child(
+                                div().id("setup-detail-text").w_full().max_h(px(100.0)).overflow_y_scroll()
+                                    .text_size(px(12.5)).line_height(px(19.0)).text_color(c("muted")).child(detail))))
                     }),
             )
     }
