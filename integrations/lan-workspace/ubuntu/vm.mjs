@@ -10,6 +10,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { configureAccount, readAccount } from './managed-network.mjs'
 import { accountStore, baseFor, save, vmHomeFor } from './account-store.mjs'
 import { ensureProject } from './live-share.mjs'
+import { startCallbackForwards } from './callback-forwards.mjs'
 import { manageDisk } from './disk.mjs'
 import { prepareImage, matchesDigest } from './image-cache.mjs'
 import { imageUpdate } from './image-update.mjs'
@@ -311,6 +312,7 @@ async function main() {
   async function start() {
     if (!await exists(config)) throw new Error('请先完成 Ubuntu 初始化。')
     await ctl('start', '--tty=false', '--timeout=5m', instance)
+    startCallbackForwards(dirname(config))
   }
   const lockTimeout = { 'begin-image': '2', 'disconnect-proxy': '20', 'account-proxy': '20', 'claude-token': '20', 'resize-disk': '20' }
   const lockArgs = (operation, ...params) => [
@@ -513,6 +515,7 @@ exec /usr/bin/python3 "$file" read`
       ensure: () => { report('firewall-verify'); return guestNetwork('ensure') },
       apply: (fingerprint, raw) => applyProxy(raw, fingerprint, addresses, account.expectedIp),
     }, addresses)
+    startCallbackForwards(dirname(config))
     delete state.imageConfigPending
     await save(stateFile, { ...state, ready: true, network: 'protected' })
     if (await exists(join(vmHome, '_image-update', 'journal.json'))) {

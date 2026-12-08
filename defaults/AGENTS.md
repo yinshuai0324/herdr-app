@@ -804,6 +804,9 @@ The main ones:
   creates a terminal or a mod pane. Interactive terminal splits in remote workspaces
   ask where to run. Scripts can pass `location: "local"` or `"remote"` for terminal
   splits. In Ubuntu workspaces the same picker opens a Mac host or VM pane.
+  For browser sign-in from Ubuntu, open the authorization link on the Mac. A guest
+  loopback callback stays eligible for forwarding while its listener is open. The
+  client retries if another Mac process releases the callback port.
   Splits follow the source pane's current directory, translating shared paths
   across systems and using the destination home for an unshared path.
   A local terminal starts in the local home for SSH hosts. On a shared remote layout, the
