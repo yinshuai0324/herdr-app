@@ -213,8 +213,8 @@ describe("mod API lock (Gate 2: TypeScript compiler assignability)", () => {
     ).toBe(true);
 
     const mutatedReal = releasedHerdr.replace(
-      "export interface PaneInfo {\n  pane: string;",
-      "export interface PaneInfo {\n  pane: string | null;",
+      /(export interface PaneInfo \{[^}]*?\n  pane:) string;/,
+      "$1 string | null;",
     );
     expect(mutatedReal).not.toBe(releasedHerdr);
     const realReport = checkApiCompatibility(releasedKit, releasedHerdr, releasedKit, mutatedReal);
