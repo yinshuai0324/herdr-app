@@ -217,6 +217,8 @@ pub struct TerminalView {
     link_click_resolver: Option<Task<()>>,
     /// Right-clicks go to the program when it takes the mouse (Shift: the menu).
     pub right_click_to_program: bool,
+    /// Ubuntu shells have a local hc address, but read files inside their VM.
+    pub ubuntu_guest: bool,
     /// Files on their way to this terminal's machine for over a second: what
     /// the pane says meanwhile, by send.
     sending: Vec<(u64, &'static str)>,
@@ -411,6 +413,7 @@ impl TerminalView {
             link_resolver: None,
             link_click_resolver: None,
             right_click_to_program: false,
+            ubuntu_guest: false,
             sending: Vec::new(),
             grid: Rc::new(RefCell::new(Grid {
                 padding: None,
@@ -875,6 +878,14 @@ impl TerminalView {
     /// (agents read a dropped image that way). A terminal on another machine
     /// gets each file copied there first (`hc put`), and its path there.
     fn dropped(&mut self, paths: Vec<std::path::PathBuf>, cx: &mut Context<Self>) {
+        if self.ubuntu_guest && paths.iter().any(|p| is_image_path(p)) {
+            if let Some(staged) = stage_temporary_screenshot(&paths) {
+                self.put_there(staged, true, cx);
+            } else {
+                self.put_there(paths, false, cx);
+            }
+            return;
+        }
         if !self.address.contains('/') {
             let paths = stage_temporary_screenshot(&paths).unwrap_or(paths);
             if crate::wsl::active().is_none() {
@@ -903,6 +914,7 @@ impl TerminalView {
             return drag_paths::unavailable(body);
         }
         let addr = self.address.clone();
+        let ubuntu_guest = self.ubuntu_guest;
         static SENDS: AtomicU64 = AtomicU64::new(0);
         let send = SENDS.fetch_add(1, Ordering::Relaxed);
         let label = match (copies, paths.len()) {
@@ -929,23 +941,28 @@ impl TerminalView {
                     let (mut there, mut refused) = (Vec::new(), Vec::new());
                     for p in &paths {
                         let name = || if copies { "the pasted image".to_owned() } else { p.file_name().unwrap_or(p.as_os_str()).to_string_lossy().into_owned() };
+                        // Preserve ordinary Mac path pastes in a mixed Finder selection.
+                        if ubuntu_guest && !is_image_path(p) {
+                            there.push(p.to_string_lossy().into_owned());
+                            continue;
+                        }
                         if let Some(why) = drag_paths::upload_refusal(p) {
                             refused.push((name(), why.to_owned()));
                             continue;
                         }
-                        let path = match crate::wsl::linux_path_if_active(p) {
-                            Ok(path) => path,
-                            Err(e) => {
-                                tracing::warn!("cannot send dropped path: {e}");
-                                refused.push((name(), e));
-                                continue;
-                            }
+                        let result = if ubuntu_guest {
+                            crate::lan_workspace::ubuntu_put_image(p)
+                        } else {
+                            crate::wsl::linux_path_if_active(p).and_then(|path| {
+                                let out = crate::core_bin::command().args(["put", "--json", &addr]).arg(path)
+                                    .output().map_err(|e| e.to_string())?;
+                                put_answer(&out.stdout, &out.stderr)
+                            })
                         };
-                        let out = crate::core_bin::command().args(["put", "--json", &addr]).arg(path).output();
                         if copies {
                             let _ = std::fs::remove_file(p);
                         }
-                        match out.map_err(|e| e.to_string()).and_then(|o| put_answer(&o.stdout, &o.stderr)) {
+                        match result {
                             Ok(path) => there.push(path),
                             Err(why) => refused.push((name(), why)),
                         }
@@ -979,17 +996,27 @@ impl TerminalView {
             let bytes = self.grid.borrow().vt.paste_bytes(&text);
             self.send(&bytes);
         } else if item.entries().iter().any(|e| matches!(e, ClipboardEntry::Image(_))) {
-            self.paste_image(cx);
+            if !self.send_image(&item, cx) {
+                self.paste_image_key(None);
+            }
         }
     }
 
     /// Ctrl+V: a remote image, clipboard text on Windows, or the key itself.
     pub fn paste_image(&mut self, cx: &mut Context<Self>) {
-        if self.send_image(cx) {
+        if !cfg!(windows) && !self.ubuntu_guest && !self.address.contains('/') {
+            return self.paste_image_key(None);
+        }
+        let item = cx.read_from_clipboard();
+        if item.as_ref().is_some_and(|item| self.send_image(item, cx)) {
             return;
         }
-        let text = if cfg!(windows) { cx.read_from_clipboard().and_then(|c| c.text()) } else { None };
-        let bytes = paste_image_fallback(&mut self.grid.borrow_mut().vt, text.as_deref());
+        let text = if cfg!(windows) { item.and_then(|c| c.text()) } else { None };
+        self.paste_image_key(text.as_deref());
+    }
+
+    fn paste_image_key(&mut self, text: Option<&str>) {
+        let bytes = paste_image_fallback(&mut self.grid.borrow_mut().vt, text);
         if let Some(bytes) = bytes {
             self.send(&bytes);
         }
@@ -998,11 +1025,21 @@ impl TerminalView {
     /// An agent on another machine reads that machine's clipboard, so this
     /// one's image goes there as a file, and its path is pasted. A local
     /// program reads the clipboard itself: nothing to do.
-    fn send_image(&self, cx: &mut Context<Self>) -> bool {
-        if !self.address.contains('/') {
+    fn send_image(&self, item: &ClipboardItem, cx: &mut Context<Self>) -> bool {
+        if !self.ubuntu_guest && !self.address.contains('/') {
             return false;
         }
-        let Some(path) = cx.read_from_clipboard().and_then(|item| image_file(&item)) else { return false };
+        if self.ubuntu_guest && let Some(paths) = copied_files(item) && paths.iter().all(|p| is_image_path(p)) {
+            self.put_there(paths, false, cx);
+            return true;
+        }
+        if !item.entries().iter().any(|e| matches!(e, ClipboardEntry::Image(_))) {
+            return false;
+        }
+        let Some(path) = image_file(item) else {
+            cx.emit(TerminalEvent::Notice { title: "无法粘贴图片".into(), body: "无法读取剪贴板中的图片。".into() });
+            return true;
+        };
         self.put_there(vec![path], true, cx);
         true
     }
@@ -1799,6 +1836,12 @@ fn refusal_notice(refused: &[(String, String)]) -> Option<(String, String)> {
     }
 }
 
+fn is_image_path(path: &std::path::Path) -> bool {
+    let ext = path.extension().and_then(|ext| ext.to_str()).unwrap_or_default();
+    ["png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff", "heic", "heif", "avif", "svg"]
+        .iter().any(|known| ext.eq_ignore_ascii_case(known))
+}
+
 fn image_file(item: &ClipboardItem) -> Option<std::path::PathBuf> {
     let image = item.entries().iter().find_map(|e| match e {
         ClipboardEntry::Image(i) => Some(i),
@@ -1814,7 +1857,15 @@ fn image_file(item: &ClipboardItem) -> Option<std::path::PathBuf> {
     };
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
     let path = std::env::temp_dir().join(format!("herdr-paste-{stamp}.{ext}"));
-    std::fs::write(&path, bytes).ok()?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(&path).ok()?;
+    if std::io::Write::write_all(&mut file, &bytes).is_err() {
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
     Some(path)
 }
 

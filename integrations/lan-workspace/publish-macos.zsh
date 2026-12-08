@@ -78,6 +78,7 @@ fi
 [[ "$(cat "$inputs/version")" == "$version" && -x "$inputs/herdr-app" ]]
 [[ -x "$inputs/runtime/keychain" && -s "$inputs/runtime/keychain-source.sha256" ]]
 [[ -x "$inputs/runtime/ubuntu/lima/bin/limactl" && -x "$inputs/runtime/ubuntu/node-runtime/bin/node" \
+   && -f "$inputs/runtime/ubuntu/agent-usage.mjs" && -f "$inputs/runtime/ubuntu/claude-usage.py"
    && -f "$inputs/runtime/ubuntu/vm.mjs" && -f "$inputs/runtime/ubuntu/identity.mjs" && -f "$inputs/runtime/ubuntu/disk.mjs" && -f "$inputs/runtime/ubuntu/image-cache.mjs" && -f "$inputs/runtime/ubuntu/image-update.mjs" && -f "$inputs/runtime/ubuntu/images.json"
    && -f "$inputs/runtime/ubuntu/live-share.mjs" && -f "$inputs/runtime/ubuntu/project-sftp.sb" && -f "$inputs/runtime/ubuntu/sshfs.deb"
    && -f "$inputs/runtime/ubuntu/account-store.mjs" && -f "$inputs/runtime/ubuntu/managed-network.mjs" && -f "$inputs/runtime/ubuntu/kernels.json"

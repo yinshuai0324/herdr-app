@@ -71,7 +71,7 @@ export default class Ubuntu extends View {
     return v_flex().w_full().p(20).gap(16).text_color(t.foreground).text_size(13)
       .child(div().font_semibold().text_size(17).child("新建工作区"))
       .when(!this.busy, el => el.child(v_flex().gap(8)
-        .child(workspaceOption("shell", "terminal", "本地终端", "在本地虚拟环境的主目录中打开", () => this.shell()))
+        .child(workspaceOption("shell", "terminal", "本地终端", "在虚拟环境的主目录中打开", () => this.shell()))
         .child(workspaceOption("project", "folder", "选择项目文件夹", "将 Mac 文件夹挂载到虚拟环境中", (_e, cx) => this.project(cx)))))
       .when(this.busy, el => el.child(div().text_color(t.muted).child(this.message)))
       .when(Boolean(this.error), el => el.child(div().text_color(t.blocked).child(this.error)))

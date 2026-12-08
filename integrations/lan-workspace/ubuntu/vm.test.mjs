@@ -2,7 +2,7 @@ import { loginName } from './identity.mjs'
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import test from 'node:test'
-import { boundedSetup, imageFor, mountsFor, projectFor, proxyStatus, template, waitForFirewallInstall } from './vm.mjs'
+import { boundedSetup, imageFor, mountsFor, projectFor, proxyStatus, splitDirectory, template, waitForFirewallInstall } from './vm.mjs'
 
 test('status reports verified egress only while the Ubuntu firewall lease is live', () => {
   const snapshot = (ip, seconds) => ip + '\n' + JSON.stringify({ nftables: [{ set: {
@@ -12,6 +12,8 @@ test('status reports verified egress only while the Ubuntu firewall lease is liv
   assert.deepEqual(proxyStatus(snapshot('2001:db8::1', 13)), { connected: true, ip: '2001:db8::1' })
   assert.deepEqual(proxyStatus(snapshot('192.0.2.5', 0)), { connected: false, ip: '192.0.2.5' })
   assert.deepEqual(proxyStatus(snapshot('192.0.2.5', null)), { connected: false, ip: '192.0.2.5' })
+  const error = '服务端配置需启用 DNS 并监听 127.0.0.1:1053。'
+  assert.deepEqual(proxyStatus(snapshot('192.0.2.5', 0) + '\x1e' + error), { connected: false, ip: '192.0.2.5', error })
   assert.deepEqual(proxyStatus(snapshot('', 10)), { connected: false, ip: null })
   assert.throws(() => proxyStatus('192.0.2.5\n{"nftables":[]}'))
   assert.throws(() => proxyStatus(snapshot('invalid', 15)))
@@ -99,9 +101,39 @@ test('adding a parent keeps existing workspace paths and a sibling gets its own 
   assert.equal(projectFor(parent + '-other', roots).mount.location, parent + '-other')
 })
 
+test('terminal splits follow the live subdirectory in either direction, including nested shares', () => {
+  const project = '/dev/我的 项目'
+  const roots = ['/dev', project]
+  const guest = projectFor(project, roots).cwd
+  const child = "/src/a'b"
+  assert.equal(splitDirectory(roots, 'guest', guest + child, 'host').cwd, project + child)
+  assert.equal(splitDirectory(roots, 'host', project + child, 'guest').cwd, guest + child)
+  assert.equal(splitDirectory(roots, 'guest', guest + child, 'guest').cwd, guest + child)
+  assert.equal(splitDirectory(roots, 'guest', '/etc', 'guest').cwd, '/etc')
+  assert.equal(splitDirectory(roots, 'guest', guest + '-other', 'host').cwd, '')
+  assert.equal(splitDirectory(roots, 'host', '/developer', 'guest').cwd, '')
+})
+
 test('Ubuntu logins use unprivileged Linux account names', () => {
   assert.equal(loginName('alex_2'), 'alex_2')
   for (const invalid of [undefined, '', ' alex ', 'alex\n', 'root', '小点', '-ali', 'A', 'a'.repeat(33), 'a b', 'a@b', 'a\nb', '$(id)', '`id`', '\\u']) {
     assert.throws(() => loginName(invalid), /Ubuntu 用户名/)
   }
+})
+
+test('quota badges show remaining 5-hour and 7-day limits and omit unreported windows', async () => {
+  const { usageBadge } = await import('./agent-usage.mjs')
+  const now = 1780000000
+  const snapshot = { observed: now, windows: {
+    week: { percent: 0, resetsAt: now + 10 }, fiveHour: { percent: 17.5, resetsAt: now + 20 },
+  } }
+  const both = usageBadge('Claude', '虚拟环境', snapshot, now)
+  assert.equal(both.provider, 'claude')
+  assert.equal(both.label, '5 小时剩余 82.5% 7 天剩余 100%')
+  assert.equal(usageBadge('Codex', '本机', snapshot, now + 10).label, '5 小时剩余 82.5%')
+  const weekly = { observed: now, windows: { week: { percent: 100, resetsAt: now + 20 } } }
+  assert.equal(usageBadge('Codex', '本机', weekly, now).label, '7 天剩余 0%')
+  assert.equal(usageBadge('Claude', '虚拟环境', null, now), null)
+  assert.equal(usageBadge('Codex', '本机', snapshot, now + 20), null)
+  assert.equal(usageBadge('Claude', '虚拟环境', { observed: now, windows: { week: {} } }, now), null)
 })

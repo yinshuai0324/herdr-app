@@ -25,7 +25,7 @@ guest=$arch
 [[ "$arch" != arm64 ]] || guest=aarch64
 /usr/bin/tar -xzf "$archive" -C "$out/lima" ./bin/limactl ./share/lima/templates \
   "./share/lima/lima-guestagent.Linux-$guest.gz" ./share/doc/lima/LICENSE
-/usr/bin/install -m 600 "$src/vm.mjs" "$src/identity.mjs" "$src/disk.mjs" "$src/image-cache.mjs" "$src/image-update.mjs" "$src/account-store.mjs" "$src/live-share.mjs" "$src/project-sftp.sb" "$src/managed-network.mjs" "$src/kernels.json" "$out/"
+/usr/bin/install -m 600 "$src/vm.mjs" "$src/agent-usage.mjs" "$src/identity.mjs" "$src/disk.mjs" "$src/image-cache.mjs" "$src/image-update.mjs" "$src/account-store.mjs" "$src/live-share.mjs" "$src/project-sftp.sb" "$src/managed-network.mjs" "$src/kernels.json" "$out/"
 /usr/bin/install -m 600 "${DUODIAN_UBUNTU_IMAGES:-$src/images.json}" "$out/images.json"
 
 
@@ -66,7 +66,7 @@ if [[ ! -f "$kernel" || "$(/usr/bin/shasum -a 256 "$kernel" | cut -d' ' -f1)" !=
   mv -- "$part" "$kernel"
 fi
 /usr/bin/install -m 600 "$kernel" "$out/mihomo-linux.gz"
-/usr/bin/install -m 600 "$src/mihomo-guest.py" "$src/claude-environment.py" "$src/mihomo-LICENSE" "$out/"
+/usr/bin/install -m 600 "$src/mihomo-guest.py" "$src/claude-environment.py" "$src/claude-usage.py" "$src/mihomo-LICENSE" "$out/"
 print -r -- "Mihomo $mihomo_version · https://github.com/MetaCubeX/mihomo/tree/$mihomo_version" > "$out/mihomo-source.txt"
 
 # Stock Noble ships libfuse3 and GLib. Stage the small SSHFS client and its

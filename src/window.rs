@@ -958,18 +958,48 @@ impl AppWindow {
         }
         if crate::lan_workspace::ubuntu_available() {
             mods::set_shared("duodian.ubuntu".into(), json!(true));
-            if let Some(user) = cx.try_global::<crate::company_account::SignedInUser>() {
-                let assigned = user.expected_ip;
-                w.proxy_status = Some(json!({ "connected": false, "label": "正在检测代理…" }));
+            use crate::company_account::{ProxyReconnect, SignedInUser};
+            if cx.has_global::<SignedInUser>() {
+                if !cx.has_global::<ProxyReconnect>() { cx.set_global(ProxyReconnect::default()); }
+                cx.observe_global::<ProxyReconnect>(|this, cx| {
+                    let state = cx.global::<ProxyReconnect>();
+                    let user = cx.global::<SignedInUser>();
+                    this.proxy_status = Some(if state.running {
+                        json!({ "connected": false, "reconnecting": true, "label": "正在重连代理…" })
+                    } else if let Some(error) = &state.error {
+                        json!({ "connected": false, "label": "代理重连失败", "error": error })
+                    } else if state.revision == 0 {
+                        json!({ "connected": false, "label": "正在检测代理…" })
+                    } else if let Some(ip) = user.expected_ip {
+                        json!({ "connected": true, "label": format!("虚拟环境当前 IP：{ip}") })
+                    } else {
+                        json!({ "connected": false, "label": "未分配代理 IP" })
+                    });
+                    cx.notify();
+                }).detach();
+                w.proxy_status = Some(if cx.global::<ProxyReconnect>().running {
+                    json!({ "connected": false, "reconnecting": true, "label": "正在重连代理…" })
+                } else {
+                    json!({ "connected": false, "label": "正在检测代理…" })
+                });
                 cx.spawn(async move |this, cx| {
                     loop {
-                        let status = cx.background_executor().spawn(async move { crate::lan_workspace::ubuntu_proxy_status(assigned) }).await;
-                        if this.update(cx, |this, cx| {
-                            if this.proxy_status.as_ref() != Some(&status) {
-                                this.proxy_status = Some(status);
-                                cx.notify();
-                            }
-                        }).is_err() { break }
+                        let (revision, busy, assigned) = cx.update(|cx| {
+                            let state = cx.global::<ProxyReconnect>();
+                            (state.revision, state.running, cx.global::<SignedInUser>().expected_ip)
+                        });
+                        if !busy {
+                            let mut status = cx.background_executor().spawn(async move { crate::lan_workspace::ubuntu_proxy_status(assigned) }).await;
+                            if this.update(cx, |this, cx| {
+                                let state = cx.global::<ProxyReconnect>();
+                                if state.revision != revision { return }
+                                if let Some(error) = &state.error { status["error"] = json!(error); }
+                                if this.proxy_status.as_ref() != Some(&status) {
+                                    this.proxy_status = Some(status);
+                                    cx.notify();
+                                }
+                            }).is_err() { break }
+                        }
                         cx.background_executor().timer(std::time::Duration::from_secs(5)).await;
                     }
                 }).detach();
@@ -2210,7 +2240,7 @@ impl AppWindow {
         let mut panes = Vec::new();
         for pr in &m.spaces {
             for (ci, ctx) in pr.tabs.iter().enumerate() {
-                let mixed = pr.is_remote() && ctx.root.terminals().iter().any(|pane| pane.local_terminal);
+                let mixed = pr.has_split_locations() && ctx.root.terminals().iter().any(|pane| pane.local_terminal);
                 for p in ctx.root.panes() {
                     let focused = m.active.as_deref() == Some(pr.id.as_str()) && focused_pane.as_deref() == Some(p.id.as_str());
                     let zoomed = ctx.zoomed.as_deref() == Some(p.id.as_str());
@@ -2567,6 +2597,7 @@ impl AppWindow {
         let to_program = record.and_then(|r| r.pointer("/labels/herdr.right-click")).and_then(Value::as_str) == Some("program");
         view.update(cx, |v, _| {
             v.cwd = cwd;
+            v.ubuntu_guest = self.model.is_ubuntu_guest_terminal(addr);
             v.link_handlers = self.link_handlers.clone();
             v.right_click_to_program = to_program;
         });
@@ -2721,7 +2752,7 @@ impl AppWindow {
             if machine.is_none() && self.model.space(space).is_none()
                 && archived.get_or_insert_with(crate::lan_workspace::archived_space_ids).contains(space) { continue; }
             if record["labels"]["herdr.local-split"] == "1"
-                && !self.model.space(space).is_some_and(|s| s.is_remote() && tab.is_some_and(|id| s.tab(id).is_some()))
+                && !self.model.space(space).is_some_and(|s| s.has_split_locations() && tab.is_some_and(|id| s.tab(id).is_some()))
             { continue; }
             orphans.entry(key.to_owned()).or_default().push((
                 addr.clone(), crate::mirror::qualify(space, machine), tab.map(|t| crate::mirror::qualify(t, machine)),
@@ -2781,7 +2812,7 @@ impl AppWindow {
 
     fn adopt(&mut self, verified: Vec<Adoption>) {
         let local_splits: Vec<_> = verified.iter()
-            .filter(|(addr, space, _)| self.model.space(space).is_some_and(|s| s.is_remote())
+            .filter(|(addr, space, _)| self.model.space(space).is_some_and(|s| s.has_split_locations())
                 && self.live.get(addr).is_some_and(|record| record["labels"]["herdr.local-split"] == "1"))
             .map(|(addr, _, _)| addr.clone()).collect();
         adopt_layouts(&mut self.model, verified, |addr| {
@@ -3088,11 +3119,11 @@ impl AppWindow {
         let target = pane.or_else(|| self.model.focused_pane()).ok_or("no pane to split")?;
         let (Some(p), Some(c)) = (self.model.space_of(&target), self.model.tab_of(&target)) else { return Err(format!("no pane {target:?}")) };
         let (space, ctx) = (p.id.clone(), c.id.clone());
-        if location == SplitLocation::Remote && !p.is_remote() {
+        if location == SplitLocation::Remote && !p.has_split_locations() {
             return Err("当前工作区没有远程主机。".into());
         }
         let target_is_local = c.root.find(&target).is_some_and(|pane| pane.local_terminal);
-        let local_pane = p.is_remote() && (location == SplitLocation::Local ||
+        let local_pane = p.has_split_locations() && (location == SplitLocation::Local ||
             location == SplitLocation::Inherit && target_is_local);
         let target_addr = self.model.address_of(&target);
         let owning_machine = p.machine.clone();
@@ -3102,10 +3133,20 @@ impl AppWindow {
         let fallback = if local_pane && owning_machine.is_some() { home() } else { p.folder.clone() };
         let follow = folder.is_none();
         let same_location = target_is_local == local_pane;
-        let inherited = target_addr.as_ref().filter(|_| same_location).and_then(|a| self.cwds.get(a));
-        let cwd = folder.or_else(|| inherited.cloned()).unwrap_or(fallback);
-        let (argv, cwd, follow) = if !local_pane && let Some(project) = p.ubuntu_folder() {
-            (Some(crate::lan_workspace::ubuntu_terminal(project, argv, None)?), p.folder.clone(), false)
+        let pane_cwd = target_addr.as_ref().and_then(|addr| self.cwds.get(addr));
+        // Core polls the foreground cwd. Read it again for a Mac pane when the
+        // user has just typed cd and immediately pressed the split shortcut.
+        let host_cwd = target_addr.as_ref().filter(|_| target_is_local && p.ubuntu_folder().is_some())
+            .and_then(|addr| self.live.get(addr))
+            .and_then(|r| r.pointer("/foreground/pid").and_then(Value::as_u64).or_else(|| r["pid"].as_u64()))
+            .and_then(crate::process_cwd::read).map(|path| path.to_string_lossy().into_owned());
+        let source_cwd = host_cwd.as_ref().or(pane_cwd);
+        let cwd = folder.or_else(|| source_cwd.filter(|_| same_location).cloned()).unwrap_or(fallback);
+        let (argv, cwd, follow) = if let Some(project) = p.ubuntu_folder() && !(local_pane && target_is_local) {
+            let source = if target_is_local { source_cwd.unwrap_or(&p.folder).as_str() }
+                else { target_addr.as_deref().unwrap_or("") };
+            let launcher = crate::lan_workspace::ubuntu_split(project, target_is_local, source, local_pane, argv)?;
+            (Some(launcher), if local_pane { home() } else { p.folder.clone() }, false)
         } else {
             (argv, cwd, follow)
         };
@@ -3718,15 +3759,18 @@ impl AppWindow {
                 }
                 if person && location == SplitLocation::Inherit
                     && let Some(target) = pane.clone().or_else(|| self.model.focused_pane())
-                    && let Some(space) = self.model.space_of(&target).filter(|space| space.is_remote())
+                    && let Some(space) = self.model.space_of(&target).filter(|space| space.has_split_locations())
                     && self.view_mod("split-location").is_some()
                 {
                     let host = space.machine.clone();
+                    let ubuntu = space.ubuntu_folder().is_some();
+                    let source_local = self.model.tab_of(&target).and_then(|tab| tab.root.find(&target)).is_some_and(|p| p.local_terminal);
                     if !self.overlays.iter().any(|overlay| overlay.id == "split-location") {
                         let mut args = a.clone();
                         args["pane"] = json!(target);
                         self.open_overlay("split-location".into(), json!({
-                            "mod": "split-location", "kind": "dialog", "width": 340, "props": { "host": host, "args": args }
+                            "mod": "split-location", "kind": "dialog", "width": 340,
+                            "props": { "host": host, "ubuntu": ubuntu, "sourceLocal": source_local, "args": args }
                         }), window, cx);
                     }
                     self.reply = Some(json!({ "asked": "location" }));
@@ -4227,6 +4271,30 @@ impl AppWindow {
                     _ => 0,
                 });
                 self.write_person(|p| p.zoom = zoom, window, cx);
+            }
+            "app.reconnect_proxy" => {
+                use crate::company_account::{ProxyReconnect, SignedInUser};
+                let Some(user) = cx.try_global::<SignedInUser>() else { return self.fail("请先登录公司账号。") };
+                let owner = user.username.clone();
+                let mut assigned = user.expected_ip;
+                if cx.try_global::<ProxyReconnect>().is_none_or(|s| s.running) { return }
+                let state = cx.global_mut::<ProxyReconnect>();
+                state.running = true;
+                state.revision += 1;
+                state.error = None;
+                cx.spawn(async move |_, cx| {
+                    let (assigned, result) = cx.background_executor().spawn(async move {
+                        let result = crate::company_account::reconnect_proxy(&owner, &mut assigned);
+                        (assigned, result)
+                    }).await;
+                    cx.update(|cx| {
+                        cx.global_mut::<SignedInUser>().expected_ip = assigned;
+                        let state = cx.global_mut::<ProxyReconnect>();
+                        state.running = false;
+                        state.revision += 1;
+                        state.error = result.err();
+                    });
+                }).detach();
             }
             "app.logout" => {
                 if !cfg!(target_os = "macos") { return self.fail("公司账号登录仅支持 macOS。") }
@@ -8577,6 +8645,8 @@ export default class TestSettings extends Settings {
             this.model.add_space("ssh/sp", "", "/remote", crate::model::Tab::new("ssh/tab", "", "ssh/pane", "ssh/t1"));
             this.model.space_mut("ssh/sp").unwrap().machine = Some("ssh".into());
             this.model.add_space("here", "", "/tmp", crate::model::Tab::new("local-tab", "", "local-pane", "t2"));
+            this.model.add_space("vm", "", "/project", crate::model::Tab::new("vm-tab", "", "vm-pane", "t3"));
+            this.model.space_mut("vm").unwrap().rest.insert("ubuntuFolder".into(), json!("/project"));
             this.documents.entry(String::new()).or_default().available = true;
             this.documents.entry("ssh".into()).or_default().available = true;
 
@@ -8591,6 +8661,13 @@ export default class TestSettings extends Settings {
                 assert_eq!(this.run_as("pane.split", args.clone(), true, window, cx), json!({"asked":"location"}));
                 assert_eq!(this.run_as("pane.split", args, true, window, cx), json!({"asked":"location"}));
                 assert_eq!(this.overlays.iter().filter(|o| o.id == "split-location").count(), 1);
+                this.close_overlay("split-location", window, cx);
+            }
+            for direction in ["right", "down"] {
+                let pane = "vm-pane";
+                let result = this.run_as("pane.split", json!({"direction":direction,"pane":pane}), true, window, cx);
+                assert_eq!(result, json!({"asked":"location"}));
+                assert_eq!(this.model.tab("vm-tab").unwrap().root.panes().len(), 1);
                 this.close_overlay("split-location", window, cx);
             }
             let invalid = this.run_as("pane.split", json!({"direction":"right", "location": true}), false, window, cx);

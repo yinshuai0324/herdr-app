@@ -1,6 +1,6 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { panes, props, run, theme, home } from "herdr";
+import { panes, spaces, props, run, theme, home } from "herdr";
 
 function icon(p, size, color) {
   if (!p?.icon) return null;
@@ -75,7 +75,7 @@ export default class Pane extends View {
       .on_click(() => run("pane.focus", { pane }))
       .when(Boolean(pic), (el) => el.child(div().flex_none().opacity(p.focused || background ? 1 : 0.6).child(pic)))
       .child(div().flex_none().truncate().max_w(260).font_medium().text_color(p.focused ? t.foreground : t.muted).child(name))
-      .when(Boolean(p.location), el => el.child(div().flex_none().text_size(11).text_color(t.muted).child(p.location === "local" ? "本机" : "远程")))
+      .when(Boolean(p.location), el => el.child(div().flex_none().text_size(11).text_color(t.muted).child(p.location === "local" ? "本机" : spaces().some(s => s.active && s.ubuntu) ? "虚拟机" : "远程")))
       .when(p.zoomed, el => el.child(h_flex().id(`ph-zoomed-${pane}`).flex_none().h(20).px(7).gap(5).items_center().rounded(6)
         .bg(t.accent + "24").text_size(11).font_medium().text_color(t.accent).cursor_pointer()
         .hover(s => s.bg(t.accent + "38")).tooltip("显示全部窗格")

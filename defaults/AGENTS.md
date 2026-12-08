@@ -189,9 +189,7 @@ the terminal surface, with Files and Changes beside the panes when open.
 `sheet-side` groups spaces by machine and shows agents and their helpers.
 `sheet-tabs` shows tabs, opens the new-tab menu and remembers the Files or
 Changes panel per space. The welcome sets which panels are available in
-shared `"workspace.panels"`. `sheet-pane` draws pane headers. The status row shows the virtual environment’s proxy state and exit IP; the agent count sits in the Agents heading (with how many need
-you when agents are grouped by space), and pane headers
-show their folder's git branch.
+shared `"workspace.panels"`. `sheet-pane` draws pane headers. The status row shows the virtual environment’s proxy state and exit IP. It counts agents by the host running each terminal, including Mac splits in Ubuntu workspaces. The Agents heading also shows how many need you when grouped by space. Pane headers show their folder's git branch.
 
 Under Settings > Look, Pane gaps sets the space between split panes
 (off, 4, 8 or 12), and Sidebar button chooses whether the button folds
@@ -805,7 +803,10 @@ The main ones:
 - Panes: `pane.split {direction: "right" | "down", pane?, argv? | mod?, props?, location?}`
   creates a terminal or a mod pane. Interactive terminal splits in remote workspaces
   ask where to run. Scripts can pass `location: "local"` or `"remote"` for terminal
-  splits. A local terminal starts in the local home for SSH hosts. On a shared remote layout, the
+  splits. In Ubuntu workspaces the same picker opens a Mac host or VM pane.
+  Splits follow the source pane's current directory, translating shared paths
+  across systems and using the destination home for an unshared path.
+  A local terminal starts in the local home for SSH hosts. On a shared remote layout, the
   local pane belongs to this client. `pane.close {pane?}`,
   `pane.zoom {pane?}`, `pane.focus {pane | terminal}`, `pane.go {direction}`,
   `pane.swap {pane?, direction | target}`, `pane.rename {pane?, name}` ("": unnamed
@@ -845,7 +846,7 @@ The main ones:
   Cmd+A on macOS, no default on Linux/Windows), `terminal.copy`, `terminal.paste` (copied
   files, such as Finder's or a clipboard manager's image, as if dropped; an image
   alone as `terminal.paste_image` pastes it), `terminal.paste_image` (Ctrl+V: an
-  image, into a terminal on another machine: copied there, its path pasted; on
+  image, into a remote terminal or a local Ubuntu guest pane: copied there, its path pasted; on
   Windows, clipboard text is pasted; otherwise Ctrl+V goes to the program, which
   reads the clipboard itself). TIFF and BMP clipboard
   images are converted to PNG before sending,
@@ -1521,6 +1522,6 @@ including a small herdr-core skill you can install with the user's permission.
   rewrites them). Don't touch other mods unless the request
   needs it.
 
-## 本地虚拟环境（多点终端 macOS）
+## 虚拟环境（多点终端 macOS）
 
-使用邮箱登录。各邮箱的虚拟机磁盘独立。可在「设置 → 虚拟机」查看当前磁盘容量并扩容。确认后会重启该虚拟机，终端中运行的任务会中断。「更新镜像」会下载并校验基础镜像。确认重建后，客户端迁回当前账号的 Ubuntu 主目录、恢复 Mac 项目挂载并重新应用账号配置。Ubuntu 用户名取邮箱前缀，主机名为 `duodian`。旧登录会话通过服务端验证后可继续使用原有系统账号和工作区。每个账号首次登录时从缓存的基础镜像创建独立虚拟机。退出会停止该虚拟机，再次登录同一账号可恢复自己的磁盘、项目挂载和工作区。用 `whoami` 和 `hostname` 可验证。虚拟环境终端通过 `CLAUDE_CODE_OAUTH_TOKEN` 使用分配给账号的 Claude 凭据。每次登录重新注入，工作区打开期间每分钟检查变更，新开的终端读取最新值。启动时先准备 Ubuntu 镜像和 Mihomo 内核，再登录多点终端。镜像下载进度条按实际下载量前进，环境检查和校验阶段显示循环动画。环境检查、公司登录和代理配置都在工作区主窗口内完成。配置代理时显示当前操作和已用时间。等待其他配置操作超过 20 秒，或本次代理准备超过 2 分钟，会提示重试。工作区准备页、右上角头像旁、头像菜单和 Windows98 布局统一显示公司账号的真实姓名（`user.realName`）。姓名为空时隐藏姓名文字，头像和操作仍可使用。点击头像可切换本账号在此 Mac 上的头像，或选择「退出登录」并在窗口内确认。macOS 应用菜单和 `app.logout` 也可退出登录。首次登录、账号令牌或服务端配置版本变化时，客户端会在 Ubuntu 内应用登录服务下发的代理配置，确认整机防火墙生效后打开工作区。Ubuntu 仅在 HTTPS 检测到的公网出口 IP 与所选代理记录的 host 完全匹配后联网，离线时仍可使用终端和项目文件。底部状态栏显示虚拟机代理状态。已连接时显示经验证的出口 IP，离线时显示账号分配的 IP。新建虚拟环境终端的默认名称为「多点终端」。侧栏「本地虚拟环境」的加号用于选择 Mac 项目文件夹。运行中选择文件夹即可挂载，其他终端可继续工作。再次打开项目会复用或恢复其挂载。已挂载项目可用 `space.new` 指定 `machine: "vm:ubuntu"` 和本机绝对路径 `folder`，省略目录打开 Ubuntu 主目录。
+使用邮箱登录。各邮箱的虚拟机磁盘独立。可在「设置 → 虚拟机」查看当前磁盘容量并扩容。确认后会重启该虚拟机，终端中运行的任务会中断。「更新镜像」会下载并校验基础镜像。确认重建后，客户端迁回当前账号的 Ubuntu 主目录、恢复 Mac 项目挂载并重新应用账号配置。Ubuntu 用户名取邮箱前缀，主机名为 `duodian`。旧登录会话通过服务端验证后可继续使用原有系统账号和工作区。每个账号首次登录时从缓存的基础镜像创建独立虚拟机。退出会停止该虚拟机，再次登录同一账号可恢复自己的磁盘、项目挂载和工作区。用 `whoami` 和 `hostname` 可验证。虚拟环境终端通过 `CLAUDE_CODE_OAUTH_TOKEN` 使用分配给账号的 Claude 凭据。每次登录重新注入，工作区打开期间每分钟检查变更，新开的终端读取最新值。启动时先准备 Ubuntu 镜像和 Mihomo 内核，再登录多点终端。镜像下载进度条按实际下载量前进，环境检查和校验阶段显示循环动画。环境检查、公司登录和代理配置都在工作区主窗口内完成。配置代理时显示当前操作和已用时间。等待其他配置操作超过 20 秒，或本次代理准备超过 2 分钟，会提示重试。工作区准备页、右上角头像旁、头像菜单和 Windows98 布局统一显示公司账号的真实姓名（`user.realName`）。姓名为空时隐藏姓名文字，头像和操作仍可使用。点击头像可切换本账号在此 Mac 上的头像，或选择「退出登录」并在窗口内确认。macOS 应用菜单和 `app.logout` 也可退出登录。首次登录、账号令牌或服务端配置版本变化时，客户端会在 Ubuntu 内应用登录服务下发的代理配置，确认整机防火墙生效后打开工作区。Ubuntu 仅在 HTTPS 检测到的公网出口 IP 与所选代理记录的 host 完全匹配后联网，离线时仍可使用终端和项目文件。「设置 → 虚拟机 → 重连代理」或 `app.reconnect_proxy` 会先切断虚拟机外网，由 Mac 拉取最新配置并重新启动 Mihomo，出口 IP 验证通过后恢复联网。底部状态栏显示虚拟机代理状态、虚拟环境中 Claude Code 最近上报的订阅额度，以及本机 Codex 的账号额度。底栏右侧按 5 小时、7 天在产品图标旁显示已上报窗口的剩余比例，悬停可查看来源和更新时间。已连接时显示经验证的出口 IP，离线时显示账号分配的 IP。新建虚拟环境终端的默认名称为「多点终端」。侧栏「虚拟环境」的加号用于选择 Mac 项目文件夹。运行中选择文件夹即可挂载，其他终端可继续工作。再次打开项目会复用或恢复其挂载。已挂载项目可用 `space.new` 指定 `machine: "vm:ubuntu"` 和本机绝对路径 `folder`，省略目录打开 Ubuntu 主目录。

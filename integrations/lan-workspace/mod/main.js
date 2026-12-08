@@ -13,7 +13,7 @@ export default class WorkspaceHostPicker extends View {
 
   targets() {
     return [
-      ...(shared("duodian.ubuntu") ? [{ machine: "vm:ubuntu", title: "本地虚拟环境" }] : []),
+      ...(shared("duodian.ubuntu") ? [{ machine: "vm:ubuntu", title: "虚拟环境" }] : []),
       { machine: "", title: "本机" },
       ...machines().filter(machine => machine.name && machine.layout === "ready")
         .map(machine => ({ machine: machine.name, title: machine.name })),

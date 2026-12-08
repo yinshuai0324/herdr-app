@@ -80,15 +80,33 @@ pub fn ubuntu_available() -> bool {
         .is_some_and(|file| Path::new(&file).is_absolute() && Path::new(&file).is_file())
 }
 
+#[derive(Deserialize)]
+struct ProxyGate { connected: bool, ip: Option<std::net::IpAddr>, error: Option<String> }
+
+fn read_proxy_gate() -> Option<ProxyGate> {
+    run_ubuntu_setup("proxy-status", &[], None, None).ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+}
+
+pub(crate) fn wait_for_proxy(assigned: std::net::IpAddr) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        if let Some(gate) = read_proxy_gate() {
+            if gate.connected && gate.ip == Some(assigned) { return Ok(()) }
+            if let Some(error) = gate.error { return Err(error) }
+        }
+        if std::time::Instant::now() >= deadline { break }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    Err(format!("未能验证代理出口 IP {assigned}，虚拟机已断网。"))
+}
+
 pub(crate) fn ubuntu_proxy_status(assigned: Option<std::net::IpAddr>) -> Value {
-    #[derive(Deserialize)]
-    struct Gate { connected: bool, ip: Option<std::net::IpAddr> }
-    let gate = run_ubuntu_setup("proxy-status", &[], None, None).ok()
-        .and_then(|bytes| serde_json::from_slice::<Gate>(&bytes).ok());
+    let gate = read_proxy_gate();
     let status = match gate {
         Some(gate) if gate.ip != assigned => "代理配置不一致",
-        Some(Gate { connected: true, ip: Some(ip) }) =>
-            return json!({ "connected": true, "label": format!("网络代理已连接：{ip}") }),
+        Some(ProxyGate { connected: true, ip: Some(ip), .. }) =>
+            return json!({ "connected": true, "label": format!("虚拟环境当前 IP：{ip}") }),
         Some(_) if assigned.is_none() => "未分配代理 IP",
         Some(_) => "代理离线",
         None => "代理状态未知",
@@ -133,6 +151,11 @@ fn proxy_operation(code: &str) -> Option<&'static str> {
 
 pub(crate) fn configure_proxy(account: &[u8], progress: std::sync::mpsc::Sender<&'static str>) -> Result<(), String> {
     run_ubuntu_setup("account-proxy", &[], Some(account), Some(progress)).map(drop)
+}
+
+pub(crate) fn ubuntu_put_image(path: &Path) -> Result<String, String> {
+    let raw = run_ubuntu_setup("paste-image", &[path.to_str().ok_or("无法读取图片路径。")?], None, None)?;
+    serde_json::from_slice(&raw).map_err(|_| "未收到虚拟机内的图片路径。".into())
 }
 
 fn run_ubuntu_setup(action: &str, args: &[&str], private_input: Option<&[u8]>,
@@ -189,15 +212,31 @@ pub fn ubuntu_ready() -> bool {
         .is_some_and(|state| state["ready"] == true)
 }
 
-pub fn ubuntu_terminal(folder: &str, argv: Option<Vec<String>>, task: Option<&str>) -> Result<Vec<String>, String> {
+fn ubuntu_launcher(action: &str, folder: &str) -> Result<Vec<String>, String> {
     if !ubuntu_ready() { return Err("请先完成 Ubuntu 初始化。".into()) }
     let runtime = Runtime::load()?;
     let script = runtime.ubuntu.ok_or("缺少 Ubuntu 运行组件。")?;
     let profile = crate::mods::app_dir().to_string_lossy().into_owned();
-    let mut launch = vec![runtime.node, script, profile, "shell".into(), folder.into()];
+    Ok(vec![runtime.node, script, profile, action.into(), folder.into()])
+}
+
+pub fn ubuntu_terminal(folder: &str, argv: Option<Vec<String>>, task: Option<&str>) -> Result<Vec<String>, String> {
+    let mut launch = ubuntu_launcher("shell", folder)?;
     if let Some(mut argv) = argv.filter(|v| !v.is_empty()) {
         argv.extend(task.filter(|s| !s.trim().is_empty()).map(str::to_owned));
         launch.extend(crate::remote_shell::launch(argv));
+    }
+    Ok(launch)
+}
+
+/// The VM helper resolves the source shell's live guest cwd, which the Mac core
+/// cannot see in its local SSH process. Keep that lookup off the GUI thread.
+pub fn ubuntu_split(project: &str, source_local: bool, source: &str, target_local: bool, argv: Option<Vec<String>>) -> Result<Vec<String>, String> {
+    let mut launch = ubuntu_launcher("split-shell", project)?;
+    launch.extend([if source_local { "host" } else { "guest" }.into(), source.into(),
+        if target_local { "host" } else { "guest" }.into()]);
+    if let Some(cmd) = argv.filter(|cmd| !cmd.is_empty()) {
+        launch.extend(if target_local { cmd } else { crate::remote_shell::launch(cmd) });
     }
     Ok(launch)
 }

@@ -1517,7 +1517,7 @@ fn settings_vm_shows_current_disk_and_requires_confirmation(cx: &mut TestAppCont
     calls.borrow_mut().shared.insert("duodian.ubuntu".into(), json!(true));
     for (disk_form, status, expected) in [
         (true, "idle", vec!["st-vm-dialog", "虚拟磁盘扩容", "当前容量 20 GiB", "目标总容量", "终端任务会中断", "重启并扩容", "st-vm-cancel"]),
-        (false, "idle", vec!["st-vm-grow", "系统镜像", "st-image-update", "更新镜像"]),
+        (false, "idle", vec!["st-vm-grow", "系统镜像", "st-image-update", "更新镜像", "网络代理", "st-vm-reconnect-proxy", "重连代理"]),
         (false, "available", vec!["新镜像已下载并通过校验", "用户主目录和项目挂载", "st-image-later", "重建并迁移"]),
     ] {
         calls.borrow_mut().image_status = Some(json!({ "status": status }));
@@ -1554,7 +1554,7 @@ fn settings_about_shows_the_product_and_removes_the_privacy_entry(cx: &mut TestA
     let mut p = props();
     p["section"] = json!("about");
     let about = describe(cx, &staged, "frame/settings", true, p.clone(), update.clone(), None).unwrap();
-    for text in ["st-s-about", "多点终端", "版本 0.1.0", "基于 Herdr", "本地虚拟环境", "项目目录"] {
+    for text in ["st-s-about", "多点终端", "版本 0.1.0", "基于 Herdr", "虚拟环境", "项目目录"] {
         assert!(about.contains(text), "missing {text}: {about}");
     }
     assert!(!about.contains("st-s-privacy"), "{about}");
@@ -2119,10 +2119,10 @@ fn managed_vm_sidebar_omits_host_workspaces_in_both_widths(cx: &mut TestAppConte
             );
             values.insert("checking".into(), json!(true));
             let tree = describe_with_values(cx, &staged, entry, values, None).unwrap();
-            for present in ["本地虚拟环境", "machine-vm:ubuntu", "space-guest", "machine-remote", "space-s2"] {
+            for present in ["虚拟环境", "machine-vm:ubuntu", "machine-add-vm:ubuntu", "space-guest", "machine-remote", "space-s2"] {
                 assert!(tree.contains(present), "width={width}, missing {present}: {tree}");
             }
-            for hidden in ["machine-local", "machine-add-local", "machine-new-local", "space-s1"] {
+            for hidden in ["machine-local", "machine-add-local", "machine-new-local", "space-s1", "sheet-new-space", "space-new"] {
                 assert!(!tree.contains(hidden), "width={width}, found {hidden}: {tree}");
             }
         }
@@ -2136,8 +2136,12 @@ fn status_bar_win98_tray_shows_offline_proxy_and_assigned_ip(cx: &mut TestAppCon
     let mut values = fixture(false, json!({"role":"taskbar"}), updates("current", "current"));
     let label = "代理离线 · 分配 IP 2001:db8::2";
     values.get_mut("window").unwrap()["proxyStatus"] = json!({"connected":false,"label":label});
-    let tree = describe_with_values(cx, &staged, "mods/win98", values, None).unwrap();
+    let tree = describe_with_values(cx, &staged, "mods/win98", values, Some(
+        r#"this.role.usage = [{provider:"codex",label:"7 天剩余 20%",title:"本机"}]; cx.notify();"#,
+    )).unwrap();
     assert!(tree.contains(label), "{tree}");
+    assert!(tree.contains("icons/codex.svg") && tree.contains("7 天剩余 20%"), "{tree}");
+    assert!(!tree.contains("usage-claude") && !tree.contains("5 小时剩余"), "{tree}");
 }
 
 #[gpui::test]
@@ -2145,25 +2149,50 @@ fn status_bar_counts_agents_per_host(cx: &mut TestAppContext) {
     cx.update(herdr_shell::init);
     let staged = Staged::new();
     let mut values = fixture(false, props(), updates("current", "current"));
-    values.get_mut("window").unwrap()["proxyStatus"] = json!({"connected":true,"label":"网络代理已连接：192.0.2.5"});
-    values.insert("shared".into(), json!({
-        "lan-workspace.hosts":[{"id":"office","name":"公司开发机"},{"id":"idle","name":"测试机"}]
-    }));
+    values.get_mut("window").unwrap()["proxyStatus"] = json!({"connected":true,"label":"虚拟环境当前 IP：192.0.2.5"});
     values.insert("spaces".into(), json!([
-        {"id":"local","machine":null,"active":false},
-        {"id":"office-one","machine":null,"ubuntu":true,"active":true,"branch":"main"},
-        {"id":"office-two","machine":null,"ubuntu":true,"active":false},
+        {"id":"mac","machine":null,"active":false},
+        {"id":"vm","machine":null,"ubuntu":true,"active":true,"branch":"main"},
         {"id":"ssh","machine":"build","active":false}
     ]));
-    values.insert("agents".into(), json!([
-        {"address":"t1","space":"office-one","status":"working"},
-        {"address":"t2","space":"office-two","status":"blocked"},
-        {"address":"t4","space":"local","status":"blocked"},
-        {"address":"build/t3","space":"ssh","status":"working"}
+    values.insert("panes".into(), json!([
+        {"pane":"guest","terminal":"t1","location":"remote"},
+        {"pane":"host","terminal":"t2","location":"local"},
+        {"pane":"remote","terminal":"build/t3","location":null},
+        {"pane":"local","terminal":"t4","location":null}
     ]));
-    let tree = describe_with_values(cx, &staged, "mods/workspace-status", values, None).unwrap();
-    assert!(!tree.contains("本机"), "local host appears in the status bar: {tree}");
-    for label in ["网络代理已连接：192.0.2.5", "本地虚拟环境 2 个代理", "build 1 个代理", "1 个需要你处理", "main"] {
+    values.insert("agents".into(), json!([
+        {"address":"t1","pane":"guest","space":"vm","status":"working"},
+        {"address":"t2","pane":"host","space":"vm","status":"blocked"},
+        {"address":"build/t3","pane":"remote","space":"ssh","status":"working"}
+    ]));
+    let entry = "mods/workspace-status";
+    let tree = describe_with_values(cx, &staged, entry, values.clone(), None).unwrap();
+    for label in ["虚拟环境当前 IP：192.0.2.5", "本机 1 个代理", "虚拟环境 1 个代理", "build 1 个代理", "1 个需要你处理", "main"] {
         assert!(tree.contains(label), "missing {label}: {tree}");
     }
+    assert!(!tree.contains("status-usage"));
+
+    let tree = describe_with_values(cx, &staged, entry, values.clone(), Some(
+        r#"this.usage = [{provider:"claude",label:"5 小时剩余 10% 7 天剩余 20%",title:"虚拟环境"}, {provider:"codex",label:"7 天剩余 0%",title:"本机"}]; cx.notify();"#,
+    )).unwrap();
+    for expected in ["icons/claude.svg", "5 小时剩余 10% 7 天剩余 20%", "icons/codex.svg", "7 天剩余 0%"] {
+        assert!(tree.contains(expected), "missing {expected}: {tree}");
+    }
+    let usage = tree.find("status-usage").unwrap();
+    assert!(tree.find("mods/workspace-chrome/branch.svg").unwrap() < usage);
+    assert!(usage < tree.find("命令面板").unwrap());
+
+    // The last Mac split closes. A plain guest tab has no per-pane location badge.
+    values.get_mut("agents").unwrap().as_array_mut().unwrap().remove(1);
+    values.insert("panes".into(), json!([{"pane":"guest","terminal":"t1","location":null}]));
+    let tree = describe_with_values(cx, &staged, entry, values.clone(), None).unwrap();
+    assert!(!tree.contains("本机") && !tree.contains("需要你处理"), "{tree}");
+    assert!(tree.contains("虚拟环境 1 个代理"), "{tree}");
+
+    values.get_mut("agents").unwrap().as_array_mut().unwrap().push(
+        json!({"address":"t4","pane":"local","space":"mac","status":"working"})
+    );
+    let tree = describe_with_values(cx, &staged, entry, values, None).unwrap();
+    assert!(tree.contains("本机 1 个代理"), "{tree}");
 }

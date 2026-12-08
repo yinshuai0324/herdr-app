@@ -12,6 +12,15 @@ pub(crate) struct SignedInUser {
 }
 impl gpui::Global for SignedInUser {}
 
+/// Shared by every window. A new revision invalidates in-flight status probes.
+#[derive(Default)]
+pub(crate) struct ProxyReconnect {
+    pub revision: u64,
+    pub running: bool,
+    pub error: Option<String>,
+}
+impl gpui::Global for ProxyReconnect {}
+
 const BASE: &str = "https://public.duodian.cn/ys-account-hub-dkpv37/api/public/client";
 const MAX_YAML: usize = 4 * 1024 * 1024;
 
@@ -344,6 +353,54 @@ pub(crate) fn configuration() -> Result<Option<Network>, Error> {
     let _lock = session_lock()?;
     Client { base: BASE }.configuration(&Keychain)
 }
+fn replace_proxy_while_offline<T>(
+    disconnect: impl Fn() -> Result<(), String>,
+    fetch: impl FnOnce() -> Result<T, String>,
+    activate: impl FnOnce(T) -> Result<(), String>,
+) -> Result<(), String> {
+    disconnect()?;
+    let config = fetch()?;
+    if let Err(error) = activate(config) {
+        // A failed activation may have started the new service or its watchdog.
+        disconnect()?;
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// The Mac can fetch a fresh assignment while the guest is offline.
+pub(crate) fn reconnect_proxy(owner: &str, assigned: &mut Option<std::net::IpAddr>) -> Result<(), String> {
+    use crate::lan_workspace::{configure_proxy, ubuntu_setup, wait_for_proxy};
+    let _lock = session_lock().map_err(Error::message)?;
+    replace_proxy_while_offline(
+        || ubuntu_setup("disconnect-proxy", None)
+            .map_err(|_| "无法确认虚拟机已断网，请检查虚拟机状态后重试。".to_owned()),
+        || (Client { base: BASE }).configuration(&Keychain).map_err(|e| e.message().to_owned())?
+            .ok_or_else(|| Error::Expired.message().to_owned()),
+        |config| {
+            if config.username != owner { return Err("登录账号已改变，请重新登录。".into()) }
+            *assigned = config.expected_ip;
+            let ip = config.expected_ip.ok_or("当前账号未分配代理 IP，请联系管理员。")?;
+            // Only network settings belong to this operation. Login and the
+            // existing token watcher manage the guest's Claude credential.
+            let payload = serde_json::to_vec(&serde_json::json!({
+                "username": owner, "guestUsername": config.guest_username, "token": config.token,
+                "proxyYaml": config.proxy_yaml, "expectedIp": ip,
+            })).map_err(|_| Error::Response.message())?;
+            let (progress, _) = std::sync::mpsc::channel();
+            // Quiescing invalidates the receipt even when /config is unchanged.
+            configure_proxy(&payload, progress)?;
+            wait_for_proxy(ip)
+        },
+    )
+}
+
+pub(crate) fn configure_login(network: &Network, progress: std::sync::mpsc::Sender<&'static str>) -> Result<(), String> {
+    let _lock = session_lock().map_err(Error::message)?;
+    let payload = serde_json::to_vec(network).map_err(|_| Error::Response.message())?;
+    crate::lan_workspace::configure_proxy(&payload, progress)
+}
+
 pub(crate) fn select_profile(network: &Network) -> Result<bool, String> {
     let _lock = session_lock().map_err(|e| e.message())?;
     let session = Keychain.load().map_err(|e| e.message())?;

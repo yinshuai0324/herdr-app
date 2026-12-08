@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto'
 import { lookup } from 'node:dns/promises'
 import { isIP } from 'node:net'
-import { access, mkdir, readFile, realpath, rename, rm, stat } from 'node:fs/promises'
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { homedir } from 'node:os'
+import { access, mkdir, open, readFile, realpath, rename, rm, stat } from 'node:fs/promises'
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { spawn, spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -12,6 +13,7 @@ import { ensureProject } from './live-share.mjs'
 import { manageDisk } from './disk.mjs'
 import { prepareImage, matchesDigest } from './image-cache.mjs'
 import { imageUpdate } from './image-update.mjs'
+import { codexQuota, usageBadge } from './agent-usage.mjs'
 import { guestIdentity, loginName } from './identity.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -32,12 +34,13 @@ export function proxyStatus(snapshot) {
   const newline = snapshot.indexOf('\n')
   if (newline < 0) throw new Error('无法读取虚拟机代理状态。')
   const ip = snapshot.slice(0, newline).trim()
-  const { nftables } = JSON.parse(snapshot.slice(newline + 1))
+  const [table, error] = snapshot.slice(newline + 1).split('\x1e', 2)
+  const { nftables } = JSON.parse(table)
   const gate = nftables.find(entry => entry.set?.family === 'inet' &&
     entry.set.table === 'duodian' && entry.set.name === 'online')?.set
   if (!gate || gate.type !== 'ifname' || (ip && !isIP(ip))) throw new Error('虚拟机代理状态无效。')
   const connected = Boolean(ip) && (gate.elem ?? []).some(entry => entry.elem?.val === 'duodian0' && entry.elem.expires > 0)
-  return { connected, ip: ip || null }
+  return { connected, ip: ip || null, ...(!connected && error ? { error: error.trim() } : {}) }
 }
 
 export function projectMount(folder) {
@@ -57,6 +60,57 @@ export function projectFor(folder, roots) {
   const mount = projectMount(location)
   return { mount, cwd: join(mount.mountPoint, relative(location, folder)) }
 }
+
+// The guest and the Mac have different absolute paths. Match whole components
+// and prefer the innermost share when both a project and its parent were added.
+export function splitDirectory(roots, source, cwd, target) {
+  const from = source === 'host' ? 'location' : 'mountPoint'
+  const to = target === 'host' ? 'location' : 'mountPoint'
+  const match = roots.map(projectMount).filter(m => cwd === m[from] || cwd.startsWith(m[from] + '/'))
+    .sort((a, b) => b[from].length - a[from].length)[0]
+  return { cwd: source === target ? cwd : match ? join(match[to], relative(match[from], cwd)) : '',
+    mount: match }
+}
+
+// Read the cwd of this pane's foreground job (or its login shell). The boot-
+// scoped receipt includes process start time so a reused PID cannot match.
+const readShellDirectory = `import json, os, pathlib, re, sys
+key = sys.argv[1]
+def proc(pid):
+    return pathlib.Path('/proc') / str(pid)
+def fields(pid):
+    return (proc(pid) / 'stat').read_text().rsplit(') ', 1)[1].split()
+def current():
+    if not re.fullmatch(r't[0-9][0-9a-z]*', key): return None
+    receipt = pathlib.Path('/run/user') / str(os.getuid()) / 'duodian-terminals' / key
+    try:
+        pid, started = map(int, receipt.read_text().split())
+        shell = fields(pid)
+        if int(shell[19]) != started: return None
+        foreground = int(shell[5])
+        if foreground > 0:
+            try:
+                if fields(foreground)[3:5] == shell[3:5]:
+                    return os.readlink(proc(foreground) / 'cwd')
+            except OSError: pass
+        return os.readlink(proc(pid) / 'cwd')
+    except (OSError, ValueError, IndexError): return None
+print(json.dumps(current()))`
+
+const guestShell = `
+. /etc/profile.d/duodian-network.sh || exit
+if [ -r /etc/profile.d/duodian-claude.sh ]; then . /etc/profile.d/duodian-claude.sh || exit; fi
+if [ -z "$1" ]; then cd "$HOME" || exit; fi
+if [ -n "$2" ] && ! findmnt -T "$1" -t virtiofs,fuse.sshfs >/dev/null; then echo "项目挂载不可用" >&2; exit 1; fi
+if [ -n "$3" ]; then
+  receipts="/run/user/$(id -u)/duodian-terminals"
+  (umask 077 && mkdir -p "$receipts" &&
+    awk -v pid="$$" '{print pid, $22}' "/proc/$$/stat" > "$receipts/$3.tmp" &&
+    mv -f "$receipts/$3.tmp" "$receipts/$3") || exit 1
+fi
+shift 3
+if [ "$#" -eq 0 ] && [ -t 1 ] && [ -s /run/duodian-network-status ]; then cat /run/duodian-network-status >&2; echo >&2; fi
+if [ "$#" -gt 0 ]; then exec "$@"; else exec "$SHELL" -l; fi`
 
 // Cloud-init runs this before project setup on a new image. Keep Lima SSH and
 // address configuration available until the persistent guest firewall is installed.
@@ -96,16 +150,16 @@ export function template(image, disk, mounts, username) {
   }
 }
 
-function command(program, args, env, input, signal) {
+function command(program, args, env, input, signal, stdinFd) {
   return new Promise((ok, fail) => {
-    const p = spawn(program, args, { env, signal, stdio: ['pipe', 'pipe', 'pipe'] })
+    const p = spawn(program, args, { env, signal, stdio: [stdinFd ?? 'pipe', 'pipe', 'pipe'] })
     let out = '', err = ''
     p.stdout.on('data', data => { out = (out + data).slice(-65536) })
     p.stderr.on('data', data => { err = (err + data).slice(-65536) })
     p.once('error', fail)
     p.on('close', code => code === 0 ? ok(out) : fail(Object.assign(new Error(err.trim().slice(-1400) || '命令未完成。'), { exitCode: code })))
-    p.stdin.on('error', () => {})
-    p.stdin.end(input)
+    p.stdin?.on('error', () => {})
+    p.stdin?.end(input)
   })
 }
 
@@ -178,11 +232,11 @@ async function main() {
   const env = { ...process.env, LIMA_HOME: vmHome }
   // Use independent management connections so a transport stranded by a rule
   // change cannot block verification or disrupt the user's terminal sessions.
-  const guestControl = (args, input, signal) => {
+  const guestControl = (args, input, signal, stdinFd) => {
     const remote = args.map(arg => "'" + arg.replaceAll("'", "'\\''") + "'").join(' ')
     return command('/usr/bin/ssh', ['-T', '-F', join(vmHome, instance, 'ssh.config'),
       '-o', 'ControlPath=none', '-o', 'ControlMaster=no', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5',
-      '-o', 'ServerAliveInterval=3', '-o', 'ServerAliveCountMax=3', 'lima-' + instance, remote], env, input, signal)
+      '-o', 'ServerAliveInterval=3', '-o', 'ServerAliveCountMax=3', 'lima-' + instance, remote], env, input, signal, stdinFd)
   }
   const guestNetwork = async (operation, args = [], input, signal) => {
     const script = await readFile(join(here, 'mihomo-guest.py'), 'utf8')
@@ -240,8 +294,7 @@ async function main() {
     await guestNetwork('apply', [kernel.sha256, fingerprint], JSON.stringify({ yaml: raw.toString(), addresses, expectedIp }))
   }
   async function resolveNodes(raw) {
-    // Resolve only assigned node names on the Mac. The guest firewall permits
-    // the proxy service to dial just these addresses and ports.
+    // Resolve bootstrap addresses on the Mac while guest DNS is still locked.
     const hosts = JSON.parse(await guestNetwork('hosts', [], raw))
     const addresses = Object.fromEntries(await Promise.all(hosts.map(async host => {
       if (isIP(host)) return [host, [host]]
@@ -259,14 +312,14 @@ async function main() {
     if (!await exists(config)) throw new Error('请先完成 Ubuntu 初始化。')
     await ctl('start', '--tty=false', '--timeout=5m', instance)
   }
-  const lockTimeout = { 'begin-image': '2', 'account-proxy': '20', 'claude-token': '20', 'resize-disk': '20' }
+  const lockTimeout = { 'begin-image': '2', 'disconnect-proxy': '20', 'account-proxy': '20', 'claude-token': '20', 'resize-disk': '20' }
   const lockArgs = (operation, ...params) => [
     '-k', '-t', lockTimeout[operation] ?? '540', join(cache, 'vm.lock'), process.execPath, fileURLToPath(import.meta.url),
     profile, 'locked-' + operation, ...params,
   ]
   const locked = (operation, ...params) => spawnSync('/usr/bin/lockf', lockArgs(operation, ...params), { env, stdio: 'inherit' })
 
-  if (action === 'account-proxy' || action === 'claude-token') {
+  if (['account-proxy', 'claude-token', 'disconnect-proxy'].includes(action)) {
     process.exitCode = await boundedSetup('/usr/bin/lockf', lockArgs(action), env)
     return
   }
@@ -285,9 +338,54 @@ async function main() {
   if (action === 'locked-logout') { await store.logout(profile); return }
   const owner = store.active(profile)
   if (action !== 'locked-download' && !owner) throw new Error('此虚拟环境未登录。')
+  if (action === 'locked-disconnect-proxy') {
+    if ((state.profileId ?? state.guestUsername) !== owner) throw new Error('虚拟环境账号已改变。')
+    await guestNetwork('quiesce')
+    return
+  }
+  if (action === 'agent-usage') {
+    // Keep the collector in the managed guest, including any credential used
+    // to scope its receipt. SSH returns only the two numeric usage windows.
+    const readClaude = async () => {
+      if (!state.ready) return null
+      const collector = await readFile(join(here, 'claude-usage.py'), 'utf8')
+      const hash = createHash('sha256').update(collector).digest('hex')
+      const script = `
+set -eu
+export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
+command -v claude >/dev/null || exit 1
+umask 077
+dir="$HOME/.local/share/duodian-terminal"
+mkdir -p "$dir"
+file="$dir/claude-usage.py"
+exec 9>"$dir/usage-install.lock"
+flock 9
+if [ ! -f "$file" ] || [ "$(cat "$dir/usage-installed" 2>/dev/null)" != "$1" ]; then
+  tmp=$(mktemp "$dir/.usage.XXXXXXXX")
+  trap 'rm -f "$tmp"' EXIT
+  cat > "$tmp"
+  echo "$1  $tmp" | sha256sum -c --status
+  mv -f "$tmp" "$file"
+  /usr/bin/python3 "$file" install
+  echo "$1" > "$dir/usage-installed"
+fi
+exec 9>&-
+[ -r /etc/profile.d/duodian-claude.sh ] && . /etc/profile.d/duodian-claude.sh
+[ -n "\${CLAUDE_CODE_OAUTH_TOKEN:-}" ] || exit 1
+exec /usr/bin/python3 "$file" read`
+      const raw = await guestControl(['sh', '-c', script, 'usage', hash], collector, AbortSignal.timeout(7000))
+      return usageBadge('Claude', '虚拟环境', JSON.parse(raw))
+    }
+    const [claude, codex] = await Promise.all([
+      readClaude().catch(() => null),
+      codexQuota().then(value => usageBadge('Codex', '本机', value)),
+    ])
+    console.log(JSON.stringify([claude, codex].filter(Boolean)))
+    return
+  }
   if (action === 'proxy-status') {
     const snapshot = await guestControl(['sudo', '-n', 'sh', '-ec',
-      'cat /etc/duodian-mihomo/expected-ip; echo; exec /usr/local/lib/duodian-egress/nft -j list set inet duodian online'],
+      'cat /etc/duodian-mihomo/expected-ip; echo; /usr/local/lib/duodian-egress/nft -j list set inet duodian online; printf "\\036"; if test -f /etc/duodian-mihomo/config-error; then cat /etc/duodian-mihomo/config-error; fi'],
       undefined, AbortSignal.timeout(4500))
     console.log(JSON.stringify(proxyStatus(snapshot)))
     return
@@ -424,6 +522,30 @@ async function main() {
     return
   }
   if (!state.ready) throw new Error('请先完成 Ubuntu 代理设置。')
+  if (action === 'paste-image') {
+    if ((state.profileId ?? state.guestUsername) !== owner) throw new Error('虚拟环境用户不匹配。')
+    const [path] = args
+    const suffix = extname(path ?? '').toLowerCase()
+    if (!isAbsolute(path ?? '') || !/^\.[a-z0-9]{1,8}$/.test(suffix)) throw new Error('无效的图片路径。')
+    const image = await open(path, 'r')
+    try {
+      const info = await image.stat()
+      if (!info.isFile() || !info.size) throw new Error('图片为空或无法读取。')
+      const receive = `umask 077
+file=$(mktemp --suffix="$1" /tmp/duodian-paste-XXXXXXXXXX)
+trap 'rm -f -- "$file"' EXIT
+cat > "$file"
+test "$(wc -c < "$file")" -eq "$2"
+printf '%s' "$file"
+trap - EXIT`
+      const dest = await guestControl(['sh', '-ec', receive, 'paste-image', suffix, String(info.size)],
+        undefined, AbortSignal.timeout(60_000), image.fd)
+      console.log(JSON.stringify(dest))
+    } finally {
+      await image.close()
+    }
+    return
+  }
   if (action === 'disk-info' || action === 'locked-resize-disk') {
     if ((state.profileId ?? state.guestUsername) !== owner) throw new Error('虚拟环境用户不匹配。')
     if (action === 'locked-resize-disk' && args.length !== 1) throw new Error('请指定目标磁盘容量。')
@@ -452,15 +574,42 @@ async function main() {
     }
     return
   }
-  if (action === 'shell') {
-    const [folder, ...argv] = args
+  if (action === 'shell' || action === 'split-shell') {
+    const [folder, ...params] = args
     if (folder && !state.projects.includes(folder)) throw new Error('此项目尚未挂载。')
-    const p = locked('ensure', folder || '')
+    let cwd = folder ? projectFor(folder, roots).cwd : ''
+    let ensureFolder = folder || ''
+    let argv = params
+    if (action === 'split-shell') {
+      const [source, origin, target, ...commandArgs] = params
+      if (!['host', 'guest'].includes(source) || !['host', 'guest'].includes(target)) throw new Error('无效的分屏位置。')
+      argv = commandArgs
+      if (source === 'host') {
+        cwd = await realpath(origin)
+      } else if (origin) {
+        const live = JSON.parse(await guestControl(['python3', '-c', readShellDirectory, origin], undefined, AbortSignal.timeout(5000)))
+        if (live) cwd = live
+        else console.error('未取得原终端的当前目录，按工作区起始位置打开。')
+      }
+      const dest = splitDirectory(roots, source, cwd, target)
+      cwd = dest.cwd
+      ensureFolder = dest.mount?.location ?? ''
+      if (target === 'host') {
+        const path = cwd ? await realpath(cwd) : homedir()
+        if (dest.mount && path !== dest.mount.location && !path.startsWith(dest.mount.location + '/')) {
+          throw new Error('目标目录位于共享目录之外。')
+        }
+        process.chdir(path)
+        const shell = process.env.SHELL || '/bin/zsh'
+        process.execve('/usr/bin/env', ['env', '--', ...(argv.length ? argv : [shell, '-l'])], { ...process.env, PWD: path })
+        return
+      }
+    }
+    const p = locked('ensure', ensureFolder)
     if (p.status !== 0) throw new Error('Ubuntu 启动失败。')
-    const cwd = folder ? projectFor(folder, roots).cwd : '/'
-    const cmd = ['shell', '--workdir=' + cwd, instance, 'sh', '-c',
-      '. /etc/profile.d/duodian-network.sh || exit; if [ -r /etc/profile.d/duodian-claude.sh ]; then . /etc/profile.d/duodian-claude.sh || exit; fi; if [ -z "$1" ]; then cd "$HOME" || exit; elif ! findmnt -T "$1" -t virtiofs,fuse.sshfs >/dev/null; then echo "项目挂载不可用" >&2; exit 1; fi; shift; if [ "$#" -eq 0 ] && [ -t 1 ] && [ -s /run/duodian-network-status ]; then cat /run/duodian-network-status >&2; echo >&2; fi; if [ "$#" -gt 0 ]; then exec "$@"; else exec "$SHELL" -l; fi',
-      'sh', folder ? cwd : '', ...argv]
+    const terminal = process.env.HC_TERMINAL_ID || ''
+    const cmd = ['shell', '--workdir=' + (cwd || '/'), instance, 'sh', '-c', guestShell,
+      'sh', cwd, ensureFolder, /^t[0-9][0-9a-z]*$/.test(terminal) ? terminal : '', ...argv]
     const session = spawnSync(lima, cmd, { env, stdio: 'inherit' })
     if (session.error) throw session.error
     process.exitCode = session.status ?? 1

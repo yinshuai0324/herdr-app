@@ -30,6 +30,7 @@ RULES = BASE / "egress.nft"
 CREDENTIAL = BASE / "config.cred"
 RECEIPT = Path("/var/lib/duodian-account/network.sha256")
 REASON = BASE / "offline-message"
+CONFIG_ERROR = BASE / "config-error"
 STATUS = Path("/run/duodian-network-status")
 DEVICE = "duodian0"
 EXPECTED = BASE / "expected-ip"
@@ -37,10 +38,12 @@ CHECK_IP = {4: "1.1.1.1", 6: "2606:4700:4700::1111"}
 MISMATCH = "代理出口 IP 与账号分配的 IP 不一致，Ubuntu 已断网。"
 OFFLINE = "代理尚未连通，Ubuntu 当前仅可离线使用。"
 UNASSIGNED = "当前账号未分配代理 IP，请联系管理员。Ubuntu 可离线使用。"
-GROUP = "Duodian-Verified"
-# Outbound adapters that dial a specific server and port.
-ADAPTERS = {"ss", "ssr", "vmess", "vless", "trojan", "socks5", "http", "hysteria",
-            "hysteria2", "tuic", "anytls", "mieru", "snell", "ssh"}
+SLICE = "duodianproxy.slice"
+SERVICE_HOSTS = BASE / "proxy-hosts"
+BAD_TUN = "服务端配置需启用 tun.enable 和 tun.auto-route，并将 tun.device 设为 duodian0。"
+BAD_DNS = "服务端配置需启用 DNS 并监听 127.0.0.1:1053。"
+NO_ENDPOINT = "无法解析服务端配置中的代理节点地址，虚拟机已断网。"
+INVALID = "Mihomo 配置校验失败，请检查服务端下发的 YAML。"
 
 
 def run(*args, **kwargs):
@@ -74,56 +77,56 @@ def install_kernel(digest):
     atomic(binary(digest), gzip.decompress(compressed), 0o755)
 
 
-def nodes(raw):
-    cfg = yaml.safe_load(raw)
-    if not isinstance(cfg, dict) or str(cfg.get("mode", "")).lower() == "direct":
-        return []
-    entries = list(cfg.get("proxies") or [])
-    for provider in (cfg.get("proxy-providers") or {}).values():
-        if isinstance(provider, dict) and provider.get("type") == "inline":
-            entries.extend(provider.get("payload") or [])
-    return [node for node in entries if isinstance(node, dict) and node.get("type") in ADAPTERS
-            and isinstance(node.get("server"), str) and isinstance(node.get("name"), str)
-            and node["name"] not in {GROUP, "DIRECT", "GLOBAL", "REJECT", "PASS", "COMPATIBLE"}
-            and type(node.get("port")) is int and 0 < node["port"] <= 65535]
-
-
-def safe_nodes(raw):
+def read_config(raw):
     try:
-        return nodes(raw)
-    except (ValueError, TypeError, AttributeError, yaml.YAMLError):
-        return []
+        cfg = yaml.safe_load(raw)
+        return cfg if isinstance(cfg, dict) else {}
+    except (ValueError, TypeError, yaml.YAMLError):
+        return {}
 
 
-def config_from(entries, addresses, expected):
-    proxies, hosts, endpoints = [], {}, set()
+def bootstrap_nodes(cfg):
+    # Read endpoint metadata for the closed firewall. Mihomo receives the
+    # original document, including every rule, group, provider and TLS option.
+    entries = list(cfg.get("proxies") or []) if isinstance(cfg.get("proxies"), list) else []
+    providers = cfg.get("proxy-providers")
+    for provider in providers.values() if isinstance(providers, dict) else ():
+        if isinstance(provider, dict) and isinstance(provider.get("payload"), list):
+            entries.extend(provider["payload"])
     for node in entries:
-        server = node["server"]
-        ips = [str(ipaddress.ip_address(ip)) for ip in addresses.get(server, [])]
-        if not ips:
+        if not isinstance(node, dict):
             continue
-        endpoints.update((ip, node["port"]) for ip in ips)
-        if server not in ips:
-            hosts[server] = ips
-        proxies.append(node)
-        # Freeze the outbound. An automatic group switch would invalidate
-        # the most recent observation of this node's public IP.
-        break
-    if not proxies:
-        return None, set()
-    cfg = {
-        "mode": "rule", "ipv6": expected.version == 6, "allow-lan": False, "log-level": "warning",
-        "proxies": proxies, "hosts": hosts,
-        "proxy-groups": [{"name": GROUP, "type": "select", "proxies": [p["name"] for p in proxies]}],
-        "rules": ["MATCH," + GROUP],
-        "dns": {"enable": True, "listen": "127.0.0.1:1053", "enhanced-mode": "fake-ip",
-                "use-hosts": True, "ipv6": expected.version == 6, "nameserver": [
-                    ("https://1.1.1.1" if expected.version == 4 else "https://[2606:4700:4700::1111]") + "/dns-query#" + GROUP]},
-        "tun": {"enable": True, "device": DEVICE, "stack": "gvisor", "auto-route": True,
-                "auto-detect-interface": True, "strict-route": True, "iproute2-table-index": 2022,
-                "inet6-address": ["fdfe:dcba:9876::1/126"], "dns-hijack": ["any:53", "tcp://any:53"]},
-    }
-    return yaml.safe_dump(cfg, allow_unicode=True, sort_keys=False).encode(), endpoints
+        host, port = node.get("server"), node.get("port")
+        if isinstance(host, str) and re.fullmatch(r"[a-zA-Z0-9_.:%-]+", host) and type(port) is int and 0 < port <= 65535:
+            yield host, port
+
+
+def bootstrap_routes(cfg, addresses):
+    endpoints, hosts = set(), set()
+    configured = cfg.get("hosts") or {}
+    for host, port in bootstrap_nodes(cfg):
+        fixed = configured.get(host, []) if isinstance(configured, dict) else []
+        fixed = fixed if isinstance(fixed, list) else [fixed]
+        literal = expected_ip(host)
+        ips = [literal] if literal else [ip for item in fixed if (ip := expected_ip(item))]
+        if not ips:
+            ips = [ip for item in addresses.get(host, []) if (ip := expected_ip(item))]
+        for ip in ips:
+            endpoints.add((str(ip), port))
+            if not literal:
+                hosts.add(f"{ip} {host}")
+    return endpoints, sorted(hosts)
+
+
+def template_error(cfg):
+    if not cfg:
+        return INVALID
+    tun, dns = cfg.get("tun"), cfg.get("dns")
+    if not isinstance(tun, dict) or tun.get("enable") is not True or tun.get("device") != DEVICE or tun.get("auto-route") is not True:
+        return BAD_TUN
+    if not isinstance(dns, dict) or dns.get("enable") is not True or dns.get("listen") not in ("127.0.0.1:1053", "0.0.0.0:1053", ":1053"):
+        return BAD_DNS
+    return None
 
 
 def rules(endpoints, version=4):
@@ -141,11 +144,17 @@ def rules(endpoints, version=4):
                             + "{ " + ", ".join(pairs) + " } ct mark set 0xd01 accept")
     protocol = "ip" if version == 4 else "ip6"
     family = "ipv4" if version == 4 else "ipv6"
+    # Quiesce installs a table with no upstreams. Even a final in-flight result
+    # from the old watchdog must not be able to grant tunnel or DNS access.
+    def via_proxy(rule):
+        return rule if endpoints else ""
+
     return f"""add table inet duodian
 delete table inet duodian
 table inet duodian {{
   set online {{ type ifname; flags timeout; timeout 18s; }}
   set dns_online {{ type inet_service; flags timeout; timeout 18s; }}
+  set verified_marks {{ type mark; flags timeout; timeout 18s; }}
   chain output {{
     type filter hook output priority filter; policy drop;
     oifname "lo" meta l4proto {{ tcp, udp }} th dport 1053 jump dns_access
@@ -155,27 +164,34 @@ table inet duodian {{
     ip6 daddr {{ fe80::/10, ff02::1:2 }} udp sport 546 udp dport 547 accept
     ip6 hoplimit 255 icmpv6 type {{ nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit }} accept
     {chr(10).join(upstream)}
-    oifname "{DEVICE}" meta skuid {probe} {protocol} daddr {CHECK_IP[version]} tcp dport 443 ct mark set 0xd02 accept
-    meta nfproto {family} oifname @online accept
+    {via_proxy(f'meta skuid {uid} meta l4proto {{ tcp, udp }} ct direction original ct mark set 0xd03 ct mark @verified_marks accept')}
+    {via_proxy(f'oifname "{DEVICE}" meta skuid {probe} {protocol} daddr {CHECK_IP[version]} tcp dport 443 ct mark set 0xd02 accept')}
+    {via_proxy(f'meta nfproto {family} oifname @online accept')}
   }}
   chain dns_access {{
-    th dport @dns_online return
+    {via_proxy('th dport @dns_online return')}
     drop
   }}
   chain input {{
     type filter hook input priority filter; policy drop;
+    {via_proxy(f'iifname "lo" ct direction original socket cgroupv2 level 1 "{SLICE}" jump local_proxy')}
     iifname "lo" accept
-    meta nfproto {family} iifname @online accept
+    {via_proxy(f'meta nfproto {family} iifname @online accept')}
     ct direction reply ct mark {{ 0xd01, 0xd02 }} accept
+    {via_proxy('ct direction reply ct mark @verified_marks accept')}
     tcp dport 22 accept
     udp sport 67 udp dport 68 accept
     udp sport 547 udp dport 546 accept
     ip6 hoplimit 255 icmpv6 type {{ nd-neighbor-solicit, nd-neighbor-advert, nd-router-advert }} accept
   }}
+  chain local_proxy {{
+    {via_proxy('ct mark set 0xd03 ct mark @verified_marks accept')}
+    drop
+  }}
   chain forward {{
     type filter hook forward priority filter; policy drop;
-    meta nfproto {family} oifname @online accept
-    meta nfproto {family} iifname @online ct state established,related accept
+    {via_proxy(f'meta nfproto {family} oifname @online accept')}
+    {via_proxy(f'meta nfproto {family} iifname @online ct state established,related accept')}
   }}
 }}
 """.encode()
@@ -186,10 +202,11 @@ def nft(script):
 
 
 def refresh(open_gate):
-    batch = "flush set inet duodian online\nflush set inet duodian dns_online\n"
+    batch = "flush set inet duodian online\nflush set inet duodian dns_online\nflush set inet duodian verified_marks\n"
     if open_gate:
         batch += f'add element inet duodian online {{ "{DEVICE}" timeout 18s }}\n'
         batch += "add element inet duodian dns_online { 1053 timeout 18s }\n"
+        batch += "add element inet duodian verified_marks { 0xd03 timeout 18s }\n"
     nft(batch)
 
 
@@ -277,6 +294,8 @@ Wants=network-online.target
 [Service]
 User={ACCOUNT}
 Group={ACCOUNT}
+Slice={SLICE}
+BindReadOnlyPaths={SERVICE_HOSTS}:/etc/hosts
 UMask=0077
 # The Lima NIC can be IPv4-only while the assigned proxy carries guest IPv6.
 Environment=SKIP_SYSTEM_IPV6_CHECK=true
@@ -323,10 +342,12 @@ def initialize():
     code = sys.orig_argv[sys.orig_argv.index("-c") + 1].encode()
     atomic(SCRIPT, code, 0o755)
     atomic(RULES, rules(set()))
+    atomic(UNITS / SLICE, b"[Unit]\nDescription=Duodian proxy sockets\nDefaultDependencies=no\n[Slice]\n", 0o644)
     atomic(UNITS / GUARD, f"""[Unit]
 Description=Duodian VM egress firewall
 DefaultDependencies=no
-After=local-fs.target systemd-modules-load.service
+Requires={SLICE}
+After=local-fs.target systemd-modules-load.service {SLICE}
 Before=network-pre.target
 Wants=network-pre.target
 [Service]
@@ -352,6 +373,7 @@ WantedBy=multi-user.target
 """.encode(), 0o644)
     run("systemctl", "daemon-reload")
     run("systemctl", "enable", GUARD)
+    run("systemctl", "start", SLICE)
     activate_guard()
     # A previous release may have left its direct-mode proxy running.
     stop_proxy()
@@ -367,6 +389,7 @@ def stop_proxy():
             run("systemctl", "disable", "--now", service)
     (BASE / "config.yaml").unlink(missing_ok=True)  # Plaintext file from older installations.
     CREDENTIAL.unlink(missing_ok=True)
+    CONFIG_ERROR.unlink(missing_ok=True)
     refresh(False)
     status(False)
 
@@ -378,27 +401,36 @@ def apply(digest, fingerprint):
     RECEIPT.unlink(missing_ok=True)
     stop_proxy()
     expected = expected_ip(payload.get("expectedIp"))
-    config, endpoints = config_from(safe_nodes(payload["yaml"]), payload["addresses"], expected) if expected else (None, set())
+    raw = payload["yaml"].encode("utf-8")
+    cfg = read_config(raw)
+    endpoints, hosts = bootstrap_routes(cfg, payload["addresses"])
     atomic(EXPECTED, str(expected).encode() if expected else b"")
-    message = UNASSIGNED if not payload["yaml"].strip() else OFFLINE
-    if expected is None:
+    if not expected or not raw.strip():
         message = UNASSIGNED
-    elif not config and payload["yaml"].strip():
-        message = "未找到可用的代理节点，Ubuntu 当前仅可离线使用。请联系管理员。"
+    else:
+        message = template_error(cfg) or (OFFLINE if endpoints else NO_ENDPOINT)
     atomic(REASON, message.encode())
+    if message not in (OFFLINE, UNASSIGNED):
+        atomic(CONFIG_ERROR, message.encode())
     status(False)
     gid = pwd.getpwnam(ACCOUNT).pw_gid
     atomic(Path("/etc/profile.d/duodian-network.sh"), b"unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY\n", 0o644)
     Path("/etc/apt/apt.conf.d/90duodian-proxy").unlink(missing_ok=True)
-    if config:
+    if message == OFFLINE:
         kernel = binary(digest)
         DATA.mkdir(mode=0o700, exist_ok=True)
         os.chown(DATA, pwd.getpwnam(ACCOUNT).pw_uid, gid)
         try:
-            run("runuser", "-u", ACCOUNT, "--", kernel, "-t", "-d", DATA, "-f", "-", input=config)
+            run("runuser", "-u", ACCOUNT, "--", kernel, "-t", "-d", DATA, "-f", "-", input=raw)
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            atomic(CONFIG_ERROR, INVALID.encode())
+            atomic(REASON, INVALID.encode())
+            status(False)
             return  # Offline. Re-validate the configuration on next login.
-        atomic(CREDENTIAL, run("systemd-creds", "encrypt", "--with-key=host", "--name=config.yaml", "-", "-", input=config))
+        atomic(CREDENTIAL, run("systemd-creds", "encrypt", "--with-key=host", "--name=config.yaml", "-", "-", input=raw))
+        # Only this service sees the bootstrap names resolved by the Mac. The
+        # account YAML stays byte-for-byte intact, including comments and BOM.
+        atomic(SERVICE_HOSTS, Path("/etc/hosts").read_bytes() + b"\n" + "\n".join(hosts).encode() + b"\n", 0o644)
         atomic(UNITS / SERVICE, unit(kernel), 0o644)
         atomic(RULES, rules(endpoints, expected.version))
         run(NFT, "-f", RULES)
@@ -407,7 +439,7 @@ def apply(digest, fingerprint):
         run("systemctl", "daemon-reload")
         run("systemctl", "restart", "systemd-resolved")
         run("systemctl", "enable", "--now", SERVICE, WATCH)
-    if config or not safe_nodes(payload["yaml"]):
+    if message in (OFFLINE, UNASSIGNED):
         atomic(RECEIPT, fingerprint.encode())
 
 
@@ -426,7 +458,7 @@ def ensure():
 def main():
     action = sys.argv[1]
     if action == "hosts":
-        print(json.dumps(sorted({n["server"] for n in safe_nodes(sys.stdin.buffer.read())})))
+        print(json.dumps(sorted({host for host, _ in bootstrap_nodes(read_config(sys.stdin.buffer.read()))})))
     elif action == "receipt":
         print(RECEIPT.read_text().strip() if RECEIPT.exists() else "")
     elif action == "align":

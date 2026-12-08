@@ -1273,7 +1273,13 @@ export default class Settings extends View {
       : this.button(t, "st-vm-refresh", "重试", (_e, cx) => this.readDisk(cx));
     panel.child(this.row(t, "虚拟磁盘", disk ? `当前容量 ${disk.capacityGiB} GiB` : this.diskBusy ? "正在读取容量…" : null, action));
     if (this.diskError) panel.child(div().pt(10).text_size(12.5).text_color(t.blocked).child(this.diskError));
-    return panel.child(div().h(18)).child(this.imageSettings(t));
+    const proxy = window()?.proxyStatus;
+    const reconnect = proxy?.reconnecting
+      ? div().text_size(13).text_color(t.dim).child("重连中…")
+      : this.button(t, "st-vm-reconnect-proxy", "重连代理", () => run("app.reconnect_proxy"));
+    return panel.child(div().h(18)).child(this.heading(t, "网络代理"))
+      .child(this.row(t, "虚拟机代理", proxy?.error ?? proxy?.label, reconnect))
+      .child(div().h(18)).child(this.imageSettings(t));
   }
 
   about(t, version) {
@@ -1285,7 +1291,7 @@ export default class Settings extends View {
           .child(div().text_size(22).font_semibold().text_color(t.foreground).child("多点终端"))
           .child(div().text_size(12.5).text_color(t.dim).child(`版本 ${version}`))))
       .child(paragraph("基于 Herdr 构建的远程开发终端。你可以在一个窗口里管理本机和 SSH 工作区，运行 Claude Code、Codex 等命令行工具。"))
-      .child(paragraph("创建本地虚拟环境 工作区时，可以选择 Mac 上的项目目录，在虚拟机终端中直接开发。"));
+      .child(paragraph("创建虚拟环境工作区时，可以选择 Mac 上的项目目录，在虚拟机终端中直接开发。"));
   }
 
   // ----------------------------------------------------------------------

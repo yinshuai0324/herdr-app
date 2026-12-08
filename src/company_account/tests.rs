@@ -260,3 +260,22 @@ fn invalid_credentials_deny_login_but_an_authenticated_account_can_work_offline(
         handle.join().unwrap();
     }
 }
+
+#[test]
+fn reconnect_never_fetches_before_disconnect_and_closes_again_after_activation_failure() {
+    for (fail, expected) in [
+        ("disconnect", vec!["disconnect"]),
+        ("fetch", vec!["disconnect", "fetch"]),
+        ("activate", vec!["disconnect", "fetch", "activate", "disconnect"]),
+        ("", vec!["disconnect", "fetch", "activate"]),
+    ] {
+        let steps = RefCell::new(vec![]);
+        let step = |name| {
+            steps.borrow_mut().push(name);
+            if name == fail { Err("failed".to_owned()) } else { Ok(()) }
+        };
+        let result = replace_proxy_while_offline(|| step("disconnect"), || step("fetch"), |()| step("activate"));
+        assert_eq!(result.is_ok(), fail.is_empty());
+        assert_eq!(steps.into_inner(), expected);
+    }
+}

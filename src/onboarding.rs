@@ -208,8 +208,7 @@ impl Startup {
                             Phase::Boot => crate::lan_workspace::boot_for_account(&network.username, &network.guest_username)
                                 .map(|()| Next::Prepare(Phase::Proxy)).map_err(|e| (false, e)),
                             Phase::Proxy => {
-                                let payload = serde_json::to_vec(&*network).map_err(|_| (false, "无法读取代理配置。".to_owned()))?;
-                                crate::lan_workspace::configure_proxy(&payload, proxy_progress.expect("proxy phase"))
+                                company_account::configure_login(&network, proxy_progress.expect("proxy phase"))
                                     .map(|()| Next::Ready(SignedInUser {
                                         username: network.username.clone(), display_name: network.display_name.clone(),
                                         expected_ip: network.expected_ip,
@@ -303,7 +302,7 @@ impl Startup {
         div().w_full().max_w(z(360.)).flex().flex_col().items_center().text_center()
             .child(img(crate::mods::mods_dir().join("workspace-chrome/duodian-logo-large.png")).size(z(48.)))
             .child(div().mt(z(14.)).text_size(px(settings::ui_font_size()) + z(7.))
-                .font_weight(FontWeight::SEMIBOLD).child("准备本地虚拟环境"))
+                .font_weight(FontWeight::SEMIBOLD).child("准备虚拟环境"))
             .when_some(self.network.as_ref().and_then(|account| account.display_name.as_deref()), |form, name|
                 form.child(div().mt(z(5.)).w_full().truncate().text_color(c("muted")).child(format!("{name} 的工作区"))))
             .child(steps.mt(z(24.)))

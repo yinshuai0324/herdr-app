@@ -347,7 +347,7 @@ export function commands(): { name: string; args: { name: string; required: bool
 export function window(): {
   platform: "linux" | "macos" | "windows";
   /** Current account's Ubuntu egress gate, refreshed while the workbench is open. */
-  proxyStatus: { connected: boolean; label: string } | null;
+  proxyStatus: { connected: boolean; label: string; reconnecting?: boolean; error?: string } | null;
   titlebar: "system" | "none";
   buttons: boolean;
   maximized: boolean;

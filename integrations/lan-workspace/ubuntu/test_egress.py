@@ -1,5 +1,9 @@
 """Pure regressions for the guest IP gate. Uses Python 3 and PyYAML like the guest."""
+from contextlib import ExitStack
 import importlib.util
+import io
+import json
+import tempfile
 from pathlib import Path
 import unittest
 from unittest import mock
@@ -63,19 +67,61 @@ class ExitAddressTests(unittest.TestCase):
                     if not assigned:
                         probe.assert_not_called()
 
-    def test_live_config_cannot_switch_to_an_unchecked_outbound(self):
-        raw = """proxies:
-  - { name: first, type: http, server: a.example, port: 443 }
-  - { name: second, type: socks5, server: b.example, port: 8080 }
-rules: ["MATCH,DIRECT"]
-"""
-        result, allowed = guest.config_from(guest.safe_nodes(raw),
-            {"a.example": ["192.0.2.1"], "b.example": ["192.0.2.2"]}, guest.expected_ip("203.0.113.19"))
-        config = guest.yaml.safe_load(result)
-        self.assertEqual(allowed, {("192.0.2.1", 443)})
-        self.assertEqual(config["proxy-groups"][0]["proxies"], ["first"])
-        self.assertEqual(config["rules"], ["MATCH," + guest.GROUP])
-        self.assertFalse(guest.safe_nodes("mode: direct\n" + raw))
+    def test_quiesced_rules_ignore_even_a_late_watchdog_grant(self):
+        with mock.patch.object(guest, "run", return_value=b"[]"), mock.patch.object(guest.pwd, "getpwnam"):
+            closed = guest.rules(set()).decode()
+            online = guest.rules({("192.0.2.9", 443)}).decode()
+        for rule in ("oifname @online accept", "iifname @online", "th dport @dns_online return", 'socket cgroupv2 level 1 "duodianproxy.slice"', "ct direction reply ct mark @verified_marks accept", "ct mark set 0xd02 accept"):
+            self.assertNotIn(rule, closed)
+            self.assertIn(rule, online)
+        self.assertIn("policy drop", closed)
+        self.assertIn("ct direction reply tcp sport 22 accept", closed)
+
+    def test_all_inline_endpoints_can_bootstrap_before_dns_opens(self):
+        cfg = guest.read_config("""
+hosts: {a.example: 192.0.2.40}
+proxies:
+  - {name: first, type: http, server: a.example, port: 443}
+  - {name: second, type: anytls, server: b.example, port: 4874}
+proxy-providers:
+  local:
+    payload: [{name: backup, type: socks5, server: '2001:db8::5', port: 8080}]
+""")
+        endpoints, hosts = guest.bootstrap_routes(cfg, {"a.example": ["192.0.2.1"], "b.example": ["192.0.2.2"]})
+        self.assertEqual(endpoints, {("192.0.2.40", 443), ("192.0.2.2", 4874), ("2001:db8::5", 8080)})
+        self.assertEqual(hosts, ["192.0.2.2 b.example", "192.0.2.40 a.example"])
+
+    def test_validation_and_service_credential_receive_original_bytes(self):
+        original = "\ufeff" + """# retain comments, Unicode and CRLF
+tun: {enable: true, auto-route: true, device: duodian0}
+dns: {enable: true, listen: '127.0.0.1:1053'}
+proxies: [{name: 节点, type: http, server: 192.0.2.9, port: 80}]
+rules: ["DOMAIN-SUFFIX,duodian.com,DIRECT", "MATCH,节点"]
+""".replace("\n", "\r\n")
+        payload = {"yaml": original, "expectedIp": "203.0.113.20", "addresses": {}}
+        with ExitStack() as stack:
+            data = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+            def patch(obj, attr, **kwargs):
+                return stack.enter_context(mock.patch.object(obj, attr, **kwargs))
+            patch(guest, "DATA", new=data)
+            patch(guest.sys, "stdin", new=io.StringIO(json.dumps(payload)))
+            patch(guest, "stop_proxy")
+            patch(guest, "status")
+            patch(guest, "atomic")
+            patch(guest, "rules")
+            patch(guest.os, "chown")
+            patch(guest.pwd, "getpwnam")
+            patch(Path, "unlink")
+            runner = patch(guest, "run", return_value=b"encrypted")
+            guest.apply("a" * 64, "b" * 64)
+            for command in ("runuser", "systemd-creds"):
+                inputs = [c.kwargs.get("input") for c in runner.call_args_list if c.args[0] == command]
+                self.assertEqual(inputs, [original.encode()])
+
+    def test_incomplete_or_invalid_templates_cannot_start(self):
+        self.assertEqual(guest.template_error(guest.read_config("a: [")), guest.INVALID)
+        self.assertEqual(guest.template_error({"proxies": []}), guest.BAD_TUN)
+        self.assertEqual(guest.template_error({"tun": {"enable": True, "device": "duodian0", "auto-route": True}}), guest.BAD_DNS)
 
 
 if __name__ == "__main__":

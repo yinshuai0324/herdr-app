@@ -6,7 +6,7 @@ export default class SplitLocation extends View {
   init(_props, cx) {
     this.handle = cx.focus_handle();
     this.handle.focus();
-    this.selected = "remote";
+    this.selected = props()?.sourceLocal ? "local" : "remote";
   }
 
   choose(location) {
@@ -42,7 +42,11 @@ export default class SplitLocation extends View {
         cx.stop_propagation();
       })
       .child(div().pb(5).text_size(15).font_semibold().text_color(t.foreground).child("分屏终端运行位置"))
-      .child(this.row("local", "本机", "monitor"))
-      .child(this.row("remote", "远程", "server", p.host));
+      .when(p.ubuntu, el => el
+        .child(this.row("remote", "虚拟机", "server", "在虚拟机的当前目录打开"))
+        .child(this.row("local", "宿主机（Mac）", "monitor", "在 Mac 的当前目录打开")))
+      .when(!p.ubuntu, el => el
+        .child(this.row("local", "本机", "monitor"))
+        .child(this.row("remote", "远程", "server", p.host)));
   }
 }

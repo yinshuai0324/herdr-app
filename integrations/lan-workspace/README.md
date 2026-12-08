@@ -40,19 +40,19 @@ integrations/lan-workspace/publish-macos.zsh <版本号> <更新源目录> <签�
 首次安装使用可信渠道交付的多点终端安装包。此后在「设置 → 更新」点击「立即检查」，下载完成后点「重启并更新」。
 安装包携带 Ubuntu 运行组件和钥匙串助手，主机列表、终端布局与 SSH 信任记录保存在工作台配置目录，密码由本机钥匙串管理。
 
-## 本地虚拟环境
+## 虚拟环境
 
 客户端使用邮箱登录，界面展示 `user.realName`。邮箱绑定独立的 Ubuntu 系统账号，主机名为 `duodian`。旧登录会话通过服务端验证后沿用原有系统账号。每个账号首次登录时从缓存的基础镜像创建独立虚拟机。退出会停止该虚拟机，再次登录同一账号可恢复自己的磁盘、项目挂载和工作区。用 `whoami` 和 `hostname` 可验证。
 
 macOS 构建随包提供 Lima 的 VZ 驱动和引导程序使用的 Node。首次打开时，Apple Silicon Mac 从公司 OSS 下载预装 Git 的新加坡版 Ubuntu 24.04 LTS 镜像，Intel Mac 从 Canonical 下载 amd64 Minimal 云镜像。客户端核对镜像的 SHA-256，并检查代理内核。公司登录成功后，客户端启动虚拟机并应用服务端提供的代理配置，随后打开工作区。上游地址、架构和大小记录在 `ubuntu/images.json`。用公司镜像构建时，设置 `DUODIAN_UBUNTU_IMAGES` 指向相同结构的清单；镜像需支持 Lima、cloud-init、SSH、sudo、Python 3（含 PyYAML）、systemd/systemd-resolved、iproute2、TUN 和 VirtioFS。已创建的实例可在「设置 → 虚拟机」更新镜像并迁移主目录。
 
-新建虚拟环境终端的默认名称为「多点终端」。侧栏「本地虚拟环境」右侧的加号可以打开普通终端，或新建项目并选取 Mac 文件夹。已有的 VirtioFS 挂载继续可用。新文件夹通过 Lima 的 SSH 连接使用 SSHFS 实时读写，Mac 端的 SFTP 子进程仅获得所选目录的文件写权限。已有终端可继续运行，重新打开项目时会复用或恢复挂载。Ubuntu 镜像需提供 FUSE 3、GLib 和 dpkg-deb，SSHFS 客户端随应用分发。配置和镜像缓存在应用配置目录的 `ubuntu/`，虚拟机的持久磁盘保存在 `~/.duodian-vm/` 下按配置目录区分的实例中。
+新建虚拟环境终端的默认名称为「多点终端」。侧栏「虚拟环境」右侧的加号可以打开普通终端，或新建项目并选取 Mac 文件夹。已有的 VirtioFS 挂载继续可用。新文件夹通过 Lima 的 SSH 连接使用 SSHFS 实时读写，Mac 端的 SFTP 子进程仅获得所选目录的文件写权限。已有终端可继续运行，重新打开项目时会复用或恢复挂载。Ubuntu 镜像需提供 FUSE 3、GLib 和 dpkg-deb，SSHFS 客户端随应用分发。配置和镜像缓存在应用配置目录的 `ubuntu/`，虚拟机的持久磁盘保存在 `~/.duodian-vm/` 下按配置目录区分的实例中。
 
 制作带预装工具的公司镜像时，在同架构的 Linux 构建机上复制官方 QCOW2 镜像，用 `virt-customize -a 公司镜像.img --run provision.sh` 执行自己的安装脚本，再用 `qemu-img convert -O qcow2 -c 公司镜像.img 发布镜像.img` 压缩。Apple Silicon 发布时先上传固定名 `duodian-ubuntu-24.04.qcow2`，再上传用 `shasum -a 256 duodian-ubuntu-24.04.qcow2 > duodian-ubuntu-24.04.qcow2.sha256` 生成的同名校验文件。两者放在公司 OSS 的 `c/other/` 下。客户端首次下载的就是这份成品。安装脚本只加入项目需要的包；项目目录和用户代理在客户端运行时设置。
 
 ## Ubuntu 网络
 
-应用包携带 Mihomo v1.19.34 和 Ubuntu 的 nftables 工具，通过 Lima 管理连接在虚拟机内离线安装。虚拟机的出口默认关闭，SSH 管理和本地项目挂载可继续使用。客户端从 YAML 的 `proxies` 和内联提供方选取带固定端口的节点，固定使用第一个可解析节点代理业务流量和 DNS。订阅链接、纯直连及缺少可用节点的配置进入离线模式。Mac 解析节点地址，虚拟机仅允许代理服务连接这些地址和端口。节点域名在下一次登录配置检查时重新解析。
+应用包携带 Mihomo v1.19.34 和 Ubuntu 的 nftables 工具，通过 Lima 管理连接在虚拟机内离线安装。虚拟机的出口默认关闭，SSH 管理和本地项目挂载可继续使用。客户端将选中的服务端 YAML 原样交给 Mihomo 校验和加载。虚拟机通过 `duodian0` TUN 和本机 1053 端口的 DNS 接入该配置。验证出口前，仅放行代理启动所需的节点地址和端口。验证通过后，Mihomo 按下发规则选择直连或代理。出口失配时同时撤销直连、代理及本地代理监听端口的访问。
 
 登录使用公司邮箱和密码，两枚令牌按应用配置目录保存在 macOS 钥匙串。启动时通过公司接口获取当前配置。访问令牌失效时刷新一次；刷新失效后重新登录。多份代理配置按服务端顺序选择第一份非空 YAML。在 macOS「多点终端 → 退出登录」中可清除令牌。首次登录、token 更换或服务端配置版本变化时更新代理配置。同一账号和 token 再次登录时会检查已有代理服务。虚拟机通过 systemd 加密凭据保存代理配置。systemd 启动服务时将凭据提供给 Mihomo。Lima 的 SSH 管理回包有单独的路由。独立的探测服务按所选代理记录的 `proxies[].host` 选择 IP 协议族，经 TUN 向 Cloudflare 的 HTTPS trace 服务查询公网出口。校验 TLS、HTTP 200 和回包中的 IP，只有 IP 精确匹配才开放对应协议族的流量。检测间隔 5 秒，单次超时 5 秒。成功续期 18 秒的内核许可，失败或不匹配立即撤销。未下发 IP、只下发域名或检测服务不可用时，Ubuntu 可离线使用。Mihomo 退出时，普通流量没有可直连的出口。上游源码和 GPLv3 许可证随内核标注。
 

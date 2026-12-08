@@ -442,7 +442,7 @@ export class SpaceList {
     return machineNames.flatMap((m) => {
       const mine = rows.filter((r) => group(r.w) === m);
       const ubuntu = m === ubuntuId;
-      const label = ubuntu ? "本地虚拟环境" : m ?? "本机";
+      const label = ubuntu ? "虚拟环境" : m ?? "本机";
       const openUbuntu = () => openOverlay({ mod: "ubuntu", kind: "dialog", width: 460 });
       const repair = this.reconnecting[m];
       const machine = this.machines.find(k => k.name === m) ?? repair?.machine;
@@ -450,7 +450,9 @@ export class SpaceList {
       const rebuilt = this.rebuilt(machine) || !!repair;
       const login = machine?.state === "needs_login" ? `hc machine login ${m}` : null;
       const folded = this.folded.has(m);
-      const icon = svg(`mods/workspace-chrome/${m ? "server" : "monitor"}.svg`).size(13).flex_none();
+      const icon = ubuntu
+        ? svg("mods/workspace-chrome/ubuntu.svg").size(14).text_color("#E95420").flex_none()
+        : svg(`mods/workspace-chrome/${m ? "server" : "monitor"}.svg`).size(13).flex_none();
       const stateId = `machine-state-${m ?? "local"}`;
       const badge = div().id(stateId).absolute().right(-3).bottom(-2).size(6).rounded(3).border_1().border_color(t.chrome).bg(connected ? t.ansi2 : t.dim);
       const head = h_flex().id(`machine-${m ?? "local"}`).h(26).flex_none().px(collapsed ? 0 : 8).gap(7).items_center().text_size(11).text_color(t.dim)
@@ -469,7 +471,7 @@ export class SpaceList {
           .on_click((_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "machine-add", kind: "dialog", width: 560 }); }).child("⚠")))
         .when(!collapsed, el => el.child(icon))
         .when(collapsed, el => el.child(div().relative().flex_none().child(icon).when(Boolean(m), el => el.child(badge))))
-        .when(!collapsed, el => el.child(div().flex_1().min_w(0).truncate().child(label))
+        .when(!collapsed, el => el.child(div().flex_1().min_w(0).truncate().text_size(13).child(label))
           .when(!ubuntu && !connected && !rebuilt && !login, el => el.child(div().flex_none().child(machineState(machine?.state))))
           .when(rebuilt, el => el.child(h_flex().flex_none().gap(3).items_center()
             .child(div().max_w(140).truncate().child(repair?.error || "已重建 ·"))

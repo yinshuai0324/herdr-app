@@ -605,6 +605,12 @@ Restart into the update Herdr downloaded (your terminals keep running).
 
 No arguments.
 
+## `app.reconnect_proxy`
+
+Reconnect the signed-in virtual machine using its latest assigned proxy.
+
+No arguments.
+
 ## `app.logout`
 
 Sign out of the company account on this Mac.

@@ -5,7 +5,7 @@
 
 import { div, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { spaces, panes, agents, run, shared, setShared, nextCommand, exec, layouts, settings, window, openOverlay, closeOverlay } from "herdr";
+import { appHome, readTextFile, spaces, panes, agents, run, shared, setShared, nextCommand, exec, layouts, settings, window, openOverlay, closeOverlay } from "herdr";
 import {
   C, ASSETS, unit, root, bevel, button, etch, grip, icon, programIcon, sfx, apps, setApp, label, own,
   fitLayout, openMenu, openDialog, dither, perform,
@@ -61,6 +61,23 @@ async function appAge() {
 export default class Taskbar {
   init(p, cx) {
     this.displayName = p.displayName;
+    this.usage = [];
+    const refreshUsage = cx => {
+      if (!window()?.proxyStatus || this.readingUsage) return;
+      this.readingUsage = true;
+      cx.spawn(async cx => {
+        try {
+          const profile = appHome();
+          const runtime = JSON.parse(await readTextFile(profile + "/mods/lan-workspace/runtime.json"));
+          const result = await exec(runtime.node, [runtime.ubuntu, profile, "agent-usage"], { timeout: 15000 });
+          this.usage = result.code === 0 ? JSON.parse(result.stdout) : [];
+        } catch { this.usage = []; }
+        finally { this.readingUsage = false; cx.notify(); }
+      });
+    };
+    refreshUsage(cx);
+    cx.timer.every(120000, refreshUsage);
+
     this.now = new Date();
     this.installed = [];
     this.zoom = null;
@@ -424,6 +441,10 @@ export default class Taskbar {
       .gap(u(3))
       .px(u(2))
       .when(Boolean(proxy), row => row.child(div().id("proxy-status").whitespace_nowrap().child(proxy.label)))
+      .children((this.usage ?? []).filter(item => item.provider).map(item =>
+        h_flex().id("usage-" + item.provider).flex_none().gap(u(4)).items_center().tooltip(item.title)
+          .child(programIcon(u, { icon: `icons/${item.provider}.svg` }, 14))
+          .child(div().whitespace_nowrap().child(item.label))))
       .children(icons)
       .child(
         own(div().id("tray-speaker").flex_none().tooltip(mute ? "声音：关闭" : "音量").on_click((_e, cx) => {

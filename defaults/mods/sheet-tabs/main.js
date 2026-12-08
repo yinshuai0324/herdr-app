@@ -271,12 +271,13 @@ export default class Tabs extends View {
       .child(div().h(TAB_HEIGHT).self_end().flex_none().flex().items_center()
         .child(button("tab-new", svg("mods/workspace-chrome/plus.svg").size(15), "新建标签页", () => openOverlay({ mod: "new-menu", kind: "popup", width: 250, height: 512 }))))
       .child(div().flex_1())
-      .child(h_flex().h(TAB_HEIGHT).self_end().flex_none().items_center()
+      // The account strip reserves its bottom pixel for the title-bar border.
+      .child(h_flex().h_full().pb(1).flex_none().items_center()
         .when(panelIcons && enabled.includes("files"), el => el.child(panelButton("files", "文件", "mods/files/file.svg")))
-        .when(panelIcons && enabled.includes("changes"), el => el.child(panelButton("changes", "更改", "mods/changes/changes.svg")))
-        .when(w?.buttons, el => el.child(h_flex().ml(compact ? 0 : 16).gap(compact ? 4 : 8).flex_none()
-          .child(button("minimize", windowIcon("min"), "最小化", () => run("window.minimize"), !windows, captionSize))
-          .child(button("maximize", windowIcon(w.maximized ? "restore" : "max"), w.maximized ? "还原" : "最大化", () => run("window.maximize"), !windows, captionSize))
-          .child(button("close-window", windowIcon("close"), "关闭窗口", () => run("window.close"), !windows, captionSize)))));
+        .when(panelIcons && enabled.includes("changes"), el => el.child(panelButton("changes", "更改", "mods/changes/changes.svg"))))
+      .when(w?.buttons, el => el.child(h_flex().h(TAB_HEIGHT).self_end().items_center().ml(compact ? 0 : 16).gap(compact ? 4 : 8).flex_none()
+        .child(button("minimize", windowIcon("min"), "最小化", () => run("window.minimize"), !windows, captionSize))
+        .child(button("maximize", windowIcon(w.maximized ? "restore" : "max"), w.maximized ? "还原" : "最大化", () => run("window.maximize"), !windows, captionSize))
+        .child(button("close-window", windowIcon("close"), "关闭窗口", () => run("window.close"), !windows, captionSize))));
   }
 }

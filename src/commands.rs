@@ -105,6 +105,7 @@ pub const COMMANDS: &[Command] = &[
     cmd("app.zoom_out", &[], "Make everything smaller."),
     cmd("app.zoom_reset", &[], "Back to normal size."),
     cmd("app.update", &[], "Restart into the update Herdr downloaded (your terminals keep running)."),
+    cmd("app.reconnect_proxy", &[], "Reconnect the signed-in virtual machine using its latest assigned proxy."),
     cmd("app.logout", &[opt("confirmed")], "Sign out of the company account on this Mac."),
     cmd("app.restart", &[], "Restart Herdr without requiring a downloaded update (your terminals keep running)."),
     cmd("app.quit", &[], "Quit (macOS)."),

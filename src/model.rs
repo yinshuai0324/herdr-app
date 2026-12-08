@@ -54,6 +54,10 @@ impl Space {
         self.rest.get("ubuntuFolder").and_then(Value::as_str)
     }
 
+    pub fn has_split_locations(&self) -> bool {
+        self.is_remote() || self.ubuntu_folder().is_some()
+    }
+
     pub fn lan_host(&self) -> Option<&str> {
         if self.machine.is_some() {
             return None;
@@ -535,6 +539,12 @@ impl Model {
         self.tabs().find_map(|c| c.root.find(pane_id)).and_then(|n| n.terminal()).map(str::to_owned)
     }
 
+    pub fn is_ubuntu_guest_terminal(&self, address: &str) -> bool {
+        self.spaces.iter().filter(|s| s.ubuntu_folder().is_some())
+            .flat_map(|s| &s.tabs).flat_map(|tab| tab.root.terminals())
+            .any(|pane| pane.terminal() == Some(address) && !pane.local_terminal)
+    }
+
     pub fn pane_of(&self, address: &str) -> Option<String> {
         self.tabs().flat_map(|c| c.root.terminals()).find(|n| n.terminal() == Some(address)).map(|n| n.id.clone())
     }
@@ -735,6 +745,21 @@ mod tests {
         assert_eq!(folder_name(r"C:\Users\can\src\api", r"C:\Users\can"), "api");
         assert_eq!(folder_name(r"\\?\C:\Users\can\src\api\", r"C:\Users\can"), "api");
         assert_eq!(folder_name("C:/Users/can/src/web", r"C:\Users\can"), "web");
+    }
+
+    #[test]
+    fn ubuntu_image_paste_targets_the_guest_pane_only() {
+        let mut m = Model::default();
+        m.add_space("vm", "", "", Tab::new("c1", "", "guest", "t1"));
+        m.space_mut("vm").unwrap().rest.insert("ubuntuFolder".into(), json!(""));
+        let mut mac = pane("host", "t2");
+        mac.local_terminal = true;
+        assert!(m.split_with("guest", Axis::Row, mac));
+        m.add_space("local", "", "", Tab::new("c2", "", "other", "t3"));
+        assert!(m.is_ubuntu_guest_terminal("t1"));
+        for address in ["t2", "t3", "ssh/t1", "unknown"] {
+            assert!(!m.is_ubuntu_guest_terminal(address));
+        }
     }
 
     #[test]
