@@ -158,23 +158,36 @@ impl Network {
         let mut applied = self.claude_digest();
         let executor = cx.background_executor().clone();
         cx.background_executor().spawn(async move {
+            let interval = std::time::Duration::from_secs(60);
+            let mut next_refresh = std::time::Instant::now() + interval;
+            let mut configuring = false;
             loop {
-                executor.timer(std::time::Duration::from_secs(60)).await;
-                if matches!(refresh_claude_token(&email, &owner, &mut applied),
+                executor.timer(std::time::Duration::from_secs(3)).await;
+                let needs_account = crate::lan_workspace::image_needs_account();
+                let new_image = needs_account && !configuring;
+                configuring = needs_account;
+                if !new_image && std::time::Instant::now() < next_refresh { continue }
+                if matches!(refresh_claude_token(&email, &owner, &mut applied, needs_account),
                     Ok(false) | Err(Error::Expired | Error::Disabled)) { break }
+                next_refresh = std::time::Instant::now() + interval;
             }
         }).detach();
     }
 }
 
-fn refresh_claude_token(email: &str, owner: &str, applied: &mut Option<[u8; 32]>) -> Result<bool, Error> {
+fn refresh_claude_token(email: &str, owner: &str, applied: &mut Option<[u8; 32]>, configure_image: bool) -> Result<bool, Error> {
     let _lock = session_lock()?;
     // A different profile may now own the installation's Keychain entry.
     if !Keychain.load()?.is_some_and(|s| s.user.email().ok().as_deref() == Some(email)) { return Ok(false) }
     let Some(config) = (Client { base: BASE }).configuration(&Keychain)? else { return Ok(false) };
     if config.username != owner || config.email != email { return Ok(false) }
     let digest = config.claude_digest();
-    if digest != *applied {
+    if configure_image {
+        let payload = serde_json::to_vec(&config).map_err(|_| Error::Response)?;
+        let (progress, _) = std::sync::mpsc::channel();
+        crate::lan_workspace::configure_proxy(&payload, progress).map_err(|_| Error::Profile)?;
+        *applied = digest;
+    } else if digest != *applied {
         let payload = serde_json::to_vec(&serde_json::json!({
             "username": owner, "guestUsername": config.guest_username, "claudeOauthToken": config.claude_oauth_token,
         })).map_err(|_| Error::Response)?;

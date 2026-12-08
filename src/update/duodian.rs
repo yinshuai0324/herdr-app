@@ -69,7 +69,7 @@ impl Config {
             "lan-runtime/ubuntu/firewall.tar.gz", "lan-runtime/ubuntu/mihomo-linux.gz", "lan-runtime/ubuntu/mihomo-guest.py", "lan-runtime/ubuntu/claude-environment.py",
             "lan-runtime/ubuntu/managed-network.mjs", "lan-runtime/ubuntu/kernels.json",
             "lan-runtime/ubuntu/live-share.mjs", "lan-runtime/ubuntu/project-sftp.sb", "lan-runtime/ubuntu/sshfs.deb",
-            "lan-runtime/ubuntu/account-store.mjs", "lan-runtime/ubuntu/identity.mjs", "lan-runtime/ubuntu/disk.mjs", "lan-runtime/ubuntu/vm.mjs", "lan-runtime/ubuntu/images.json", "lan-runtime/ubuntu/node-runtime/bin/node", "lan-runtime/ubuntu/lima/bin/limactl",
+            "lan-runtime/ubuntu/account-store.mjs", "lan-runtime/ubuntu/identity.mjs", "lan-runtime/ubuntu/disk.mjs", "lan-runtime/ubuntu/image-cache.mjs", "lan-runtime/ubuntu/image-update.mjs", "lan-runtime/ubuntu/vm.mjs", "lan-runtime/ubuntu/images.json", "lan-runtime/ubuntu/node-runtime/bin/node", "lan-runtime/ubuntu/lima/bin/limactl",
             "lan-runtime/keychain", "lan-runtime/keychain-source.sha256",
         ] {
             if !resources.join(file).is_file() {

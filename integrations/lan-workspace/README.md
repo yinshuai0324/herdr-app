@@ -45,11 +45,11 @@ integrations/lan-workspace/publish-macos.zsh <版本号> <更新源目录> <签�
 
 客户端使用邮箱登录，界面展示 `user.realName`。邮箱绑定独立的 Ubuntu 系统账号，主机名为 `duodian`。旧登录会话通过服务端验证后沿用原有系统账号。每个账号首次登录时从缓存的基础镜像创建独立虚拟机。退出会停止该虚拟机，再次登录同一账号可恢复自己的磁盘、项目挂载和工作区。用 `whoami` 和 `hostname` 可验证。
 
-macOS 构建随包提供 Lima 的 VZ 驱动和引导程序使用的 Node。首次打开时，Apple Silicon Mac 从公司 OSS 下载预装 Git 的新加坡版 Ubuntu 24.04 LTS 镜像，Intel Mac 从 Canonical 下载 amd64 Minimal 云镜像。客户端核对镜像的 SHA-256，并检查代理内核。公司登录成功后，客户端启动虚拟机并应用服务端提供的代理配置，随后打开工作区。上游地址、架构和大小记录在 `ubuntu/images.json`。用公司镜像构建时，设置 `DUODIAN_UBUNTU_IMAGES` 指向相同结构的清单；镜像需支持 Lima、cloud-init、SSH、sudo、Python 3（含 PyYAML）、systemd/systemd-resolved、iproute2、TUN 和 VirtioFS。该配置用于新的实例。
+macOS 构建随包提供 Lima 的 VZ 驱动和引导程序使用的 Node。首次打开时，Apple Silicon Mac 从公司 OSS 下载预装 Git 的新加坡版 Ubuntu 24.04 LTS 镜像，Intel Mac 从 Canonical 下载 amd64 Minimal 云镜像。客户端核对镜像的 SHA-256，并检查代理内核。公司登录成功后，客户端启动虚拟机并应用服务端提供的代理配置，随后打开工作区。上游地址、架构和大小记录在 `ubuntu/images.json`。用公司镜像构建时，设置 `DUODIAN_UBUNTU_IMAGES` 指向相同结构的清单；镜像需支持 Lima、cloud-init、SSH、sudo、Python 3（含 PyYAML）、systemd/systemd-resolved、iproute2、TUN 和 VirtioFS。已创建的实例可在「设置 → 虚拟机」更新镜像并迁移主目录。
 
 新建虚拟环境终端的默认名称为「多点终端」。侧栏「本地虚拟环境」右侧的加号可以打开普通终端，或新建项目并选取 Mac 文件夹。已有的 VirtioFS 挂载继续可用。新文件夹通过 Lima 的 SSH 连接使用 SSHFS 实时读写，Mac 端的 SFTP 子进程仅获得所选目录的文件写权限。已有终端可继续运行，重新打开项目时会复用或恢复挂载。Ubuntu 镜像需提供 FUSE 3、GLib 和 dpkg-deb，SSHFS 客户端随应用分发。配置和镜像缓存在应用配置目录的 `ubuntu/`，虚拟机的持久磁盘保存在 `~/.duodian-vm/` 下按配置目录区分的实例中。
 
-制作带预装工具的公司镜像时，在同架构的 Linux 构建机上复制官方 QCOW2 镜像，用 `virt-customize -a 公司镜像.img --run provision.sh` 执行自己的安装脚本，再用 `qemu-img convert -O qcow2 -c 公司镜像.img 发布镜像.img` 压缩。把成品放到指定的 HTTPS 地址，将地址、成品的 SHA-256 和字节数填入构建清单。客户端首次下载的就是这份成品。安装脚本只加入项目需要的包；项目目录和用户代理在客户端运行时设置。
+制作带预装工具的公司镜像时，在同架构的 Linux 构建机上复制官方 QCOW2 镜像，用 `virt-customize -a 公司镜像.img --run provision.sh` 执行自己的安装脚本，再用 `qemu-img convert -O qcow2 -c 公司镜像.img 发布镜像.img` 压缩。Apple Silicon 发布时先上传固定名 `duodian-ubuntu-24.04.qcow2`，再上传用 `shasum -a 256 duodian-ubuntu-24.04.qcow2 > duodian-ubuntu-24.04.qcow2.sha256` 生成的同名校验文件。两者放在公司 OSS 的 `c/other/` 下。客户端首次下载的就是这份成品。安装脚本只加入项目需要的包；项目目录和用户代理在客户端运行时设置。
 
 ## Ubuntu 网络
 

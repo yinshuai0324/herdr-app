@@ -177,6 +177,12 @@ fn run_ubuntu_setup(action: &str, args: &[&str], private_input: Option<&[u8]>,
     Err(message.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or("环境准备失败，请重试。").chars().take(240).collect())
 }
 
+pub(crate) fn image_needs_account() -> bool {
+    std::fs::read(crate::mods::app_dir().join("ubuntu/state.json")).ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .is_some_and(|state| state["imageConfigPending"] == true)
+}
+
 pub fn ubuntu_ready() -> bool {
     std::fs::read(crate::mods::app_dir().join("ubuntu/state.json")).ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())

@@ -30,6 +30,15 @@ const DEFAULT_UI_FONT = "Geist";
 
 export default class Settings extends View {
   init(_props, cx) {
+    if (props()?.dialog === "resize-disk") {
+      this.handle = cx.focus_handle();
+      this.handle.focus();
+      this.diskInput = InputState.new({ placeholder: "输入目标容量" });
+      this.diskInput.on("change", (_e, cx) => { this.diskError = ""; cx.notify(); });
+      this.diskInput.on("submit", (_e, cx) => this.resizeDisk(cx));
+      this.readDisk(cx);
+      return;
+    }
     const asked = props()?.section;
     this.section = SECTIONS.some((s) => s.id === asked) ? asked : "look";
     this.picking = null; // "font" | "ui_font" | "wsl" while its list is open
@@ -53,8 +62,7 @@ export default class Settings extends View {
         if (edit?.action === "password") this.saveMachinePassword(edit.entry, this.sshPasswordInput.value(), cx);
       });
     }
-    this.diskInput = InputState.new({ placeholder: "输入目标容量" });
-    this.diskInput.on("change", (_e, cx) => { this.diskError = ""; cx.notify(); });
+    this.diskRevision = shared("duodian.disk-revision");
     this.person = {};
     this.raw = null;
     this.previews = Object.create(null);
@@ -76,7 +84,16 @@ export default class Settings extends View {
       if (this.section === "machines") await this.loadMachines();
       cx.notify();
     });
-    if (this.section === "vm") this.readDisk(cx);
+    if (this.section === "vm") this.openVirtualMachine(cx);
+    cx.timer.every(1200, cx => {
+      if (this.section !== "vm") return;
+      const revision = shared("duodian.disk-revision");
+      if (revision !== this.diskRevision && !this.diskBusy) {
+        this.diskRevision = revision;
+        this.readDisk(cx);
+      }
+      if (["running", "configuring"].includes(this.imageJob?.status)) this.refreshImage(cx);
+    });
     // After "立即检查": follow the look (the answer comes from the app), then
     // "Up to date" for a moment.
     cx.timer.every(300, (cx) => {
@@ -1120,19 +1137,73 @@ export default class Settings extends View {
     return JSON.parse(result.stdout);
   }
 
+  openVirtualMachine(cx) {
+    this.readDisk(cx);
+    this.refreshImage(cx);
+  }
+
+  refreshImage(cx, operation) {
+    if (this.imageRequest) return;
+    this.imageRequest = true;
+    cx.notify();
+    cx.spawn(async cx => {
+      try {
+        const job = operation
+          ? await this.diskCommand("begin-image", operation, this.imageJob?.digest ?? "")
+          : await this.diskCommand("image-status");
+        if (job.status === "updated" && this.imageJob?.status === "configuring") this.readDisk(cx);
+        this.imageJob = job;
+      } catch (e) { this.imageJob = { status: "error", message: e.message }; }
+      finally { this.imageRequest = false; cx.notify(); }
+    });
+  }
+
+  imageSettings(t) {
+    const job = this.imageJob ?? {};
+    const busy = this.imageRequest || job.status === "running" || this.diskBusy === "grow";
+    const confirm = job.status === "available" && !this.imageLater;
+    const panel = v_flex().w_full().child(this.heading(t, "系统镜像"));
+    const description = {
+      running: job.message || "正在准备更新…",
+      available: "新镜像已下载并通过校验。",
+      updated: "镜像已更新，用户主目录和项目挂载已恢复。",
+      current: "当前虚拟机已使用这个版本的镜像。",
+      configuring: Date.now() - job.timestamp < 90000 ? "正在重新应用当前账号的代理和终端凭据…" : "账号配置尚未完成，将自动重试。也可以重新打开客户端检查登录状态。",
+      error: job.message,
+    }[job.status] ?? "从服务器下载最新的 Ubuntu 基础镜像。";
+    const button = busy || confirm || (job.status === "configuring" && Date.now() - job.timestamp < 90000) ? div() : job.status === "configuring"
+      ? this.button(t, "st-image-restart", "重新打开", () => run("app.restart"))
+      : this.button(t, "st-image-update", "更新镜像", (_e, cx) => {
+          this.imageLater = false;
+          this.refreshImage(cx, "download");
+        });
+    panel.child(this.row(t, "Ubuntu 镜像", description, button));
+    if (confirm) {
+      panel.child(v_flex().w_full().pt(10).gap(10)
+        .child(div().text_size(12.5).text_color(t.muted).child("重建会停止当前账号的虚拟机和终端任务。用户主目录和项目挂载会迁入新系统，另行安装的系统软件需要重新安装。请先保存工作。"))
+        .child(h_flex().gap(8)
+          .child(this.button(t, "st-image-later", "稍后", (_e, cx) => { this.imageLater = true; cx.notify(); }))
+          .child(this.button(t, "st-image-apply", "重建并迁移", (_e, cx) => this.refreshImage(cx, "apply")))));
+    }
+    return panel;
+  }
+
   readDisk(cx) {
     if (this.diskBusy) return;
     this.diskBusy = "read";
     this.diskError = "";
     cx.spawn(async cx => {
-      try { this.disk = await this.diskCommand("disk-info"); }
+      try {
+        this.disk = await this.diskCommand("disk-info");
+        if (this.diskInput && !this.disk.pendingGiB) this.diskInput.focus();
+      }
       catch (e) { this.disk = null; this.diskError = e.message; }
       finally { this.diskBusy = null; cx.notify(); }
     });
   }
 
   resizeDisk(cx) {
-    if (this.diskBusy || !this.diskForm || !this.disk) return;
+    if (this.diskBusy || !this.diskInput || !this.disk) return;
     const target = String(this.disk.pendingGiB ?? this.diskInput.value()).trim();
     if (!/^[1-9][0-9]*$/.test(target) || !Number.isSafeInteger(Number(target) * 1024 ** 3) ||
         (!this.disk.pendingGiB && Number(target) <= this.disk.capacityGiB)) {
@@ -1142,52 +1213,67 @@ export default class Settings extends View {
     }
     this.diskBusy = "grow";
     this.diskError = "";
-    this.diskNotice = "";
-    this.diskForm = false;
     cx.notify();
     cx.spawn(async cx => {
       try {
         this.disk = await this.diskCommand("resize-disk", target);
-        this.diskNotice = "扩容完成，虚拟机已启动。";
+        notify({ title: `扩容完成，当前容量 ${this.disk.capacityGiB} GiB` });
+        this.close();
       } catch (e) {
         this.diskError = e.message;
         try { this.disk = await this.diskCommand("disk-info"); } catch { this.disk = null; }
       } finally {
+        setShared("duodian.disk-revision", Date.now());
         this.diskBusy = null;
         cx.notify();
       }
     });
   }
 
+  diskDialog(t) {
+    const disk = this.disk;
+    const pending = disk?.pendingGiB;
+    const growing = this.diskBusy === "grow";
+    const panel = v_flex().id("st-vm-dialog").track_focus(this.handle)
+      .w_full().p(20).gap(12).rounded(10).overflow_hidden().bg(t.popover).text_color(t.foreground)
+      .when(growing, el => el.on_action("overlay.close", (_e, cx) => cx.stop_propagation()))
+      .child(div().text_size(16).font_semibold().child("虚拟磁盘扩容"));
+    if (disk) {
+      panel.child(div().text_size(12.5).text_color(t.muted).child(`当前容量 ${disk.capacityGiB} GiB`));
+      if (!growing) {
+        panel.child(v_flex().gap(6)
+          .child(div().text_size(13).child(pending ? `目标总容量 ${pending} GiB` : "目标总容量（GiB）"))
+          .when(!pending, el => el.child(Input.new(this.diskInput).w_full().h(36).px(10).rounded(7)
+            .border_1().border_color(t.input).bg(t.background).text_size(13).text_color(t.foreground))));
+      }
+      panel.child(div().text_size(12.5).line_height("18px").text_color(t.muted).child(growing
+        ? "正在扩容并验证 Ubuntu 根分区…"
+        : "虚拟机会重启，正在运行的终端任务会中断。请先保存工作。"));
+    } else if (this.diskBusy) {
+      panel.child(div().text_size(13).text_color(t.muted).child("正在读取容量…"));
+    }
+    if (this.diskError) panel.child(div().text_size(12.5).text_color(t.blocked).child(this.diskError));
+    if (!growing) panel.child(h_flex().pt(4).gap(8).justify_end()
+      .child(this.button(t, "st-vm-cancel", "取消", () => this.close()))
+      .when(!this.diskBusy, el => el.child(disk
+        ? this.button(t, "st-vm-confirm", pending ? "继续扩容" : "重启并扩容", (_e, cx) => this.resizeDisk(cx)).bg(t.solid).text_color(t.solid_foreground).hover(s => s.bg(t.solid).opacity(0.88))
+        : this.button(t, "st-vm-retry", "重试", (_e, cx) => this.readDisk(cx)))));
+    return panel;
+  }
+
   virtualMachine(t) {
     const disk = this.disk;
     const pending = disk?.pendingGiB;
     const panel = v_flex().w_full().child(this.heading(t, "存储空间"));
-    const openForm = (_e, cx) => {
-      this.diskError = "";
-      this.diskNotice = "";
-      this.diskInput.set_value("");
-      this.diskForm = true;
-      if (!pending) this.diskInput.focus();
-      cx.notify();
-    };
-    const action = this.diskBusy || this.diskForm ? div() : disk
-      ? this.button(t, "st-vm-grow", pending ? "继续扩容…" : "扩容…", openForm)
+    const openForm = () => openOverlay({ mod: "frame-settings", kind: "dialog",
+      modal: true, width: 390, props: { dialog: "resize-disk" } });
+    const imageBusy = ["running", "configuring"].includes(this.imageJob?.status) || (this.imageJob?.status === "available" && !this.imageLater);
+    const action = this.diskBusy || imageBusy ? div() : disk
+      ? this.button(t, "st-vm-grow", pending ? "继续扩容" : "扩容", openForm)
       : this.button(t, "st-vm-refresh", "重试", (_e, cx) => this.readDisk(cx));
     panel.child(this.row(t, "虚拟磁盘", disk ? `当前容量 ${disk.capacityGiB} GiB` : this.diskBusy ? "正在读取容量…" : null, action));
-    if (this.diskForm && disk) {
-      panel.child(v_flex().w_full().pt(14).gap(10)
-        .child(div().text_size(13).text_color(t.foreground).child(pending ? `继续扩容至 ${pending} GiB` : "目标总容量（GiB）"))
-        .when(!pending, el => el.child(Input.new(this.diskInput).w(170).h(32).px(10).rounded(7)
-          .border_1().border_color(t.input).bg(t.background).text_size(13).text_color(t.foreground)))
-        .child(div().text_size(12.5).text_color(t.muted).child(pending ? "继续扩容时可能需要重启虚拟机。请先保存工作。" : "虚拟机会重启，正在运行的终端任务会中断。请先保存工作。"))
-        .child(h_flex().gap(8)
-          .child(this.button(t, "st-vm-cancel", "取消", (_e, cx) => { this.diskForm = false; this.diskError = ""; cx.notify(); }))
-          .child(this.button(t, "st-vm-confirm", pending ? "继续扩容" : "重启并扩容", (_e, cx) => this.resizeDisk(cx)))));
-    }
-    const detail = this.diskError || (this.diskBusy === "grow" ? "正在扩容并验证 Ubuntu 根分区…" : this.diskNotice);
-    if (detail) panel.child(div().pt(10).text_size(12.5).text_color(this.diskError ? t.blocked : t.muted).child(detail));
-    return panel;
+    if (this.diskError) panel.child(div().pt(10).text_size(12.5).text_color(t.blocked).child(this.diskError));
+    return panel.child(div().h(18)).child(this.imageSettings(t));
   }
 
   about(t, version) {
@@ -1206,6 +1292,7 @@ export default class Settings extends View {
 
   render(cx) {
     const t = theme();
+    if (this.diskInput) return this.diskDialog(t);
     const u = updates();
     const waiting = Boolean(u.app.ready || (u.core.ready && !u.core.managed));
     const viewport = globalThis.window.viewport_size();
@@ -1230,9 +1317,8 @@ export default class Settings extends View {
             .bg(on ? t.raised : "#00000000")
             .hover((st) => st.bg(t.hover))
             .on_click((_e, cx) => {
-              if (s.id !== this.section) this.diskForm = false;
               this.section = s.id;
-              if (s.id === "vm") this.readDisk(cx);
+              if (s.id === "vm") this.openVirtualMachine(cx);
               this.picking = null;
               this.machineEdit = null;
               this.handle.focus();

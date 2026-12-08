@@ -129,6 +129,7 @@ impl Drop for Staged {
 
 #[derive(Default)]
 struct Calls {
+    image_status: Option<Value>,
     unexpected: Vec<String>,
     effects: Vec<(String, Vec<Value>)>,
     shared: BTreeMap<String, Value>,
@@ -240,6 +241,8 @@ fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostMod
             let reply = match name {
                 "readTextFile" if first == "/fixture/app/mods/lan-workspace/runtime.json" =>
                     Some(json!(r#"{"node":"/fixture/node","ubuntu":"/fixture/vm.mjs"}"#)),
+                "exec" if first == "/fixture/node" && strings(a.get(1)) == ["/fixture/vm.mjs", "/fixture/app", "image-status"] =>
+                    Some(json!({"code":0, "stdout":calls.borrow().image_status.clone().unwrap_or_else(|| json!({"status":"idle"})).to_string(), "stderr":""})),
                 "exec" if first == "/fixture/node" && strings(a.get(1)) == ["/fixture/vm.mjs", "/fixture/app", "disk-info"] =>
                     Some(json!({"code":0, "stdout":r#"{"capacityGiB":20,"pendingGiB":null}"#, "stderr":""})),
                 "readTextFile" if first == "/fixture/app/settings.json" || first == "/fixture/.ssh/config" => Some(Value::Null),
@@ -1512,23 +1515,33 @@ fn settings_vm_shows_current_disk_and_requires_confirmation(cx: &mut TestAppCont
     p["section"] = json!("vm");
     let calls = Rc::new(RefCell::new(Calls::default()));
     calls.borrow_mut().shared.insert("duodian.ubuntu".into(), json!(true));
-    let mut values = fixture(false, p, updates("current", "current"));
-    values.insert("unavailableLayoutOptions".into(), json!({}));
-    let policy = Policy::new().with_host_module(module(values, calls.clone())).unwrap();
-    let window = cx.add_window(|_, _| Empty);
-    let root = staged.wrapper("frame/settings", "this.diskForm = true;");
-    let mut session = window.update(cx, |_, window, cx| {
-        DescriptionSession::load(ShellRuntime::new_isolated().unwrap(), root, policy, window, cx).unwrap()
-    }).unwrap();
-    cx.run_until_parked();
-    window.update(cx, |_, window, cx| {
-        let tree = session.describe(window, cx).unwrap();
-        for text in ["st-s-vm", "当前容量 20 GiB", "目标总容量", "终端任务会中断", "重启并扩容", "st-vm-cancel"] {
-            assert!(tree.contains(text), "missing {text}: {tree}");
-        }
-        window.remove_window();
-    }).unwrap();
-    // The fixture permits disk-info only. Opening the confirmation must never stop the guest.
+    for (disk_form, status, expected) in [
+        (true, "idle", vec!["st-vm-dialog", "虚拟磁盘扩容", "当前容量 20 GiB", "目标总容量", "终端任务会中断", "重启并扩容", "st-vm-cancel"]),
+        (false, "idle", vec!["st-vm-grow", "系统镜像", "st-image-update", "更新镜像"]),
+        (false, "available", vec!["新镜像已下载并通过校验", "用户主目录和项目挂载", "st-image-later", "重建并迁移"]),
+    ] {
+        calls.borrow_mut().image_status = Some(json!({ "status": status }));
+        let mut dialog_props = p.clone();
+        if disk_form { dialog_props["dialog"] = json!("resize-disk"); }
+        let mut values = fixture(false, dialog_props, updates("current", "current"));
+        values.insert("unavailableLayoutOptions".into(), json!({}));
+        let policy = Policy::new().with_host_module(module(values, calls.clone())).unwrap();
+        let window = cx.add_window(|_, _| Empty);
+        let root = staged.wrapper("frame/settings", "");
+        let mut session = window.update(cx, |_, window, cx| {
+            DescriptionSession::load(ShellRuntime::new_isolated().unwrap(), root, policy, window, cx).unwrap()
+        }).unwrap();
+        cx.run_until_parked();
+        window.update(cx, |_, window, cx| {
+            let tree = session.describe(window, cx).unwrap();
+            for text in expected { assert!(tree.contains(text), "missing {text}: {tree}"); }
+            assert_eq!(tree.contains("st-vm-dialog"), disk_form);
+            assert_eq!(tree.contains("系统镜像"), !disk_form);
+            assert!(!tree.contains("扩容…"));
+            window.remove_window();
+        }).unwrap();
+    }
+    // The fixture permits read-only VM queries only. Opening the confirmation must never stop the guest.
     assert!(calls.borrow().unexpected.is_empty(), "{:?}", calls.borrow().unexpected);
 }
 

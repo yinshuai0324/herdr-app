@@ -88,6 +88,7 @@ let record = false;
 let platform = "linux";
 let wslList: { code: number; stdout: string; stderr: string } | Error;
 const commands: string[] = [];
+const openedOverlays: unknown[] = [];
 let otherLayouts: Record<string, { title?: string }> = {};
 const makeElement = () => record ? recordElement() : element;
 let unavailable: Record<string, unknown> = {};
@@ -102,6 +103,7 @@ const values: Record<string, any> = {
   svg: makeElement,
   Popup: { new: makeElement },
   window: () => ({ platform }),
+  openOverlay: (spec: unknown) => { openedOverlays.push(spec); return "test-dialog"; },
   updates: () => ({ core: { version: "0.1.22" } }),
   hc: async () => ({ code: 0, stdout: '{"machines":[]}', stderr: "" }),
   exec: async () => {
@@ -411,4 +413,20 @@ test("Settings saves Windows as no distro", async () => {
   await settled((cx) => view.selectWsl(null, cx));
   expect(view.person).toEqual({ font: "Geist" });
   expect(JSON.parse(disk.raw!)).toEqual({ font: "Geist" });
+});
+
+test("disk resize opens a separate centered dialog without starting a resize", () => {
+  record = true;
+  openedOverlays.length = 0;
+  try {
+    const view = new Settings();
+    view.disk = { capacityGiB: 20, pendingGiB: null };
+    const settings = view.virtualMachine({});
+    const button = control(settings, "st-vm-grow");
+    expect(button?.items).toContain("扩容");
+    expect(control(settings, "st-vm-confirm")).toBeUndefined();
+    button!.click!(null, {});
+    expect(openedOverlays).toEqual([{ mod: "frame-settings", kind: "dialog", modal: true,
+      width: 390, props: { dialog: "resize-disk" } }]);
+  } finally { record = false; }
 });

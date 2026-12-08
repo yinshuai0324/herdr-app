@@ -64,11 +64,11 @@ test('Apple Silicon uses the Singapore image on OSS and Intel uses the amd64 Min
   const images = JSON.parse(await readFile(new URL('./images.json', import.meta.url)))
   const arm = imageFor(images, 'arm64')
   assert.equal(new URL(arm.url).hostname, 'app-build-apk.oss-cn-shenzhen.aliyuncs.com')
-  assert.match(new URL(arm.url).pathname, /\/duodian-ubuntu-24\.04-sg-arm64-\d{8}\.qcow2$/)
-  assert.ok(Number.isSafeInteger(arm.size) && arm.size > 0)
+  assert.match(new URL(arm.url).pathname, /\/duodian-ubuntu-24\.04\.qcow2$/)
+  assert.equal(arm.checksumUrl, arm.url + '.sha256')
   assert.match(imageFor(images, 'x64').url, /\/ubuntu-24\.04-minimal-cloudimg-amd64\.img$/)
   assert.throws(() => imageFor({}, 'arm64'))
-  assert.throws(() => imageFor({ arm64: { ...images.arm64, sha256: '' } }, 'arm64'))
+  assert.throws(() => imageFor({ arm64: { url: arm.url, sha256: '' } }, 'arm64'))
 })
 
 test('first boot shares no host files and needs no apt downloads before proxy setup', () => {

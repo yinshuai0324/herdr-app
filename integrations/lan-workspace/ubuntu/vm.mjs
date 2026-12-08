@@ -1,5 +1,4 @@
 import { createHash } from 'node:crypto'
-import { createReadStream } from 'node:fs'
 import { lookup } from 'node:dns/promises'
 import { isIP } from 'node:net'
 import { access, mkdir, readFile, realpath, rename, rm, stat } from 'node:fs/promises'
@@ -11,6 +10,8 @@ import { configureAccount, readAccount } from './managed-network.mjs'
 import { accountStore, baseFor, save, vmHomeFor } from './account-store.mjs'
 import { ensureProject } from './live-share.mjs'
 import { manageDisk } from './disk.mjs'
+import { prepareImage, matchesDigest } from './image-cache.mjs'
+import { imageUpdate } from './image-update.mjs'
 import { guestIdentity, loginName } from './identity.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -19,16 +20,10 @@ const exists = async path => access(path).then(() => true, () => false)
 const json = async path => JSON.parse(await readFile(path, 'utf8'))
 export function imageFor(manifest, arch) {
   const image = manifest[arch]
-  if (!image || !/^https:\/\//.test(image.url) || !/^[a-f0-9]{64}$/.test(image.sha256)) {
+  if (!image || !/^https:\/\//.test(image.url) || !(image.checksumUrl === image.url + '.sha256' || /^[a-f0-9]{64}$/.test(image.sha256))) {
     throw new Error('此架构缺少有效的 Ubuntu 镜像地址或 SHA-256。')
   }
   return image
-}
-
-async function matchesDigest(path, expected) {
-  const hash = createHash('sha256')
-  for await (const chunk of createReadStream(path)) hash.update(chunk)
-  return hash.digest('hex') === expected
 }
 
 // Read the same expiring nftables set that admits guest traffic. A running
@@ -257,14 +252,16 @@ async function main() {
   }
   const stateFile = join(data, 'state.json')
   const state = await exists(stateFile) ? await json(stateFile) : { ready: false, projects: [] }
+  state.projects ??= []
   const config = join(vmHome, instance, 'lima.yaml')
   const phase = (text, fraction, downloading = false) => save(join(data, 'progress.json'), { text, fraction, downloading })
   async function start() {
     if (!await exists(config)) throw new Error('请先完成 Ubuntu 初始化。')
     await ctl('start', '--tty=false', '--timeout=5m', instance)
   }
+  const lockTimeout = { 'begin-image': '2', 'account-proxy': '20', 'claude-token': '20', 'resize-disk': '20' }
   const lockArgs = (operation, ...params) => [
-    '-k', '-t', ['account-proxy', 'claude-token', 'resize-disk'].includes(operation) ? '20' : '540', join(cache, 'vm.lock'), process.execPath, fileURLToPath(import.meta.url),
+    '-k', '-t', lockTimeout[operation] ?? '540', join(cache, 'vm.lock'), process.execPath, fileURLToPath(import.meta.url),
     profile, 'locked-' + operation, ...params,
   ]
   const locked = (operation, ...params) => spawnSync('/usr/bin/lockf', lockArgs(operation, ...params), { env, stdio: 'inherit' })
@@ -273,7 +270,7 @@ async function main() {
     process.exitCode = await boundedSetup('/usr/bin/lockf', lockArgs(action), env)
     return
   }
-  if (['download', 'select-account', 'logout', 'boot', 'mount', 'ensure', 'resize-disk'].includes(action)) {
+  if (['download', 'select-account', 'logout', 'boot', 'mount', 'ensure', 'resize-disk', 'begin-image'].includes(action)) {
     const p = locked(action, ...args)
     if (p.error) throw p.error
     process.exitCode = p.status ?? 1
@@ -298,6 +295,74 @@ async function main() {
   const bootName = action === 'locked-boot' ? loginName(args[1] ?? state.pendingGuestUsername ?? state.guestUsername ?? args[0]) : null
   if (bootName && args[0] !== owner) throw new Error('当前账号与虚拟环境不匹配。')
   const identity = guestIdentity({ ctl, instance, config, state, saveState: value => save(stateFile, value) })
+  const roots = state.mountRoots ?? mountsFor(state.projects).map(mount => mount.location)
+  const guest = (params, input) => command(lima, ['shell', '--workdir=/', instance, ...params], env, input)
+  const update = imageUpdate({ vmHome, instance, state, stateFile, owner, ctl, start, template, identity, ensureFirewall, phase,
+    async restoreProjects() {
+      for (const folder of state.projects) {
+        const { mount, cwd } = projectFor(folder, roots)
+        await ensureProject(mount, cwd, guest, env)
+      }
+    },
+  })
+  const imageCache = async opts => prepareImage({
+    source: imageFor(await json(join(here, 'images.json')), process.arch),
+    cache, phase, command: (program, args) => command(program, args, env), ...opts,
+  })
+  const jobFile = join(data, 'image-job.json')
+  async function imageJob() {
+    const job = await exists(jobFile) ? await json(jobFile) : { status: 'idle' }
+    if (state.imageConfigPending) return { status: 'configuring', timestamp: job.timestamp ?? 0 }
+    if (job.status === 'running') {
+      try { process.kill(job.pid, 0) }
+      catch (e) {
+        if (e.code !== 'ESRCH') throw e
+        return { status: 'error', message: '镜像更新已中断，请重试。' }
+      }
+      job.message = (await json(join(data, 'progress.json')).catch(() => ({}))).text
+    }
+    return job
+  }
+  if (action === 'image-status') {
+    console.log(JSON.stringify(await imageJob()))
+    return
+  }
+  if (action === 'locked-begin-image') {
+    const [operation, digest] = args
+    const previous = await imageJob()
+    if (previous.status === 'running' || previous.status === 'configuring') { console.log(JSON.stringify(previous)); return }
+    if (operation !== 'download' && !(operation === 'apply' && previous.status === 'available' && previous.digest === digest)) {
+      throw Error('请先重新下载并校验镜像。')
+    }
+    await phase(operation === 'download' ? '正在获取镜像版本…' : '正在检查虚拟机…')
+    const child = spawn('/usr/bin/lockf', lockArgs('image-job', operation, digest ?? ''), { env, detached: true, stdio: 'ignore' })
+    await new Promise((ok, fail) => { child.once('spawn', ok); child.once('error', fail) })
+    child.unref()
+    const job = { status: 'running', pid: child.pid, operation }
+    await save(jobFile, job)
+    console.log(JSON.stringify(job))
+    return
+  }
+  if (action === 'locked-image-job') {
+    try {
+      await update.recover()
+      const applying = args[0] === 'apply'
+      const image = await imageCache({ refresh: !applying, download: !applying })
+      if (applying && (image.sha256 !== args[1] || !await matchesDigest(image.disk, image.sha256))) {
+        throw Error('镜像缓存已改变，请重新下载并确认更新。')
+      }
+      const info = JSON.parse(await ctl('list', '--json', instance))
+      const same = state.imageSha256 === image.sha256 || info.config.images?.[0]?.digest === 'sha256:' + image.sha256
+      let status = same ? 'current' : 'available'
+      if (applying && !same) {
+        await update.apply(image)
+        status = 'configuring'
+      }
+      await save(jobFile, { status, digest: image.sha256, timestamp: Date.now() })
+    } catch (e) { await save(jobFile, { status: 'error', message: e.message }) }
+    return
+  }
+  if (['locked-boot', 'locked-account-proxy', 'locked-claude-token', 'locked-mount', 'locked-ensure', 'locked-resize-disk'].includes(action)) await update.recover()
   if (action === 'locked-download' || action === 'locked-boot') {
     if (action === 'locked-download') {
       await access(lima, 1)
@@ -309,43 +374,14 @@ async function main() {
       await identity.verify(owner, bootName)
       return
     }
-    const image = imageFor(await json(join(here, 'images.json')), process.arch)
-    const disk = join(cache, image.sha256 + '.img')
-    const cached = await exists(disk)
-    if (cached && action === 'locked-download') await phase('正在校验 Ubuntu 镜像…')
-    if (!cached || (action === 'locked-download' && !await matchesDigest(disk, image.sha256))) {
-      if (action !== 'locked-download') throw new Error('请重新下载镜像。')
-      const part = disk + '.part'
-      const reportDownload = async () => {
-        const size = await stat(part).then(s => s.size, () => 0)
-        const hasTotal = Number.isSafeInteger(image.size) && image.size > 0
-        await phase('下载镜像 · ' + Math.floor(size / 1048576) + ' MiB' + (hasTotal ? ' / ' + Math.ceil(image.size / 1048576) + ' MiB' : ''),
-          hasTotal ? Math.min(size / image.size, 1) : undefined, true)
-      }
-      await reportDownload()
-      let pending
-      const progress = setInterval(() => {
-        if (!pending) pending = reportDownload().catch(() => {}).finally(() => { pending = undefined })
-      }, 800)
-      try {
-        await command('/usr/bin/curl', ['--fail', '--silent', '--show-error', '--location',
-          '--proto', '=https', '--proto-redir', '=https', '--connect-timeout', '20',
-          '--speed-time', '60', '--speed-limit', '1024', '--continue-at', '-', '--output', part, image.url], env)
-      } finally {
-        clearInterval(progress)
-        await pending
-      }
-      await phase('正在校验镜像…')
-      if (!await matchesDigest(part, image.sha256)) {
-        await rm(part)
-        throw new Error('镜像校验失败，请重新下载。')
-      }
-      await rename(part, disk)
-    }
+    await phase('正在校验 Ubuntu 镜像…')
+    const image = await imageCache({ download: action === 'locked-download' })
+    const disk = image.disk
     if (action === 'locked-boot') {
       const source = join(data, 'template.yaml')
       await save(source, template(image, disk, [], bootName))
       await ctl('create', '--tty=false', '--name=' + instance, source)
+      state.imageSha256 = image.sha256
       await identity.verify(owner, bootName)
     }
     return
@@ -379,7 +415,12 @@ async function main() {
       ensure: () => { report('firewall-verify'); return guestNetwork('ensure') },
       apply: (fingerprint, raw) => applyProxy(raw, fingerprint, addresses, account.expectedIp),
     }, addresses)
+    delete state.imageConfigPending
     await save(stateFile, { ...state, ready: true, network: 'protected' })
+    if (await exists(join(vmHome, '_image-update', 'journal.json'))) {
+      await save(jobFile, { status: 'updated', digest: state.imageSha256 })
+      await update.recover({ proxyReady: true })
+    }
     return
   }
   if (!state.ready) throw new Error('请先完成 Ubuntu 代理设置。')
@@ -391,10 +432,6 @@ async function main() {
     console.log(JSON.stringify(disk))
     return
   }
-  // Older workspaces recorded projects only. Their original VirtioFS roots
-  // continue to work alongside live mounts in the same running VM.
-  const roots = state.mountRoots ?? mountsFor(state.projects).map(mount => mount.location)
-  const guest = (params, input) => command(lima, ['shell', '--workdir=/', instance, ...params], env, input)
   if (action === 'locked-ensure' || action === 'locked-mount') {
     if ((state.profileId ?? state.guestUsername) !== owner) throw new Error('虚拟环境用户不匹配。')
     if (state.pendingGuestUsername) await identity.verify(owner, state.pendingGuestUsername)
