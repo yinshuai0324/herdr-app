@@ -18,6 +18,20 @@ node_binary="$(command -v node)"
 feed_url="${4:-$("$node_binary" -e 'process.stdout.write(require("node:url").pathToFileURL(process.argv[1]).href)' "$feed_dir")}"
 [[ "$feed_url" != *'?'* && "$feed_url" != *'#'* ]]
 [[ "$feed_url" == https://* || "$feed_url" == file:///* ]]
+bundle_id=dev.herdr.lan.zh
+display_name=多点终端
+preview=${DUODIAN_PREVIEW:-0}
+case "$preview" in
+  1)
+    normalized_feed="${feed_url:l}"
+    normalized_feed="${normalized_feed%/}"
+    [[ "${normalized_feed%.git}" != https://github.com/yinshuai0324/herdr-app ]] || { print -u2 '预览版不能使用多点终端的正式更新源。'; exit 1; }
+    bundle_id=dev.herdr.lan.zh.preview
+    display_name=多点终端预览版
+    ;;
+  0) ;;
+  *) print -u2 'DUODIAN_PREVIEW 仅支持 0 或 1。'; exit 1 ;;
+esac
 archive_name=duodian-macos-aarch64.tar.gz
 release_dir="$feed_dir/app/$version"
 [[ ! -e "$release_dir" ]] || { print -u2 "版本 $version 已发布。请使用更高的版本号。"; exit 1; }
@@ -68,14 +82,6 @@ fi
    && -f "$inputs/runtime/ubuntu/live-share.mjs" && -f "$inputs/runtime/ubuntu/project-sftp.sb" && -f "$inputs/runtime/ubuntu/sshfs.deb"
    && -f "$inputs/runtime/ubuntu/account-store.mjs" && -f "$inputs/runtime/ubuntu/managed-network.mjs" && -f "$inputs/runtime/ubuntu/kernels.json"
    && -f "$inputs/runtime/ubuntu/firewall.tar.gz" && -f "$inputs/runtime/ubuntu/mihomo-linux.gz" && -f "$inputs/runtime/ubuntu/mihomo-guest.py" && -f "$inputs/runtime/ubuntu/claude-environment.py" ]]
-bundle_id=dev.herdr.lan.zh
-display_name=多点终端
-preview=${DUODIAN_PREVIEW:-0}
-case "$preview" in
-  1) bundle_id=dev.herdr.lan.zh.preview; display_name=多点终端预览版 ;;
-  0) ;;
-  *) print -u2 'DUODIAN_PREVIEW 仅支持 0 或 1。'; exit 1 ;;
-esac
 app="$work/多点终端.app"
 resources="$app/Contents/Resources"
 mkdir -p "$app/Contents/MacOS" "$resources" "$pending/version"
@@ -121,6 +127,9 @@ cat > "$app/Contents/Info.plist" <<PLIST
 PLIST
 scripts/mac-sign "$app"
 /usr/bin/codesign --verify --deep --strict "$app"
+if [[ "$preview" == 0 ]]; then
+  "$integration/create-dmg.zsh" "$app" "$version" "$pending/version/Duodian-Terminal-${version}-arm64.dmg"
+fi
 COPYFILE_DISABLE=1 /usr/bin/tar -czf "$pending/version/$archive_name" -C "$work" '多点终端.app'
 sha="$(/usr/bin/shasum -a 256 "$pending/version/$archive_name" | cut -d' ' -f1)"
 "$node_binary" -e 'process.stdout.write(JSON.stringify({product:"duodian-terminal",version:process.argv[1],target:"macos-aarch64",sha256:process.argv[2]}))' "$version" "$sha" > "$work/release.json"

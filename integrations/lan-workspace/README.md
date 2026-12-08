@@ -29,8 +29,7 @@ integrations/lan-workspace/publish-macos.zsh <版本号> <更新源目录> <签�
 `app/<版本号>/` 内的安装包，再发布 `app/latest.json`。私钥留在发布机。
 
 公开下载也可以用 GitHub Releases。打包时将 `https://github.com/所有者/仓库` 作为第四个参数，
-再把 `app/<版本号>/` 中的 `duodian-latest.json` 和
-`duodian-macos-aarch64.tar.gz` 一起上传到 `v<版本号>` 的正式 Release。
+正式 Release 同时提供 `Duodian-Terminal-<版本号>-arm64.dmg` 供用户拖入「应用程序」安装，以及供客户端自动更新的 `duodian-latest.json` 和 `duodian-macos-aarch64.tar.gz`。
 切换来源时，首次安装绑到 GitHub 仓库的签名包，原工作台配置目录与签名私钥沿用。
 
 推送到 `yinshuai0324/herdr-app` 的 `feat/lan-workspace-preview` 分支会触发

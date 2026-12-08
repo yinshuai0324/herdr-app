@@ -145,7 +145,8 @@ jobs:
           tag="v$VERSION"
           [[ "$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)" == "$BASE_TAG" ]]
           assets="$RUNNER_TEMP/duodian-feed/app/$VERSION"
-          files=("$assets/duodian-macos-aarch64.tar.gz" "$assets/duodian-latest.json")
+          dmg="Duodian-Terminal-${VERSION}-arm64.dmg"
+          files=("$assets/$dmg#多点终端 $VERSION 安装包（Apple Silicon）" "$assets/duodian-macos-aarch64.tar.gz" "$assets/duodian-latest.json")
           notes="$RUNNER_TEMP/duodian-release-notes.md"
           awk -v version="$VERSION" '
             index($0, "## [" version "] - ") == 1 { found = 1; next }
@@ -155,6 +156,9 @@ jobs:
           if ! grep -q '^- ' "$notes"; then
             printf '多点终端 %s（Apple Silicon）\n' "$VERSION" > "$notes"
           fi
+          printf '[下载 macOS 安装包（Apple Silicon）](https://github.com/%s/releases/download/%s/%s)\n\n' "$GITHUB_REPOSITORY" "$tag" "$dmg" > "$notes.with-link"
+          cat "$notes" >> "$notes.with-link"
+          mv "$notes.with-link" "$notes"
           if previous="$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft,targetCommitish 2>/dev/null)"; then
             [[ "$(jq -r '.isDraft' <<< "$previous")" == true ]]
             [[ "$(jq -r '.targetCommitish' <<< "$previous")" == "$GITHUB_SHA" ]]
