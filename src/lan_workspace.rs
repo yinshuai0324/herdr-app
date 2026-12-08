@@ -98,7 +98,7 @@ pub(crate) fn wait_for_proxy(assigned: std::net::IpAddr) -> Result<(), String> {
         if std::time::Instant::now() >= deadline { break }
         std::thread::sleep(std::time::Duration::from_secs(1));
     }
-    Err(format!("未能验证代理出口 IP {assigned}，虚拟机已断网。"))
+    Err(format!("代理出口 IP {assigned} 验证超时。"))
 }
 
 pub(crate) fn ubuntu_proxy_status(assigned: Option<std::net::IpAddr>) -> Value {

@@ -8,7 +8,7 @@ use gpui_base::input::{Input, InputEvent, InputState};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq)]
-enum Step { Environment, CheckSession, Login, Config, Prepare(Phase), Forget }
+enum Step { Environment, CheckSession, Login, Config, Prepare(Phase), Offline, Forget }
 
 #[derive(Clone, Copy, PartialEq, PartialOrd)]
 enum Phase { Select, Boot, Proxy }
@@ -89,7 +89,22 @@ pub fn open(startup_error: Option<String>, cx: &mut App) {
     });
 }
 
-enum Next { Login, Fetch, Configure(Network), Prepare(Phase), Reopen, Ready(SignedInUser) }
+enum Next { Login, Fetch, Configure(Network), Prepare(Phase), Reopen, Ready, Offline(String) }
+
+// Provisioning errors can include a failed firewall install. Only offer offline
+// access once provisioning succeeded and the remaining check is proxy reachability.
+fn prepare_proxy(
+    assigned: Option<std::net::IpAddr>,
+    configure: impl FnOnce() -> Result<(), String>,
+    verify: impl FnOnce(std::net::IpAddr) -> Result<(), String>,
+) -> Result<Next, String> {
+    configure()?;
+    let result = assigned.ok_or_else(|| "当前账号未分配代理 IP，请联系管理员。".to_owned()).and_then(verify);
+    Ok(match result {
+        Ok(()) => Next::Ready,
+        Err(reason) => Next::Offline(reason),
+    })
+}
 
 impl Startup {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -114,6 +129,15 @@ impl Startup {
         self.network = None;
         self.password.update(cx, |s, cx| s.set_value("", window, cx));
         self.email.update(cx, |s, cx| s.focus(window, cx));
+    }
+
+    fn open_workbench(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(network) = self.network.take() else { return };
+        network.watch_claude_token(cx);
+        cx.set_global(SignedInUser {
+            username: network.username.clone(), display_name: network.display_name.clone(), expected_ip: network.expected_ip,
+        });
+        crate::start_workbench(Some(window), cx);
     }
 
     fn advance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -198,6 +222,8 @@ impl Startup {
                     }
                     Step::CheckSession | Step::Config => company_account::configuration()
                         .map(|config| config.map_or(Next::Login, Next::Configure)).map_err(account_error),
+                    Step::Offline => crate::lan_workspace::ubuntu_setup("disconnect-proxy", None)
+                        .map(|()| Next::Ready).map_err(|_| (false, "无法确认虚拟机已断网，请重试。".to_owned())),
                     Step::Forget => company_account::logout().map(|()| Next::Login).map_err(account_error),
                     Step::Prepare(phase) => {
                         let network = network.ok_or((true, "请重新登录。".to_owned()))?;
@@ -208,11 +234,14 @@ impl Startup {
                             Phase::Boot => crate::lan_workspace::boot_for_account(&network.username, &network.guest_username)
                                 .map(|()| Next::Prepare(Phase::Proxy)).map_err(|e| (false, e)),
                             Phase::Proxy => {
-                                company_account::configure_login(&network, proxy_progress.expect("proxy phase"))
-                                    .map(|()| Next::Ready(SignedInUser {
-                                        username: network.username.clone(), display_name: network.display_name.clone(),
-                                        expected_ip: network.expected_ip,
-                                    })).map_err(|e| (false, e))
+                                let progress = proxy_progress.expect("proxy phase");
+                                prepare_proxy(network.expected_ip,
+                                    || company_account::configure_login(&network, progress.clone()),
+                                    |ip| {
+                                        let _ = progress.send("正在验证代理出口 IP");
+                                        crate::lan_workspace::wait_for_proxy(ip)
+                                    },
+                                ).map_err(|e| (false, e))
                             }
                         }
                     }
@@ -250,10 +279,12 @@ impl Startup {
                             return;
                         }
                     }
-                    Ok(Next::Ready(user)) => {
-                        if let Some(network) = this.network.take() { network.watch_claude_token(cx); }
-                        cx.set_global(user);
-                        crate::start_workbench(Some(window), cx);
+                    Ok(Next::Offline(reason)) => {
+                        this.step = Step::Offline;
+                        this.error = Some(reason);
+                    }
+                    Ok(Next::Ready) => {
+                        this.open_workbench(window, cx);
                         return;
                     }
                     Err((login, msg)) => {
@@ -322,10 +353,14 @@ impl Startup {
             .text_color(c(if primary { "solid_foreground" } else { "foreground" }))
             .cursor_pointer().hover(|s| s.opacity(0.85)).child(title);
         div().flex().items_center().gap(z(8.)).justify_end()
-            .when(!self.busy && matches!(self.step, Step::CheckSession | Step::Config | Step::Prepare(_)), |row| row
+            .when(!self.busy && matches!(self.step, Step::CheckSession | Step::Config | Step::Prepare(_) | Step::Offline), |row| row
                 .child(action("login-again", "切换账号", false).on_click(cx.listener(|this, _, w, cx| {
                     this.step = Step::Forget;
                     this.advance(w, cx);
+                }))))
+            .when(self.step == Step::Offline && !self.busy, |row| row
+                .child(action("open-offline", "离线进入", false).on_click(cx.listener(|this, _, w, cx| {
+                    if this.step == Step::Offline && !this.busy { this.advance(w, cx); }
                 }))))
             .when(!self.busy || self.step == Step::Login, |row| {
                 let title = match (self.step, self.busy, self.bootstrap_failed) {
@@ -337,7 +372,13 @@ impl Startup {
                 row.child(action("continue", title, true)
                     .when(self.step == Step::Login, |b| b.w_full())
                     .when(self.busy, |b| b.opacity(0.55))
-                    .when(!self.busy, |b| b.on_click(cx.listener(|this, _, w, cx| this.advance(w, cx)))))
+                    .when(!self.busy, |b| b.on_click(cx.listener(|this, _, w, cx| {
+                        if this.step == Step::Offline {
+                            this.network = None;
+                            this.step = Step::Config;
+                        }
+                        this.advance(w, cx);
+                    }))))
             })
     }
 }
@@ -350,7 +391,7 @@ impl Render for Startup {
         let brand = |asset: &str, size: f32| div().flex().items_center().gap(z(8.))
             .child(img(crate::mods::mods_dir().join("workspace-chrome").join(asset)).size(z(size)))
             .child(div().font_weight(FontWeight::SEMIBOLD).child(crate::PRODUCT_NAME));
-        let loading = self.busy && (matches!(self.step, Step::CheckSession | Step::Config)
+        let loading = self.busy && (matches!(self.step, Step::CheckSession | Step::Config | Step::Offline)
             || self.step == Step::Environment && !self.progress.downloading && self.progress.fraction.is_none());
         let form = if loading {
             let spinner = svg().data(include_bytes!("../defaults/mods/workspace-chrome/spinner.svg"))
@@ -361,6 +402,8 @@ impl Render for Startup {
                     });
             div().mb(header).child(div().id("startup-loading").role(Role::ProgressIndicator)
                 .aria_label("正在加载").child(spinner))
+        } else if self.step == Step::Offline {
+            self.preparation(Phase::Proxy, cx)
         } else if let Step::Prepare(phase) = self.step {
             self.preparation(phase, cx)
         } else {
@@ -371,7 +414,7 @@ impl Render for Startup {
                 Step::Login => (None, String::new()),
                 Step::Config => (Some("工作区配置"), String::new()),
                 Step::Forget => (Some("切换账号"), "正在清除本机登录凭据…".into()),
-                Step::Prepare(_) => (None, String::new()),
+                Step::Prepare(_) | Step::Offline => (None, String::new()),
             };
             // Balance the extra space below the logo so the login fields stay centered.
             let brand_spacing = z(44.);
@@ -417,14 +460,32 @@ impl Render for Startup {
                     this.drag_from = (ev.click_count == 1).then_some(ev.position);
                     if ev.click_count == 2 { window.titlebar_double_click(); }
                 }))
-                .when(!loading && !matches!(self.step, Step::Login | Step::Prepare(_)), |bar| bar.child(brand("duodian-logo.png", 26.))))
+                .when(!loading && !matches!(self.step, Step::Login | Step::Prepare(_) | Step::Offline), |bar| bar.child(brand("duodian-logo.png", 26.))))
             .child(content)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Startup, Step};
+    use super::{Next, Startup, Step, prepare_proxy};
+
+    #[test]
+    fn auto_restore_requires_provisioning_and_the_assigned_exit_ip() {
+        let ip = "203.0.113.8".parse().unwrap();
+        let configured = std::cell::Cell::new(false);
+        let ready = prepare_proxy(Some(ip), || { configured.set(true); Ok(()) }, |assigned| {
+            assert!(configured.get());
+            assert_eq!(assigned, ip);
+            Ok(())
+        });
+        assert!(matches!(ready, Ok(Next::Ready)));
+        let offline = prepare_proxy(Some(ip), || Ok(()), |_| Err("timeout".into()));
+        assert!(matches!(offline, Ok(Next::Offline(reason)) if reason == "timeout"));
+        assert!(matches!(prepare_proxy(None, || Ok(()), |_| unreachable!()), Ok(Next::Offline(_))));
+        let failed = prepare_proxy(Some(ip), || Err("firewall".into()), |_| unreachable!());
+        assert!(matches!(failed, Err(reason) if reason == "firewall"));
+    }
+
     #[gpui::test]
     fn empty_credentials_keep_the_login_form(cx: &mut gpui::TestAppContext) {
         cx.update(gpui_base::init);

@@ -512,7 +512,22 @@ exec /usr/bin/python3 "$file" read`
     report('config-check')
     await configureAccount(account, {
       receipt: async () => (await guestNetwork('receipt')).trim(),
-      ensure: () => { report('firewall-verify'); return guestNetwork('ensure') },
+      ensure: async () => {
+        report('firewall-verify')
+        await guestNetwork('ensure')
+        if (account.expectedIp && account.proxyYaml.trim()) {
+          // systemctl start leaves active units and their connections intact.
+          await guestControl(['sudo', '-n', 'sh', '-ec', `
+            grep -Fq "ExecStart=/usr/local/lib/duodian-mihomo/$1 " /etc/systemd/system/duodian-mihomo.service
+            exec systemctl start duodian-mihomo.service duodian-proxy-watch.service`, 'ensure', kernel.sha256])
+        }
+      },
+      migrateReceipt: (previous, current) => guestControl(['sudo', '-n', 'sh', '-ec', `
+        file=/var/lib/duodian-account/network.sha256
+        test "$(cat "$file")" = "$1"
+        umask 077
+        printf %s "$2" > "$file.next"
+        mv -f "$file.next" "$file"`, 'migrate', previous, current]),
       apply: (fingerprint, raw) => applyProxy(raw, fingerprint, addresses, account.expectedIp),
     }, addresses)
     startCallbackForwards(dirname(config))
