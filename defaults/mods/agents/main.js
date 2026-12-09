@@ -42,13 +42,20 @@ function leadPanes(all) {
   return leads;
 }
 
+const isClaude = a => a?.program?.key === "claude" || a?.app === "claude-code";
+
 function title(tab, l) {
   const prog = l?.program?.name;
   const live = clean(l?.title);
   // clean() would strip a path's leading ~ or /: test the title with only its status glyph gone.
   const path = /^[~/]|^[A-Za-z]:\\/.test((l?.title ?? "").replace(/^[^\p{L}\p{N}~/]+/u, ""));
-  const telling = live && live !== (l?.terminal ?? l?.address) && live !== prog && !path && !live.includes("@") && live.toLowerCase() !== l?.program?.key;
-  return (tab.name === prog || !tab.named) && telling ? live : tab.name;
+  const claude = isClaude(l);
+  const shellTitle = claude ? /^[^\s@]+@[^\s@]+(?:\s|$)/u.test(live) : live.includes("@");
+  const telling = live && live !== "多点终端" && live !== (l?.terminal ?? l?.address) && live !== prog && !path && !shellTitle && live.toLowerCase() !== l?.program?.key;
+  const defaultTab = tab?.name === "多点终端";
+  if (!tab && !claude) return l?.title || prog || "";
+  if (telling && (!tab?.named || tab.name === prog || defaultTab)) return live;
+  return (defaultTab ? prog : tab?.name) || prog || "";
 }
 const RANK = { blocked: 4, done: 3, working: 2, idle: 1 };
 // A sub-agent without a pane isn't in agents(): its raw word, error counting as
@@ -281,16 +288,16 @@ export default class Agents extends View {
         .when(!open, (el) => el.child(String(subs.length)));
     };
 
-    // A row reads "space \u00b7 detail": the detail is a tab someone named or the
-    // agent's own title, never an automatic tab number unless two rows would
-    // otherwise read the same.
+    // A label names a tab or session. Show automatic tab numbers only to distinguish rows.
     // Read the pane snapshot once: every host read copies the whole list into JS.
     const leads = leadPanes(panes());
     const tabs = new Map(spaces().flatMap(s => s.tabs).map(tab => [tab.id, tab]));
     const labels = new Map(list.map(a => {
       const tab = tabs.get(a.tab);
       const many = tabCounts.get(a.tab) > 1;
-      return [a.address, tab ? title(many ? { ...tab, named: false } : tab, many ? a : leads.get(a.tab)) : (a.title || a.program?.name || "")];
+      const tabLead = leads.get(a.tab);
+      const lead = !tab || many || (isClaude(a) && tabLead?.terminal !== a.address) ? a : tabLead ?? a;
+      return [a.address, title(many && tab ? { ...tab, named: false } : tab, lead)];
     }));
     const label = (a) => labels.get(a.address);
     const detail = new Map(list.map(a => [a.address, /^\d+$/.test(label(a)) ? null : label(a)]));
@@ -341,12 +348,12 @@ export default class Agents extends View {
           cx.notify();
         })
         .child(svg(`mods/workspace-chrome/${isPinned ? "pin-off" : "pin"}.svg`).size(13));
-      // Under a space header the space goes without saying; an automatic tab number says nothing.
-      // Without a space header above (priority, pinned) the row names its space.
-      const full = byPriority || isPinned;
-      const name = full ? a.space_name || label(a) : more ?? (/^\d+$/.test(label(a)) ? a.program?.name || label(a) : label(a));
+      const caption = more ?? (/^\d+$/.test(label(a)) ? a.program?.name || label(a) : label(a));
+      const name = a.space_name || caption;
+      const secondary = more && more !== name ? more : null;
       return h_flex()
         .id(`ag-${a.address}`)
+        .tooltip([name, secondary, machine].filter(Boolean).join(" · "))
         .px(8)
         .h(30)
         .flex_none()
@@ -369,8 +376,8 @@ export default class Agents extends View {
             cx.notify();
           })).child(pic)))
         .child(h_flex().flex_1().min_w(0).gap(5).items_center()
-          .child(div().min_w(0).max_w(full && more ? 120 : 200).truncate().text_color(idle ? t.muted : t.foreground).child(name))
-          .when(full && Boolean(more), el => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`\u00b7 ${more}`))))
+          .child(div().min_w(0).max_w(secondary ? 120 : 200).truncate().text_color(idle ? t.muted : t.foreground).child(name))
+          .when(Boolean(secondary), el => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`\u00b7 ${secondary}`))))
         .when(Boolean(machine), el => el.child(div().text_size(10).text_color(t.dim).child(machine)))
         .when(subs.length > 0, el => el.child(fold(a, subs)))
         .when(this.hovered === a.address, el => el.child(pin))

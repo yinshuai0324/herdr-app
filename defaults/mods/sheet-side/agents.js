@@ -10,6 +10,8 @@ export const groupedBySpace = () => shared("agents.sort") === "grouped";
 // Keep the same title rules as the shipped Agents list.
 const clean = s => (s ?? "").replace(/^(?:\[ [!.] \] |[✋⏳]\uFE0F?(?=\s)|(?!(?:\p{Emoji}\uFE0F|[#*]\u20E3))[^\p{L}\p{N}\p{Ps}\p{Pi}\p{Emoji_Presentation}])+/u, "").trim();
 
+const isClaude = a => a?.program?.key === "claude" || a?.app === "claude-code";
+
 function labelsFor(list) {
   const leads = new Map();
   for (const pane of panes()) {
@@ -25,12 +27,19 @@ function labelsFor(list) {
   for (const a of list) {
     const tab = tabs.get(a.tab);
     const many = counts.get(a.tab) > 1;
-    const lead = many ? a : leads.get(a.tab);
+    const tabLead = leads.get(a.tab);
+    const claude = isClaude(a);
+    const lead = many || (claude && tabLead?.terminal !== a.address) ? a : tabLead ?? a;
     const program = lead?.program?.name;
     const live = clean(lead?.title);
     const path = /^[~/]|^[A-Za-z]:\\/.test((lead?.title ?? "").replace(/^[^\p{L}\p{N}~/]+/u, ""));
-    const telling = live && live !== (lead?.terminal ?? lead?.address) && live !== program && !path && !live.includes("@") && live.toLowerCase() !== lead?.program?.key;
-    const label = tab ? ((tab.name === program || !tab.named || many) && telling ? live : tab.name) : a.title || a.program?.name || "";
+    const shellTitle = claude ? /^[^\s@]+@[^\s@]+(?:\s|$)/u.test(live) : live.includes("@");
+    const telling = live && live !== "多点终端" && live !== (lead?.terminal ?? lead?.address) && live !== program && !path && !shellTitle && live.toLowerCase() !== lead?.program?.key;
+    const defaultTab = tab?.name === "多点终端";
+    const useLive = !tab?.named || tab.name === program || many || defaultTab;
+    const fallback = defaultTab ? a.program?.name : tab?.name;
+    const label = !tab && !claude ? a.title || a.program?.name || ""
+      : useLive && telling ? live : fallback || a.program?.name || "";
     const detail = /^\d+$/.test(label) ? null : label;
     const key = JSON.stringify([a.space_name, detail]);
     seen.set(key, (seen.get(key) ?? 0) + 1);
@@ -193,13 +202,14 @@ export class AgentList {
     const duration = age(now - this.changed[a.address].at);
     const machine = a.address.includes("/") ? a.address.split("/")[0] : null;
     const pic = appIcon(a.program, 15, t);
-    const full = byPriority || a.pinned;
-    const title = full ? a.space_name || label : detail ?? (/^\d+$/.test(label) ? a.program?.name || label : label);
+    const caption = detail ?? (/^\d+$/.test(label) ? a.program?.name || label : label);
+    const title = a.space_name || caption;
+    const secondary = detail && detail !== title ? detail : null;
     const helperStatus = members.reduce((top, kid) => urgency(kid.status) > urgency(top) ? kid.status : top, null);
     return h_flex().id(`agent-${a.address}`).h(30).px(8).gap(7).rounded(7).flex_none().items_center()
       .when(a.focused, el => el.bg(t.selected))
       .hover(s => s.bg(t.hover)).cursor_pointer()
-      .tooltip([a.space_name, detail, machine].filter(Boolean).join(" · "))
+      .tooltip([title, secondary, machine].filter(Boolean).join(" · "))
       .on_hover((over, cx) => {
         if (over) this.hovered = a.address;
         else if (this.hovered === a.address) this.hovered = null;
@@ -209,8 +219,8 @@ export class AgentList {
       .when(Boolean(pic), el => el.child(div().id(`agent-icon-${a.address}`).flex_none().child(pic)
         .when(members.length > 0 && !forced, icon => icon.on_click(toggle))))
       .child(h_flex().flex_1().min_w(0).items_center().gap(5)
-        .child(div().min_w(0).max_w(full && detail ? 112 : 200).truncate().text_color(a.status === "idle" && !a.focused ? t.muted : t.foreground).child(title))
-        .when(full && Boolean(detail), el => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`· ${detail}`))))
+        .child(div().min_w(0).max_w(secondary ? 112 : 200).truncate().text_color(a.status === "idle" && !a.focused ? t.muted : t.foreground).child(title))
+        .when(Boolean(secondary), el => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`· ${secondary}`))))
       .when(Boolean(machine), el => el.child(div().text_size(10).text_color(t.dim).child(machine)))
       .when(members.length > 0, el => el.child(h_flex().id(`helper-fold-${a.address}`).gap(2).flex_none().items_center()
         .text_size(11.5).text_color(folded ? t[helperStatus] ?? t.dim : t.dim)

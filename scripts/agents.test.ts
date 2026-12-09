@@ -147,6 +147,47 @@ test("a failed agent check keeps cached launchable agents and shows an error ins
   }
 });
 
+test("agent lists show workspace · session for idle Claude and Codex terminals", async () => {
+  const claude = { name: "Claude Code", key: "claude", agent: true };
+  const codex = { name: "Codex", key: "codex", agent: true };
+  let sort = "priority";
+  const list = ["修复 @client 登录", "发布检查", "t2", "原标题"].map((title, i) => ({
+    address: `t${i}`, pane: `p${i}`, tab: `tab${i}`, space: "s1", space_name: i === 2 ? "多点终端" : "qugame-main",
+    program: i === 1 ? codex : claude, title, status: "idle", seq: i, pinned: i === 3,
+  }));
+  const globals = {
+    agents: () => list, terminals: () => list.map(a => ({ ...a, state: "live" })),
+    spaces: () => [{ tabs: list.map((a, i) => ({ id: a.tab, name: i === 3 ? "手动命名" : "多点终端", named: true })) }],
+    panes: () => list.map(a => ({ ...a, terminal: a.address })), focused: () => null,
+    layout: () => ({ id: "sidebar", size: { px: 268 } }), shared: () => sort,
+    theme: () => ({}), layoutOptions: () => ({}), setAgentOrder() {},
+    div: element, v_flex: element, h_flex: element, svg: element, image: element,
+  };
+  const sheetSource = (await readFile(new URL("../defaults/mods/sheet-side/agents.js", import.meta.url), "utf8"))
+    .replace(/^import .*;\n/gm, "").replace(/^export /gm, "");
+  const SheetList = new Function("localStorage", ...Object.keys(globals), sheetSource + "\nreturn AgentList")(
+    { getItem: () => null }, ...Object.values(globals));
+  const sheet = new SheetList({}, false);
+  sheet.idleOpen = true;
+  const { agents } = harness([], globals);
+  const renderBoth = () => [sheet.rows({}, false).map((el: any) => textOf(el.node)).join(" "), textOf(agents.render({}).node)];
+  for (sort of ["priority", "grouped"]) {
+    for (const text of renderBoth()) {
+      const visible = text.replace(/\s+/g, " ");
+      for (const row of ["qugame-main · 修复 @client 登录", "qugame-main · 发布检查", "多点终端 · Claude Code", "qugame-main · 手动命名"]) {
+        expect(visible).toContain(row);
+      }
+      expect(visible).not.toContain("原标题");
+      expect(visible).not.toContain("多点终端 · 多点终端");
+    }
+  }
+  list[0].title = "登录回归测试";
+  for (const text of renderBoth()) {
+    expect(text).toContain("登录回归测试");
+    expect(text).not.toContain("修复 @client 登录");
+  }
+});
+
 for (const sort of ["priority", "grouped"]) test(`${sort} render reads panes once and refreshes labels on the next render`, () => {
   const list = Array.from({ length: 64 }, (_, i) => ({
     address: `t${i}`, pane: `p${i}`, tab: `tab${i}`, space: "s1", space_name: "Project",

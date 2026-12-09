@@ -187,6 +187,7 @@ through them, `layout.switch {name}` picks one; `shared("layout")` is the
 shown one's name. The default is `main` ("亮色"). Its active tab joins
 the terminal surface, with Files and Changes beside the panes when open.
 `sheet-side` groups spaces by machine and shows agents and their helpers.
+Both agent lists show the workspace name followed by the session title or a custom tab name. Hover over a row to read its full title.
 `sheet-tabs` shows tabs, opens the new-tab menu and remembers the Files or
 Changes panel per space. The welcome sets which panels are available in
 shared `"workspace.panels"`. `sheet-pane` draws pane headers. The status row shows the virtual environment’s proxy state and exit IP. It counts agents by the host running each terminal, including Mac splits in Ubuntu workspaces. The Agents heading also shows how many need you when grouped by space. Pane headers show their folder's git branch.
