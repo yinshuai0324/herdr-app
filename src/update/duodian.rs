@@ -120,7 +120,7 @@ fn valid_version(version: &str) -> bool {
 }
 
 fn read_release(config: &Config, work: &Path) -> Result<Release, String> {
-    let envelope = curl().args(["--max-time", "30", "--max-filesize", "65536"])
+    let envelope = curl().args(["--connect-timeout", "6", "--max-time", "15", "--max-filesize", "65536"])
         .arg(config.feed.manifest_url())
         .output().map_err(|e| e.to_string())?;
     if !envelope.status.success() {
@@ -153,16 +153,22 @@ pub(super) fn check(root: &Path) -> Result<Option<String>, String> {
     if release.target != super::target() || !super::newer(&release.version, crate::APP_VERSION) {
         return Ok(None);
     }
-    if super::staged_version(root).as_deref() == Some(&release.version) {
-        return Ok(Some(release.version));
+    if super::beside(root, ".new.json").is_file() {
+        super::CHECK.lock().unwrap().phase = super::CheckPhase::Verifying { version: release.version.clone() };
+        if super::staged_version(root).as_deref() == Some(&release.version) {
+            return Ok(Some(release.version));
+        }
     }
     let url = config.feed.archive_url(&release.version, &release.target);
     super::stage(root, &release.version, &url, &release.sha256, Some(&config))
 }
 
-pub(super) fn unpack(url: &str, sha: &str, work: &Path, config: &Config) -> Result<PathBuf, String> {
+pub(super) fn unpack(url: &str, sha: &str, work: &Path, version: &str, config: &Config) -> Result<PathBuf, String> {
     let tarball = work.join("app.tar.gz");
-    super::run(curl().args(["--max-time", "600", "--max-filesize", "536870912", "-o"]).arg(&tarball).arg(url))?;
+    super::CHECK.lock().unwrap().phase = super::CheckPhase::Downloading { version: version.to_owned(), archive: tarball.clone() };
+    super::run(curl().args(["--connect-timeout", "10", "--speed-limit", "1", "--speed-time", "30",
+        "--max-time", "600", "--max-filesize", "536870912", "-o"]).arg(&tarball).arg(url))?;
+    super::CHECK.lock().unwrap().phase = super::CheckPhase::Verifying { version: version.to_owned() };
     let bytes = std::fs::read(&tarball).map_err(|e| e.to_string())?;
     if super::sha256(&bytes) != sha.to_ascii_lowercase() {
         return Err("多点终端安装包校验失败。".into());

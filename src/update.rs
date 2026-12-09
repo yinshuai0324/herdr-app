@@ -110,13 +110,59 @@ pub struct CoreInfo {
 }
 
 static CORE: Mutex<CoreInfo> = Mutex::new(CoreInfo { version: None, managed: None, ready: None, updating: false, error: None });
-/// When the last check succeeded (unix seconds); a failed check clears it.
-static CHECKED: Mutex<Option<u64>> = Mutex::new(None);
-/// "Check now" wakes the checker early.
-static WAKE: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
-/// The checker runs (a release, or pointed at a test server), and is looking right now.
+enum CheckPhase {
+    Idle,
+    Checking,
+    Downloading { version: String, archive: PathBuf },
+    Verifying { version: String },
+    Failed(&'static str),
+}
+
+impl CheckPhase {
+    fn busy(&self) -> bool {
+        matches!(self, Self::Checking | Self::Downloading { .. } | Self::Verifying { .. })
+    }
+
+    fn progress(&self) -> Option<serde_json::Value> {
+        match self {
+            Self::Downloading { version, archive } => {
+                let mib = archive.metadata().map(|m| m.len() / (1024 * 1024)).unwrap_or(0);
+                Some(serde_json::json!({ "phase": "downloading", "version": version, "downloadedMiB": mib }))
+            }
+            Self::Verifying { version } => Some(serde_json::json!({ "phase": "verifying", "version": version })),
+            _ => None,
+        }
+    }
+}
+
+struct CheckState {
+    phase: CheckPhase,
+    checked: Option<u64>,
+}
+
+impl CheckState {
+    fn request(&mut self) -> bool {
+        if self.phase.busy() { return false }
+        self.phase = CheckPhase::Checking;
+        true
+    }
+
+    fn finish(&mut self, succeeded: bool, now: u64) {
+        self.checked = checked_at(succeeded, now);
+        self.phase = if succeeded { CheckPhase::Idle } else {
+            CheckPhase::Failed(match self.phase {
+                CheckPhase::Downloading { .. } => "更新包下载失败，请检查网络连接后重试。",
+                CheckPhase::Verifying { .. } => "更新包校验或准备失败，请重试。",
+                _ => "检查更新失败，请重试。",
+            })
+        };
+    }
+}
+
+static CHECK: Mutex<CheckState> = Mutex::new(CheckState { phase: CheckPhase::Idle, checked: None });
+static WAKE: Condvar = Condvar::new();
+/// Whether the checker is enabled for this installation.
 static RUNNING: AtomicBool = AtomicBool::new(false);
-static CHECKING: AtomicBool = AtomicBool::new(false);
 
 pub fn core() -> CoreInfo {
     CORE.lock().unwrap().clone()
@@ -155,30 +201,29 @@ fn checks_core() -> bool {
 
 /// For the settings screen: both programs, what's waiting, when we last looked.
 pub fn status() -> serde_json::Value {
+    let (checking, checked, progress, error) = {
+        let state = CHECK.lock().unwrap();
+        let error = if let CheckPhase::Failed(message) = state.phase { Some(message) } else { None };
+        (state.phase.busy(), state.checked, state.phase.progress(), error)
+    };
     serde_json::json!({
         "app": { "version": crate::APP_VERSION, "ready": ready(), "updates": checks_app().is_some(),
+                 "progress": progress,
                  "channel": root().as_deref().filter(|root| duodian::configured(root)).map(|_| "duodian") },
         "core_checks": checks_core(),
         "notes": crate::update_notes::notes(ready().as_deref()),
         "core": core(),
-        "checked": *CHECKED.lock().unwrap(),
+        "checked": checked,
+        "error": error,
         "checks": RUNNING.load(Ordering::Relaxed),
-        "checking": CHECKING.load(Ordering::Relaxed),
+        "checking": checking,
     })
 }
 
 pub fn check_now() {
-    if RUNNING.load(Ordering::Relaxed) {
-        CHECKING.store(true, Ordering::Relaxed);
+    if RUNNING.load(Ordering::Relaxed) && CHECK.lock().unwrap().request() {
+        WAKE.notify_one();
     }
-    *WAKE.0.lock().unwrap() = true;
-    WAKE.1.notify_all();
-}
-
-fn sleep(d: Duration) {
-    let woken = WAKE.0.lock().unwrap();
-    let (mut woken, _) = WAKE.1.wait_timeout_while(woken, d, |w| !*w).unwrap();
-    *woken = false;
 }
 
 /// Starts checking in the background: the app if it's an installed release, the core too.
@@ -190,12 +235,15 @@ pub fn start() {
         return;
     }
     RUNNING.store(true, Ordering::Relaxed);
-    CHECKING.store(true, Ordering::Relaxed);
     std::thread::spawn(move || {
-        sleep(Duration::from_secs(10));
+        let mut wait = Duration::from_secs(10);
         loop {
-            CHECKING.store(true, Ordering::Relaxed);
-            let mut wait = EVERY;
+            // A manual request wakes the startup delay or scheduled wait immediately.
+            // Requests while the worker is busy share that check.
+            let (mut state, _) = WAKE.wait_timeout_while(CHECK.lock().unwrap(), wait, |s| !s.phase.busy()).unwrap();
+            state.phase = CheckPhase::Checking;
+            drop(state);
+            wait = EVERY;
             let mut succeeded = true;
             if let Some(root) = &app {
                 match check(root) {
@@ -218,9 +266,7 @@ pub fn start() {
                 succeeded = false;
             }
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-            *CHECKED.lock().unwrap() = checked_at(succeeded, now);
-            CHECKING.store(false, Ordering::Relaxed);
-            sleep(wait);
+            CHECK.lock().unwrap().finish(succeeded, now);
         }
     });
 }
@@ -324,7 +370,7 @@ fn stage(root: &Path, version: &str, url: &str, sha: &str, duodian_config: Optio
     let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
     let result = if let Some(config) = duodian_config {
-        duodian::unpack(url, sha, &work, config)
+        duodian::unpack(url, sha, &work, version, config)
     } else {
         unpack(url, sha, &work)
     }.and_then(|unpacked| {
@@ -690,6 +736,30 @@ fn after_update_managed(status: Result<serde_json::Value, String>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_requests_share_the_transfer_and_a_failure_can_be_retried() {
+        let mut state = CheckState { phase: CheckPhase::Idle, checked: None };
+        assert!(state.request());
+        assert!(!state.request());
+        let archive = std::env::temp_dir().join(format!("herdr-update-progress-{}", std::process::id()));
+        let file = std::fs::File::create(&archive).unwrap();
+        state.phase = CheckPhase::Downloading { version: "1.2.3".into(), archive: archive.clone() };
+        assert!(!state.request());
+        file.set_len(3 * 1024 * 1024 + 50).unwrap();
+        assert_eq!(state.phase.progress().unwrap()["downloadedMiB"], 3);
+        drop(file);
+        std::fs::remove_file(archive).unwrap();
+        state.finish(false, 100);
+        assert!(matches!(state.phase, CheckPhase::Failed(message) if message.contains("下载失败")));
+        assert_eq!(state.checked, None);
+        assert!(state.request());
+        state.phase = CheckPhase::Verifying { version: "1.2.3".into() };
+        assert!(!state.request());
+        state.finish(true, 200);
+        assert_eq!(state.checked, Some(200));
+        assert!(!state.phase.busy() && state.phase.progress().is_none());
+    }
 
     #[test]
     fn plain_restart_reopens_source_build_but_update_requires_installation() {

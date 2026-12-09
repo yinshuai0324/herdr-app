@@ -1484,25 +1484,42 @@ fn settings_sections_and_updates(cx: &mut TestAppContext) {
             }
         }
     }
-    for (checking, checked, asked) in [
-        (false, None, false), (false, None, true),
-        (true, None, false), (true, None, true),
-        (true, Some(1700000000u64), false), (true, Some(1700000000), true),
-        (false, Some(1700000000), false), (false, Some(1700000000), true),
+    for (checking, checked, error, message) in [
+        (false, None, None, "尚未检查更新"),
+        (false, None, Some("检查更新失败，请重试。"), "检查更新失败"),
+        (true, None, None, "正在查询最新版本"),
+        (true, Some(1700000000u64), None, "正在查询最新版本"),
+        (false, Some(1700000000), None, "已是最新版本"),
     ] {
         let mut p = props();
         p["section"] = json!("updates");
         let mut u = updates("current", "current");
         u["checked"] = json!(checked);
         u["checking"] = json!(checking);
-        let setup = asked.then_some("this.asked = Date.now();");
-        let tree = describe(cx, &staged, "frame/settings", true, p, u, setup).unwrap();
+        u["error"] = json!(error);
+        let tree = describe(cx, &staged, "frame/settings", true, p, u, None).unwrap();
         let succeeded = !checking && checked.is_some();
         assert_eq!(tree.contains("已是最新版本"), succeeded, "success requires a completed, successful check: {tree}");
         if !checking && checked.is_none() {
             assert!(tree.contains("check-app") && tree.contains("check-core"), "failed checks must remain retryable: {tree}");
         }
-        assert!(tree.contains(if checking { "正在检查" } else if succeeded { "已是最新版本" } else { "请检查网络连接" }), "check status missing: {tree}");
+        assert!(tree.contains(message), "check status missing: {tree}");
+    }
+    for (progress, message) in [
+        (json!({"phase":"downloading", "version":"1.2.3", "downloadedMiB":42}), "正在下载 1.2.3 · 已下载 42 MiB"),
+        (json!({"phase":"verifying", "version":"1.2.3"}), "正在校验并准备 1.2.3"),
+    ] {
+        let mut p = props();
+        p["section"] = json!("updates");
+        let mut u = updates("current", "current");
+        u["core_checks"] = json!(false);
+        u["checking"] = json!(true);
+        u["app"]["progress"] = progress;
+        let tree = describe(cx, &staged, "frame/settings", true, p, u, None).unwrap();
+        assert!(tree.contains(message), "{tree}");
+        for hidden in ["正在查询最新版本", "st-check-app", "st-app-update", "已是最新版本"] {
+            assert!(!tree.contains(hidden), "{tree}");
+        }
     }
     eprintln!("27 settings cases, each twice: {:?}", start.elapsed());
 }

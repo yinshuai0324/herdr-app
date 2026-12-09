@@ -96,14 +96,6 @@ export default class Settings extends View {
       }
       if (["running", "configuring"].includes(this.imageJob?.status)) this.refreshImage(cx);
     });
-    // After "立即检查": follow the look (the answer comes from the app), then
-    // "Up to date" for a moment.
-    cx.timer.every(300, (cx) => {
-      if (!this.asked) return;
-      if (updates().checking) this.asked = Date.now();
-      else if (Date.now() - this.asked >= 3000) this.asked = null;
-      cx.notify();
-    });
     cx.timer.every(3000, (cx) => {
       if (this.section !== "machines") return;
       cx.spawn(async (cx) => {
@@ -1077,29 +1069,21 @@ export default class Settings extends View {
       const d = new Date(secs * 1000);
       return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
     };
-    const checked = u.checked ? ` 上次检查：${at(u.checked)}.` : "";
-    const result = u.checking ? "正在检查…" : u.checked
-      ? `已是最新版本。${checked}`
-      : "检查更新失败。请检查网络连接后重试。";
-    // Pressed: "Checking\u2026" while it looks, then "Up to date" for a moment
-    // (a find changes the row instead). One per row: an element shows once.
-    const asked = this.asked && Date.now() - this.asked < 3000;
-    const check = (id) =>
-      !u.checks
-        ? null
-        : u.checking && this.asked
-          ? div().px(12).py(5).text_size(13).text_color(t.dim).child("正在检查…")
-          : asked && u.checked && !u.checking
-            ? div().px(12).py(5).text_size(13).text_color(t.ansi2).child("✓ 已是最新版本")
-            : this.button(t, id, "立即检查", (_e, cx) => {
-                this.asked = Date.now();
-                run("app.check_updates");
-                cx.notify();
-              });
+    const result = u.checking ? "正在查询最新版本…" : u.error ?? (u.checked
+      ? `已是最新版本。上次检查：${at(u.checked)}`
+      : "尚未检查更新。");
+    const check = (id) => u.checks && !u.checking
+      ? this.button(t, id, u.error ? "重试" : "立即检查", () => run("app.check_updates"))
+      : null;
     const primary = (id, label, f) =>
       div().id(id).px(12).py(5).rounded(7).cursor_pointer().bg(t.accent).text_color(t.accent_foreground).text_size(13).font_semibold().hover((s) => s.opacity(0.9)).on_click(f).child(label);
+    const progress = u.app.progress;
     const app = !u.app.updates
       ? ["这是源码构建版。可通过 Git 同步源码后重新构建。", null]
+      : progress?.phase === "downloading"
+        ? [`正在下载 ${progress.version}${progress.downloadedMiB ? ` · 已下载 ${progress.downloadedMiB} MiB` : "…"}`, null]
+      : progress?.phase === "verifying"
+        ? [`正在校验并准备 ${progress.version}…`, null]
       : u.app.ready
         ? [`${u.app.ready} 已就绪。重启可以立即切换，退出时也会应用更新。`, primary("st-app-update", "重启并更新", () => run("app.update"))]
         : [result, check("st-check-app")];
