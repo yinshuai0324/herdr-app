@@ -40,11 +40,12 @@ export default class WorkspaceChrome extends View {
         .text_color(dim ? t.dim : t.muted).hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer()
         .on_click(action).child(svg(`mods/workspace-chrome/${icon}.svg`).size(14))
         .when(!collapsed, el => el.child(label));
+      const { app, mode } = updates();
       const ready = div().size(6).rounded_full().bg(t.accent);
       return v_flex().size_full().bg(t.chrome).border_t(1).border_r(1).border_color(t.border).px(8).pt(2).justify_center().text_size(13)
         .when(collapsed, el => el.px(0).items_center())
         .child(row("settings", "settings", "设置", false, () => run("app.settings"))
-          .when(Boolean(updates().app.ready), el => el.child(collapsed ? ready.absolute().top(5).right(6) : ready)));
+          .when(Boolean(app.ready || (app.available && !(mode === "auto" && app.downloading))), el => el.child(collapsed ? ready.absolute().top(5).right(6) : ready)));
     }
     const zoom = settings()?.zoom ?? 1;
     const iconSize = Math.max(28, 20 / zoom);

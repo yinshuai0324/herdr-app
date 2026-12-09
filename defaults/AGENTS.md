@@ -796,7 +796,9 @@ The main ones:
   `tab.select {index | id}`, `tab.next`, `tab.prev`,
   `tab.settle {id?}`, `tab.unsettle {id?}` (index, next and prev
   skip settled tabs).
-- New spaces and tabs are shown at once. `focus: false` on `space.new` or
+- New spaces and tabs are shown at once, unless the person moved to another
+  space, tab, or pane while the launch started (use the returned ids rather than
+  assuming focus). `focus: false` on `space.new` or
   `tab.new` keeps the shown space and the target space's selected tab (with no
   space shown, the new space is shown), for work the person looks at later;
   such tabs go last in their space, in the order made. `focus` is a boolean.
@@ -899,7 +901,7 @@ The main ones:
   `layout.clone {name, as?}` (duplicate, then switch; default `<name>-copy`).
 - App: `mod.clone {name, as?}` (duplicate; default `<name>-copy`), `mod.open {name}` (again: closes it), `overlay.close {id?}`, `app.help` (again: closes it), `app.palette` (again: closes it), `app.settings {section?}`
   (sections: `look`, `keyboard` (macOS), `vm` (managed Ubuntu), `machines`, `alerts`, `updates`, `about`; Machines lists, updates, renames and removes SSH machines; About shows the app version and capabilities).
-  `app.check_updates` (joins an active check; Settings shows the new Duodian version, downloaded MiB and verification before offering Restart. Failed checks can be retried), `app.update_core` (a newer herdr-core of this generation, terminals kept;
+  `app.check_updates` (joins an active check; Settings shows the new Duodian version, downloaded MiB and verification before offering Restart. manual checks also work when scheduled checks are off), `app.download_update` (download an offered release), `app.update_core` (a newer herdr-core of this generation, terminals kept;
   never one a package manager owns), `app.welcome`, `app.whats_new`, `app.feedback {message?, from?}` (from `"person"` or `"agent"`; opens a review window and waits for the person to click Send), `app.reset`,
   `app.theme {name}`, `app.zoom_in`, `app.zoom_out`, `app.zoom_reset`,
   `app.update` (restart into a downloaded update),
@@ -997,11 +999,16 @@ What's about the user, never a look:
   precedence as fonts.
 - `appearance`: `"light"` or `"dark"` always; absent, the system's. A layout
   with a light and a dark theme shows the matching one.
-- Updates: an installed app downloads them by itself and offers Restart and
-  What changed. If the app crashes or is killed with a verified newer update
-  waiting, the next launch installs it before opening a window. The first
-  start after an app update also updates herdr-core
-  to the latest release of the same generation, keeping terminals running.
+- `updates`: `"auto"` (default) checks hourly, downloads and stages app updates,
+  and installs them on quit, on Restart to update, or on the next launch after
+  a crash. The first launch after the swap updates herdr-core within the same
+  generation and keeps its terminals running. `"notify"` checks hourly and
+  offers Download when an app update is available. `"off"` checks only on
+  Check now or `app.check_updates`. In both modes, choose Download and then Restart
+  to update. Core updates are manual. A nonempty `HERDR_APP_NO_UPDATE` value
+  other than `0` or `false` overrides the setting and disables in-app updates.
+  On macOS, Finder and Dock launches don’t inherit shell environment variables.
+  Set `"updates": "off"` in `settings.json` for GUI installs, including Homebrew casks.
   Package-managed cores stay with their package manager; Settings shows available releases.
   A core update error can be dismissed with its × or `overlay.close {id:"core-update-error"}`
   until the error changes or the update recovers.

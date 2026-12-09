@@ -176,15 +176,16 @@ fn main() {
         .init();
 
     update::leave_install_folder();
+    // A first start sizes the app to the screen and the system's text size.
+    let fresh = !settings::path().exists();
+    let person = settings::load_person();
+    update::set_mode(settings::updates_setting(&person).unwrap_or_default());
     if update::apply_on_startup() {
         return;
     }
     let startup_error = update::prepare_duodian_launch().err();
 
     telemetry::clock();
-    // A first start sizes the app to the screen and the system's text size.
-    let fresh = !settings::path().exists();
-    let person = settings::load_person();
     update::start();
     telemetry::start(settings::telemetry_setting(&person));
     bench::start();
@@ -228,7 +229,7 @@ fn main() {
                 }
                 mods::finish_shared();
                 telemetry::quit();
-                let _ = update::apply();
+                let _ = update::apply(update::Apply::Automatic);
                 async {}
             })
             .detach();

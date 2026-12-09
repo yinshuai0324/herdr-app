@@ -137,8 +137,16 @@ struct Calls {
 
 fn updates(app: &str, core: &str) -> Value {
     json!({
-        "app": {"version":"0.1.0", "updates":app != "source", "ready": (app == "ready").then_some("0.1.1")},
+        "app": {
+            "version": "0.1.0",
+            "updates": app != "source",
+            "ready": (app == "ready").then_some("0.1.1"),
+            "available": matches!(app, "available" | "downloading" | "failed").then_some("0.1.1"),
+            "downloading": app == "downloading",
+            "error": (app == "failed").then_some("offline"),
+        },
         "core": {"version":"0.1.5", "ready":(core == "ready").then_some("0.1.6"), "managed":(core == "managed").then_some("homebrew"), "error":(core == "error").then_some("offline"), "updating":core == "updating"},
+        "mode": "auto", "off_because": null, "check_failed": false,
         "checked":1700000000, "checks":app != "source", "checking":false
     })
 }
@@ -1476,12 +1484,7 @@ fn settings_sections_and_updates(cx: &mut TestAppContext) {
             p["section"] = json!("updates");
             let tree = describe(cx, &staged, "frame/settings", true, p, updates(app, core), None)
                 .unwrap_or_else(|e| panic!("updates/{app}/{core}: {e:#}"));
-            if app == "current" && core == "current" {
-                assert!(
-                    tree.contains("check-app") && tree.contains("check-core"),
-                    "both update buttons must exist: {tree}"
-                );
-            }
+            assert_eq!(tree.matches("st-check-updates").count(), usize::from(app != "source"), "{tree}");
         }
     }
     for (checking, checked, error, message) in [
@@ -1501,7 +1504,7 @@ fn settings_sections_and_updates(cx: &mut TestAppContext) {
         let succeeded = !checking && checked.is_some();
         assert_eq!(tree.contains("已是最新版本"), succeeded, "success requires a completed, successful check: {tree}");
         if !checking && checked.is_none() {
-            assert!(tree.contains("check-app") && tree.contains("check-core"), "failed checks must remain retryable: {tree}");
+            assert!(tree.contains("st-check-updates"), "failed checks must remain retryable: {tree}");
         }
         assert!(tree.contains(message), "check status missing: {tree}");
     }
@@ -1517,11 +1520,99 @@ fn settings_sections_and_updates(cx: &mut TestAppContext) {
         u["app"]["progress"] = progress;
         let tree = describe(cx, &staged, "frame/settings", true, p, u, None).unwrap();
         assert!(tree.contains(message), "{tree}");
-        for hidden in ["正在查询最新版本", "st-check-app", "st-app-update", "已是最新版本"] {
+        for hidden in ["正在查询最新版本", "st-check-updates", "st-app-update", "已是最新版本"] {
             assert!(!tree.contains(hidden), "{tree}");
         }
     }
-    eprintln!("27 settings cases, each twice: {:?}", start.elapsed());
+    for (mode, app, disabled, expected) in [
+        ("off", "current", false, "已关闭自动检查"),
+        ("notify", "available", false, "发现新版本 0.1.1"),
+        ("notify", "downloading", false, "正在下载 0.1.1…"),
+        ("notify", "failed", false, "重试"),
+        ("notify", "ready", false, "重启并更新"),
+        ("off", "source", true, "环境变量 HERDR_APP_NO_UPDATE 已禁用应用更新"),
+    ] {
+        let mut p = props();
+        p["section"] = json!("updates");
+        let mut u = updates(app, "current");
+        u["mode"] = json!(mode);
+        u["checked"] = Value::Null;
+        u["off_because"] = json!(disabled.then_some("HERDR_APP_NO_UPDATE"));
+        let tree = describe(cx, &staged, "frame/settings", true, p, u, None).unwrap();
+        assert!(tree.contains(expected), "updates/{mode}/{app}: {tree}");
+        assert_eq!(tree.contains("st-check-updates"), !disabled && app != "downloading", "{tree}");
+        assert!(!tree.contains("检查更新失败"), "no metadata check failed: {tree}");
+    }
+    eprintln!("settings cases: {:?}", start.elapsed());
+}
+
+#[gpui::test]
+fn settings_can_check_again_when_both_updates_are_available(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let mut update = updates("available", "ready");
+    update["mode"] = json!("off");
+    let tree = describe(cx, &staged, "frame/settings", true, json!({"section":"updates"}), update, None).unwrap();
+    for label in ["下载", "更新 herdr-core", "立即检查"] {
+        assert!(tree.contains(label), "{label}: {tree}");
+    }
+    assert_eq!(tree.matches("st-check-updates").count(), 1, "{tree}");
+}
+
+#[gpui::test]
+fn settings_keeps_restart_available_while_a_newer_update_is_offered(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    for (app, status, download) in [
+        ("available", "发现新版本 0.1.2", Some("下载")),
+        ("failed", "更新失败：offline", Some("重试")),
+        ("downloading", "正在下载 0.1.2…", None),
+    ] {
+        let mut u = updates(app, "current");
+        u["mode"] = json!("notify");
+        u["app"]["ready"] = json!("0.1.1");
+        u["app"]["available"] = json!("0.1.2");
+        let tree = describe(cx, &staged, "frame/settings", true, json!({"section":"updates"}), u, None).unwrap();
+        assert!(tree.contains(status), "{app}: {tree}");
+        assert!(tree.contains("0.1.1 已就绪，重启后安装。"), "{app}: {tree}");
+        assert!(tree.contains("重启并更新"), "{app}: {tree}");
+        assert_eq!(tree.contains("st-app-download"), download.is_some(), "{app}: {tree}");
+        if let Some(label) = download {
+            assert!(tree.contains(label), "{app}: {tree}");
+        }
+    }
+}
+
+#[gpui::test]
+fn update_dots_stay_quiet_during_an_automatic_download(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    for (mode, app, ready, dot) in [
+        ("auto", "downloading", false, false),
+        ("notify", "downloading", false, true),
+        ("auto", "downloading", true, true),
+        ("auto", "ready", false, true),
+        ("auto", "failed", false, true),
+    ] {
+        let mut u = updates(app, "current");
+        u["mode"] = json!(mode);
+        if ready {
+            u["app"]["ready"] = json!("0.1.1");
+            u["app"]["available"] = json!("0.1.2");
+        }
+        for (entry, props, marker) in [
+            ("frame/settings", json!({"section":"updates"}), ".w[Number(7.0)] .h[Number(7.0)]"),
+            ("mods/sheet-side", json!({"part":"foot"}), ".size[Number(5.0)] .rounded_full"),
+            ("mods/workspace-chrome", json!({"footer":true}), ".size[Number(6.0)] .rounded_full"),
+        ] {
+            let tree = describe(cx, &staged, entry, true, props, u.clone(), None).unwrap();
+            assert_eq!(tree.contains(marker), dot, "{entry}/{mode}/{app}/{ready}: {tree}");
+            if entry == "frame/settings" && app == "downloading" {
+                let version = u["app"]["available"].as_str().unwrap();
+                assert!(tree.contains(&format!("正在下载 {version}…")), "{tree}");
+            }
+        }
+    }
 }
 
 #[gpui::test]
@@ -1579,7 +1670,7 @@ fn settings_about_shows_the_product_and_removes_the_privacy_entry(cx: &mut TestA
 
     p["section"] = json!("updates");
     let page = describe(cx, &staged, "frame/settings", true, p, update, None).unwrap();
-    assert!(page.contains("st-check-app") && page.contains("st-whats-new"), "{page}");
+    assert!(page.contains("st-check-updates") && page.contains("st-whats-new"), "{page}");
     assert!(!page.contains("多点终端从自己的发布通道检查更新"), "{page}");
 }
 
@@ -1682,7 +1773,7 @@ fn settings_keep_notes_in_the_whats_new_window(cx: &mut TestAppContext) {
     let mut p = props();
     p["section"] = json!("updates");
     let tree = describe(cx, &staged, "frame/settings", true, p, update.clone(), None).unwrap();
-    assert!(tree.contains("st-whats-new") && tree.contains("查看更新日志") && tree.contains("st-app-update") && tree.contains("st-check-core"));
+    assert!(tree.contains("st-whats-new") && tree.contains("查看更新日志") && tree.contains("st-app-update") && tree.contains("st-check-updates"));
     assert!(!tree.contains("Newest details") && !tree.contains("Older headline"));
     let mut p = props();
     p["notes"] = notes;

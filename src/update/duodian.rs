@@ -138,7 +138,7 @@ fn read_release(config: &Config, work: &Path) -> Result<Release, String> {
     serde_json::from_slice(&payload).map_err(|e| e.to_string())
 }
 
-pub(super) fn check(root: &Path) -> Result<Option<String>, String> {
+pub(super) fn latest(root: &Path) -> Result<Option<super::AppRelease>, String> {
     let config = Config::load(root)?;
     let work = super::beside(root, ".feed");
     std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
@@ -153,24 +153,22 @@ pub(super) fn check(root: &Path) -> Result<Option<String>, String> {
     if release.target != super::target() || !super::newer(&release.version, crate::APP_VERSION) {
         return Ok(None);
     }
-    if super::beside(root, ".new.json").is_file() {
-        super::CHECK.lock().unwrap().phase = super::CheckPhase::Verifying { version: release.version.clone() };
-        if super::staged_version(root).as_deref() == Some(&release.version) {
-            return Ok(Some(release.version));
-        }
-    }
     let url = config.feed.archive_url(&release.version, &release.target);
-    super::stage(root, &release.version, &url, &release.sha256, Some(&config))
+    Ok(Some(super::AppRelease { version: release.version, url, sha: release.sha256 }))
 }
 
-pub(super) fn unpack(url: &str, sha: &str, work: &Path, version: &str, config: &Config) -> Result<PathBuf, String> {
+pub(super) fn unpack(root: &Path, release: &super::AppRelease, work: &Path, updater: &super::Updater) -> Result<PathBuf, String> {
+    let config = Config::load(root)?;
     let tarball = work.join("app.tar.gz");
-    super::CHECK.lock().unwrap().phase = super::CheckPhase::Downloading { version: version.to_owned(), archive: tarball.clone() };
+    updater.state.lock().unwrap().progress = Some(super::TransferProgress::Downloading {
+        version: release.version.clone(), archive: tarball.clone(),
+    });
     super::run(curl().args(["--connect-timeout", "10", "--speed-limit", "1", "--speed-time", "30",
-        "--max-time", "600", "--max-filesize", "536870912", "-o"]).arg(&tarball).arg(url))?;
-    super::CHECK.lock().unwrap().phase = super::CheckPhase::Verifying { version: version.to_owned() };
+        "--max-time", "600", "--max-filesize", "536870912", "-o"]).arg(&tarball).arg(&release.url))
+        .map_err(|e| format!("更新包下载失败：{e}"))?;
+    updater.state.lock().unwrap().progress = Some(super::TransferProgress::Verifying { version: release.version.clone() });
     let bytes = std::fs::read(&tarball).map_err(|e| e.to_string())?;
-    if super::sha256(&bytes) != sha.to_ascii_lowercase() {
+    if super::sha256(&bytes) != release.sha.to_ascii_lowercase() {
         return Err("多点终端安装包校验失败。".into());
     }
     super::run(Command::new("/usr/bin/tar").arg("-xzf").arg(&tarball).arg("-C").arg(work))?;
@@ -240,4 +238,60 @@ pub fn prepare_duodian_launch() -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    use crate::update::{Action, UpdateMode, Updater};
+    use serde_json::json;
+
+    #[test]
+    fn notify_offers_signed_release_before_fetching_archive() {
+        let work = std::env::temp_dir().join(format!("duodian-notify-{}", std::process::id()));
+        let app = work.join(BUNDLE);
+        let feed = work.join("feed");
+        let version = "99.0.0";
+        let target = crate::update::target();
+        std::fs::create_dir_all(resources(&app)).unwrap();
+        let archive_dir = feed.join("app").join(version);
+        std::fs::create_dir_all(&archive_dir).unwrap();
+        let settings = json!({"feed": format!("file://{}", feed.display())});
+        std::fs::write(resources(&app).join(CONFIG), settings.to_string()).unwrap();
+        let openssl = |args: &[&str]| {
+            let output = Command::new("/usr/bin/openssl").current_dir(&work).args(args).output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            output.stdout
+        };
+        openssl(&["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", "test-key"]);
+        std::fs::write(resources(&app).join(KEY), openssl(&["pkey", "-in", "test-key", "-pubout"])).unwrap();
+        let payload = json!({"product":CHANNEL,"version":version,"target":target,"sha256":"0".repeat(64)}).to_string();
+        std::fs::write(work.join("payload"), &payload).unwrap();
+        let signature = openssl(&["dgst", "-sha256", "-sign", "test-key", "payload"]);
+        let manifest = feed.join("app/latest.json");
+        let envelope = |payload: &str| json!({"payload": STANDARD.encode(payload), "signature": STANDARD.encode(&signature)}).to_string();
+        std::fs::write(&manifest, envelope(&payload)).unwrap();
+
+        let updater = Updater::default();
+        updater.set_mode(UpdateMode::Notify);
+        updater.state.lock().unwrap().checks = true;
+        updater.check_app(&app, "file:///unused").unwrap();
+        {
+            let state = updater.state.lock().unwrap();
+            assert_eq!(state.available_for_notification(), Some(version));
+            assert!(!state.downloading && state.ready.is_none());
+        }
+        // The archive didn't exist during the check. A later download must verify it.
+        std::fs::write(archive_dir.join(format!("duodian-{target}.tar.gz")), b"corrupt archive").unwrap();
+        updater.download().unwrap();
+        let Action::Download(release) = updater.next_action(std::time::Instant::now()) else { panic!("expected download") };
+        assert_eq!(updater.stage(&app, "file:///unused", release, true).unwrap_err(), "多点终端安装包校验失败。");
+        {
+            let state = updater.state.lock().unwrap();
+            assert!(!state.downloading && state.progress.is_none() && state.ready.is_none());
+        }
+        std::fs::write(&manifest, envelope(&payload.replace(version, "99.0.1"))).unwrap();
+        assert_eq!(updater.check_app(&app, "file:///unused").unwrap_err(), "多点终端更新签名验证失败。");
+        std::fs::remove_dir_all(work).unwrap();
+    }
 }

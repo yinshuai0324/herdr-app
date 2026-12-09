@@ -137,14 +137,16 @@ pub fn started(first_install: bool) {
     let state = Launch::new(record, crate::APP_VERSION, first_install);
     save(&state.record);
     *launch = Some(state);
-    std::thread::spawn(|| fetch_media(&all()));
+    if crate::update::background_updates_allowed() {
+        std::thread::spawn(|| fetch_media(&all(), false));
+    }
 }
 
-pub fn cache(text: &str) {
+pub fn cache(text: &str, manual: bool) {
     let notes = parse(text);
     if notes.is_empty() { return; }
     *FETCHED.lock().unwrap() = Some(notes.clone());
-    std::thread::spawn(move || fetch_media(&notes));
+    std::thread::spawn(move || fetch_media(&notes, manual));
     if let Err(e) = std::fs::write(path("update-notes-cache.md"), text) {
         tracing::warn!("update notes cache: {e}");
     }
@@ -202,7 +204,7 @@ fn preview_media(url: &str) -> bool {
     true
 }
 
-fn fetch_media(notes: &[Note]) {
+fn fetch_media(notes: &[Note], manual: bool) {
     let dir = path("update-notes-media");
     if std::fs::create_dir_all(&dir).is_err() { return; }
     for media in notes.iter().flat_map(|n| &n.items).flat_map(|item| &item.media) {
@@ -210,6 +212,7 @@ fn fetch_media(notes: &[Note]) {
         if preview_media(url) { continue; }
         let file = media_path(url);
         if file.is_file() { continue; }
+        if !manual && !crate::update::background_updates_allowed() { return; }
         // The same URL may be in both the startup and newly fetched feed.
         let temp = file.with_extension(format!("{:?}.new", std::thread::current().id()));
         let result = crate::spawn::command(crate::update::system("curl"))

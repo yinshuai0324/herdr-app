@@ -465,8 +465,7 @@ export default class Settings extends View {
       );
   }
 
-  appearancePicker(t, cx) {
-    const now = this.person.appearance ?? null;
+  segmented(t, id, options, current, select) {
     return h_flex()
       .p(2)
       .gap(2)
@@ -475,25 +474,29 @@ export default class Settings extends View {
       .border_color(t.border)
       .bg(t.background)
       .children(
-        APPEARANCES.map(([value, label]) =>
+        options.map(([value, label]) =>
           div()
-            .id(`st-ap-${label}`)
+            .id(`${id}-${label}`)
             .px(12)
             .py(4)
             .rounded(6)
             .text_size(13)
             .cursor_pointer()
-            .when(now === value, (el) => el.bg(t.raised).text_color(t.foreground).border_1().border_color(t.border))
-            .when(now !== value, (el) => el.text_color(t.muted).hover((s) => s.text_color(t.foreground)))
-            .on_click((_e, cx) =>
-              this.change((p) => {
-                if (value === null) delete p.appearance;
-                else p.appearance = value;
-              }, cx),
-            )
+            .when(current === value, (el) => el.bg(t.raised).text_color(t.foreground).border_1().border_color(t.border))
+            .when(current !== value, (el) => el.text_color(t.muted).hover((s) => s.text_color(t.foreground)))
+            .on_click((_e, cx) => select(value, cx))
             .child(label),
         ),
       );
+  }
+
+  appearancePicker(t) {
+    return this.segmented(t, "st-ap", APPEARANCES, this.person.appearance ?? null, (value, cx) =>
+      this.change((p) => {
+        if (value === null) delete p.appearance;
+        else p.appearance = value;
+      }, cx),
+    );
   }
 
   themePicker(t, light) {
@@ -685,7 +688,7 @@ export default class Settings extends View {
       .gap(26)
       .child(this.layoutPicker(t, cx))
       .child(this.group(t, "主题", [
-        this.row(t, "外观", "选择亮色、深色或跟随系统。", this.appearancePicker(t, cx)),
+        this.row(t, "外观", "选择亮色、深色或跟随系统。", this.appearancePicker(t)),
         this.row(t, "深色", null, this.themePicker(t, false)),
         this.row(t, "浅色", null, this.themePicker(t, true)),
       ], "每种布局可分别设置浅色和深色主题。"))
@@ -1069,45 +1072,63 @@ export default class Settings extends View {
       const d = new Date(secs * 1000);
       return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
     };
-    const result = u.checking ? "正在查询最新版本…" : u.error ?? (u.checked
-      ? `已是最新版本。上次检查：${at(u.checked)}`
-      : "尚未检查更新。");
-    const check = (id) => u.checks && !u.checking
-      ? this.button(t, id, u.error ? "重试" : "立即检查", () => run("app.check_updates"))
-      : null;
+    const a = u.app, c = u.core, mode = u.mode ?? "auto";
+    const progress = a.progress;
+    const transferring = a.downloading || Boolean(progress);
+    const checks = u.checks && !u.off_because;
+    const result = transferring ? null : u.checking ? "正在查询最新版本…"
+      : u.check_failed || u.error ? "检查更新失败，请重试。"
+      : u.checked ? ((a.available || a.ready || c.ready ? "" : "已是最新版本。") + `上次检查：${at(u.checked)}`)
+      : mode === "off" ? "已关闭自动检查。" : "尚未检查更新。";
     const primary = (id, label, f) =>
       div().id(id).px(12).py(5).rounded(7).cursor_pointer().bg(t.accent).text_color(t.accent_foreground).text_size(13).font_semibold().hover((s) => s.opacity(0.9)).on_click(f).child(label);
-    const progress = u.app.progress;
-    const app = !u.app.updates
-      ? ["这是源码构建版。可通过 Git 同步源码后重新构建。", null]
-      : progress?.phase === "downloading"
-        ? [`正在下载 ${progress.version}${progress.downloadedMiB ? ` · 已下载 ${progress.downloadedMiB} MiB` : "…"}`, null]
-      : progress?.phase === "verifying"
-        ? [`正在校验并准备 ${progress.version}…`, null]
-      : u.app.ready
-        ? [`${u.app.ready} 已就绪。重启可以立即切换，退出时也会应用更新。`, primary("st-app-update", "重启并更新", () => run("app.update"))]
-        : [result, check("st-check-app")];
-    const c = u.core;
-    const core = c.managed
-      ? [`由 ${c.managed} 管理，请使用对应工具更新。${c.ready ? ` ${c.ready} 可更新。` : ""}`, coreChecks ? check("st-check-core") : null]
-      : c.updating
-        ? ["正在更新，终端保持运行。", null]
-        : c.error
-          ? [`更新失败：${c.error}`, primary("st-core-retry", "重试", () => run("app.update_core"))]
-          : c.ready
-            ? [`${c.ready} 已就绪，更新期间终端保持运行。`, primary("st-core-update", "更新 herdr-core", () => run("app.update_core"))]
-            : coreChecks
-              ? [result, check("st-check-core")]
-              : [u.app.channel === "duodian" ? "终端运行时可独立更新。" : "源码构建版通过 Git 获取更新。", null];
-    return v_flex()
-      .w_full()
-      .child(this.heading(t, "多点终端"))
-      .child(this.row(t, `多点终端 ${u.app.version}`, app[0], h_flex().gap(8).flex_none()
-        .child(this.button(t, "st-whats-new", "查看更新日志", () => { closeOverlay(props()?.overlay); run("app.whats_new"); }))
-        .when(Boolean(app[1]), (el) => el.child(app[1]))))
-      .child(div().h(18))
-      .child(this.heading(t, "herdr-core"))
-      .child(this.row(t, `herdr-core ${c.version ?? ""}`, core[0], core[1] ?? div()));
+    const ready = !u.off_because && a.updates && a.ready;
+    const staged = ready && (mode === "auto" ? `${ready} 已就绪。退出或重启时将安装更新。` : `${ready} 已就绪，重启后安装。`);
+    let detail, download;
+    if (u.off_because) {
+      detail = "环境变量 HERDR_APP_NO_UPDATE 已禁用应用更新。";
+    } else if (!a.updates) {
+      detail = "这是源码构建版。可通过 Git 同步源码后重新构建。";
+    } else if (progress?.phase === "verifying") {
+      detail = `正在校验并准备 ${progress.version}…`;
+    } else if (transferring) {
+      detail = `正在下载 ${progress?.version ?? a.available ?? "更新包"}${progress?.downloadedMiB ? ` · 已下载 ${progress.downloadedMiB} MiB` : "…"}`;
+    } else if (a.error || a.available) {
+      detail = a.error ? `更新失败：${a.error}` : `发现新版本 ${a.available}。`;
+      if (a.available) download = primary("st-app-download", a.error ? "重试" : "下载", () => run("app.download_update"));
+    }
+    const core = !coreChecks || u.off_because
+      ? [a.channel === "duodian" ? "终端运行时可独立更新。" : "此版本未启用运行时更新检查。", null]
+      : c.managed ? [`由 ${c.managed} 管理。${c.ready ? `有新版本 ${c.ready}。` : ""}`, null]
+      : c.updating ? ["正在更新，终端保持运行。", null]
+      : c.error ? [`更新失败：${c.error}`, primary("st-core-retry", "重试", () => run("app.update_core"))]
+      : c.ready ? [`${c.ready} 可更新，更新期间终端保持运行。`, primary("st-core-update", "更新 herdr-core", () => run("app.update_core"))]
+      : [null, null];
+    const descriptions = {
+      auto: "每小时检查更新，下载完成后在退出或重启时安装。",
+      notify: "每小时检查更新，由你决定何时下载和重启。",
+      off: "仅在点击「立即检查」时查询新版本。",
+    };
+    return v_flex().w_full().gap(26)
+      .when(checks, el => el.child(this.group(t, "更新方式", [
+        this.row(t, "应用更新", descriptions[mode], this.segmented(t, "st-updates",
+          [["auto", "自动更新"], ["notify", "仅通知"], ["off", "关闭"]], mode, (value, cx) => this.change(p => {
+            if (value === "auto") delete p.updates;
+            else p.updates = value;
+          }, cx))),
+        this.row(t, "检查更新", result, !u.checking && !transferring
+          ? this.button(t, "st-check-updates", u.check_failed || u.error ? "重试" : "立即检查", () => run("app.check_updates"))
+          : div()),
+      ])))
+      .child(this.group(t, "多点终端", [
+        this.row(t, `多点终端 ${a.version}`, [detail, staged].filter(Boolean).join(" "), h_flex().max_w_full().flex_wrap().gap(8)
+          .child(this.button(t, "st-whats-new", "查看更新日志", () => { closeOverlay(props()?.overlay); run("app.whats_new"); }))
+          .when(Boolean(download), el => el.child(download))
+          .when(Boolean(ready), el => el.child(primary("st-app-update", "重启并更新", () => run("app.update"))))),
+      ]))
+      .child(this.group(t, "herdr-core", [
+        this.row(t, `herdr-core ${c.version ?? ""}`, core[0], core[1] ?? div()),
+      ]));
   }
 
 
@@ -1308,7 +1329,7 @@ export default class Settings extends View {
     const t = theme();
     if (this.sizeInput) return this.capacityDialog(t);
     const u = updates();
-    const waiting = Boolean(u.app.ready || (u.core.ready && !u.core.managed));
+    const waiting = Boolean(u.app.ready || (u.app.available && !(u.mode === "auto" && u.app.downloading)) || (u.core.ready && !u.core.managed));
     const viewport = globalThis.window.viewport_size();
     const zoom = settings().zoom;
     const compact = viewport.width / zoom < 700;
