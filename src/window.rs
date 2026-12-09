@@ -2919,6 +2919,9 @@ impl AppWindow {
                 return self.sync(window, cx);
             }
             if closed && self.model.address_of(block).as_deref() == Some(t.address.as_str()) {
+                // The stream has no exit code. Reconciliation checks a VM
+                // disconnect against the memory-change checkpoint first.
+                if self.model.is_ubuntu_guest_terminal(&t.address) { return; }
                 self.model.remove_pane(block);
                 return self.sync(window, cx);
             }
@@ -3196,10 +3199,25 @@ impl AppWindow {
         }).detach();
     }
 
+    fn reopen_ubuntu_pane(&mut self, pane: &str, window: &Window) -> Result<(), String> {
+        let space = self.model.space_of(pane).ok_or("找不到工作区")?;
+        let argv = crate::lan_workspace::reopened_ubuntu_terminal(space.ubuntu_folder().ok_or("找不到虚拟环境目录")?)?;
+        let (space_id, folder) = (space.id.clone(), space.folder.clone());
+        let tab = self.model.tab_of(pane).ok_or("找不到标签页")?;
+        let tab_id = tab.id.clone();
+        let size = self.initial_size(&tab.root, pane, window);
+        let (address, _) = self.spawn(Some(argv), folder, false, &space_id, &tab_id, None, false, size, window)?;
+        if let Some(node) = self.model.tab_mut(&tab_id).and_then(|t| t.root.find_mut(pane)) {
+            node.kind = Kind::Block { content: Content::Terminal { terminal: address } };
+        }
+        Ok(())
+    }
+
     fn checked_closed(&mut self, generation: u64, checked: Vec<(String, String, anyhow::Result<Value>)>, window: &mut Window, cx: &mut Context<Self>) {
         self.checking_closed = false;
         if generation != self.core_generation { return; }
         let mut changed = false;
+        let mut restart = None;
         for (pane, addr, result) in checked {
             if self.chrome.find(&pane).and_then(Node::terminal) == Some(addr.as_str()) {
                 // A failed lookup is not evidence the program exited.
@@ -3208,10 +3226,21 @@ impl AppWindow {
                     changed = true;
                 }
             } else if self.model.address_of(&pane).as_deref() == Some(&addr) {
-                let closed = match result {
+                let closed = match &result {
                     Ok(v) => matches!(v["reason"].as_str(), Some("exited" | "killed")),
-                    Err(e) => crate::hc::error_kind(&e) == Some("not_found"),
+                    Err(e) => crate::hc::error_kind(e) == Some("not_found"),
                 };
+                if closed && self.model.is_ubuntu_guest_terminal(&addr) {
+                    let snapshot: &mut Value = restart.get_or_insert_with(|| {
+                        std::fs::read(mods::app_dir().join("ubuntu/memory-panes.json")).ok()
+                            .and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null)
+                    });
+                    if crate::lan_workspace::memory_restart_closed(&snapshot[&pane], &addr, result.as_ref().ok()) {
+                        // Keep the original slot while core or the runtime is unavailable.
+                        changed |= self.reopen_ubuntu_pane(&pane, window).is_ok();
+                        continue;
+                    }
+                }
                 if closed {
                     self.notify_launch_failure(&addr, window, cx);
                     self.model.remove_pane(&pane);
@@ -8361,6 +8390,64 @@ export default class TestSettings extends Settings {
                 assert_eq!(&this.chrome, expected);
                 assert_eq!(&saved(this), expected);
             }
+        }));
+    }
+
+    #[test]
+    fn memory_resize_keeps_guest_workspaces_and_host_splits() {
+        in_own_process("reopen_memory_panes");
+    }
+
+    #[gpui::test]
+    fn reopen_memory_panes(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("reopen_memory_panes") { return }
+        let (view, cx) = open_heavy(cx, 0);
+        let home = crate::mods::app_dir();
+        let guest = home.join("ubuntu");
+        std::fs::create_dir_all(&guest).unwrap();
+        std::fs::write(guest.join("state.json"), r#"{"ready":true}"#).unwrap();
+        std::fs::write(guest.join("memory-panes.json"), r#"{"p1":{"terminal":"t1","since":100},"p3":{"terminal":"t3","since":100}}"#).unwrap();
+        let runtime = home.join("mods/lan-workspace");
+        std::fs::create_dir_all(&runtime).unwrap();
+        std::fs::write(runtime.join("runtime.json"), r#"{"node":"node","ubuntu":"vm.mjs","keychain":""}"#).unwrap();
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            this.model = crate::model::Model::default();
+            let mut mixed = crate::model::Tab::new("tb1", "mixed", "p1", "t1");
+            let mut host = crate::model::pane("p2", "t2");
+            host.local_terminal = true;
+            mixed.root.split("p1", super::Axis::Row, host, "split".into());
+            let folder = home.to_str().unwrap();
+            this.model.add_space("sp1", "mixed", folder, mixed);
+            this.model.add_space("sp2", "guest", folder, crate::model::Tab::new("tb2", "only", "p3", "t3"));
+            for space in &mut this.model.spaces { space.rest.insert("ubuntuFolder".into(), json!(folder)); }
+            let original = crate::mirror::Document::capture(&this.model, None);
+            this.documents.entry(String::new()).or_default().available = true;
+            let mut calls = 0;
+            this.core = crate::hc::test_peer(move |req| {
+                if req["method"] != "terminal.run" { return json!({}) }
+                assert_eq!(req["params"]["argv"][3], "reopen-shell");
+                calls += 1;
+                json!({"address":format!("t{}", 10 + calls)})
+            });
+            this.sync(window, cx);
+            let mut ended = vec![];
+            for (pane, addr) in [("p1", "t1"), ("p3", "t3")] {
+                this.terms[pane].view.update(cx, |v, _| v.ended = Some("exited".into()));
+                this.terminal_ended(pane, window, cx);
+                ended.push((pane.to_owned(), addr.to_owned(), Ok(json!({"reason":"exited","exit_code":255,"finished_ms":110}))));
+            }
+            assert_eq!(crate::mirror::Document::capture(&this.model, None), original);
+            this.checked_closed(this.core_generation, ended, window, cx);
+            let mut expected = crate::model::Model::default();
+            original.replace(&mut expected, None);
+            for (space, pane, address) in [(0, "p1", "t11"), (1, "p3", "t12")] {
+                expected.spaces[space].tabs[0].root.find_mut(pane).unwrap().kind = super::Kind::Block {
+                    content: super::Content::Terminal { terminal: address.into() }
+                };
+            }
+            assert_eq!(crate::mirror::Document::capture(&this.model, None), crate::mirror::Document::capture(&expected, None),
+                "only the two guest terminal addresses change");
         }));
     }
 

@@ -220,6 +220,24 @@ fn ubuntu_launcher(action: &str, folder: &str) -> Result<Vec<String>, String> {
     Ok(vec![runtime.node, script, profile, action.into(), folder.into()])
 }
 
+pub(crate) fn reopened_ubuntu_terminal(folder: &str) -> Result<Vec<String>, String> {
+    ubuntu_launcher("reopen-shell", folder)
+}
+
+// A pane and its old terminal must both match the pre-shutdown checkpoint.
+// hc may have already aged out a finished terminal when the app reopens.
+pub(crate) fn memory_restart_closed(entry: &Value, address: &str, record: Option<&Value>) -> bool {
+    if entry["terminal"].as_str() != Some(address) { return false }
+    let Some(since) = entry["since"].as_u64() else { return false };
+    let Some(record) = record else { return true };
+    let Some(at) = record["finished_ms"].as_u64() else { return false };
+    if record["reason"] != "exited" || at < since { return false }
+    // A guest shell can exit cleanly during shutdown. SSH can also report a
+    // transport failure a little after Lima returns from its stop command.
+    entry["until"].as_u64().is_none_or(|until|
+        at <= until || (record["exit_code"] == 255 && at <= until.saturating_add(30_000)))
+}
+
 pub fn ubuntu_terminal(folder: &str, argv: Option<Vec<String>>, task: Option<&str>) -> Result<Vec<String>, String> {
     let mut launch = ubuntu_launcher("shell", folder)?;
     if let Some(mut argv) = argv.filter(|v| !v.is_empty()) {
@@ -278,6 +296,19 @@ pub fn archived_space_ids() -> HashSet<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn memory_restart_matches_the_old_terminal_and_shutdown_time() {
+        let entry = serde_json::json!({"terminal":"t2","since":100,"until":200});
+        let exit = |at, code| serde_json::json!({"reason":"exited","finished_ms":at,"exit_code":code});
+        assert!(super::memory_restart_closed(&entry, "t2", Some(&exit(120, 255))));
+        assert!(super::memory_restart_closed(&entry, "t2", None));
+        assert!(!super::memory_restart_closed(&entry, "t5", Some(&exit(120, 255))));
+        assert!(!super::memory_restart_closed(&entry, "t2", Some(&exit(99, 255))));
+        assert!(!super::memory_restart_closed(&entry, "t2", Some(&exit(60000, 255))));
+        assert!(super::memory_restart_closed(&entry, "t2", Some(&exit(120, 0))));
+        assert!(!super::memory_restart_closed(&entry, "t2", Some(&exit(201, 0))));
+    }
+
     use super::*;
 
     #[test]

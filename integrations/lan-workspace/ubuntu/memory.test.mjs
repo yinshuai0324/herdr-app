@@ -1,6 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { resizeMemory } from './memory.mjs'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { resizeMemory, withMemoryRestart } from './memory.mjs'
 
 const GiB = 1024 ** 3
 
@@ -54,4 +57,24 @@ test('a failed boot restores the previous memory and brings the original guest b
   await assert.rejects(resizeMemory(vm, '1', 'Running'), /已恢复原配置/)
   assert.deepEqual(state, { memory: 2 * GiB, status: 'Running' })
   assert.deepEqual(actions, ['stop', 'edit', 'start', 'edit', 'start', 'restore'])
+})
+
+test('checkpoints each guest pane before stopping, including when Lima fails', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'duodian-memory-test-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const file = join(dir, 'memory-panes.json')
+  const read = async () => JSON.parse(await readFile(file, 'utf8'))
+  await assert.rejects(withMemoryRestart(file, { p1: 't2', p3: 't9' }, async () => {
+    const records = await read()
+    assert.equal(records.p1.terminal, 't2')
+    assert.equal(records.p3.terminal, 't9')
+    assert.equal(records.p1.until, undefined)
+    throw Error('stop interrupted')
+  }), /stop interrupted/)
+  const before = await read()
+  assert.ok(before.p1.until >= before.p1.since)
+  await withMemoryRestart(file, { p3: 't9', p4: 't10' }, async () => {})
+  const after = await read()
+  assert.deepEqual(Object.keys(after), ['p3', 'p4'])
+  assert.equal(after.p3.since, before.p3.since)
 })

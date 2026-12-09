@@ -675,6 +675,27 @@ pub fn offline() -> Arc<Core> {
 }
 
 #[cfg(test)]
+pub(crate) fn test_peer(mut respond: impl FnMut(&Value) -> Value + Send + 'static) -> Arc<Core> {
+    let mut core = offline();
+    let mock = Arc::get_mut(&mut core).unwrap();
+    let (writer, frames) = mpsc::channel::<Vec<u8>>();
+    mock.writer = writer;
+    mock.routes.lock().unwrap().closed = false;
+    let routes = mock.routes.clone();
+    std::thread::spawn(move || {
+        for frame in frames {
+            let Ok(request) = serde_json::from_slice::<Value>(&frame[HEADER..]) else { continue };
+            let Some(id) = request["id"].as_u64() else { continue };
+            let reply = respond(&request);
+            if let Some(tx) = routes.lock().unwrap().replies.remove(&id) {
+                let _ = tx.send(Ok(reply));
+            }
+        }
+    });
+    core
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

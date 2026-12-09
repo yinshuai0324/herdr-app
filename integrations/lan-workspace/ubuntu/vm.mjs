@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { lookup } from 'node:dns/promises'
 import { isIP } from 'node:net'
 import { homedir } from 'node:os'
+import { readSync } from 'node:fs'
 import { access, mkdir, open, readFile, realpath, rename, rm, stat } from 'node:fs/promises'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { spawn, spawnSync } from 'node:child_process'
@@ -11,7 +12,7 @@ import { configureAccount, readAccount } from './managed-network.mjs'
 import { accountStore, baseFor, save, vmHomeFor } from './account-store.mjs'
 import { ensureProject } from './live-share.mjs'
 import { startCallbackForwards } from './callback-forwards.mjs'
-import { resizeMemory } from './memory.mjs'
+import { resizeMemory, withMemoryRestart } from './memory.mjs'
 import { manageDisk } from './disk.mjs'
 import { prepareImage, matchesDigest } from './image-cache.mjs'
 import { imageUpdate } from './image-update.mjs'
@@ -566,12 +567,16 @@ trap - EXIT`
   }
   if (action === 'locked-resize-memory') {
     if ((state.profileId ?? state.guestUsername) !== owner) throw new Error('虚拟环境用户不匹配。')
-    if (args.length !== 2) throw new Error('请指定目标内存并确认虚拟机状态。')
+    if (args.length < 2 || args.length > 3) throw new Error('请指定目标内存并确认虚拟机状态。')
     if (state.imageConfigPending || await exists(join(data, 'disk-resize.json'))) throw new Error('请先完成镜像更新或磁盘扩容。')
-    const info = await resizeMemory({ ctl, instance, start, restoreGuest: async () => {
+    const panes = JSON.parse(args[2] ?? '{}')
+    const memoryCtl = (command, ...params) => command === 'stop'
+      ? withMemoryRestart(join(data, 'memory-panes.json'), panes, () => ctl(command, ...params))
+      : ctl(command, ...params)
+    const info = await resizeMemory({ ctl: memoryCtl, instance, start, restoreGuest: async () => {
       await ensureFirewall()
       await restoreProjects()
-    } }, ...args)
+    } }, args[0], args[1])
     console.log(JSON.stringify(info))
     return
   }
@@ -603,7 +608,7 @@ trap - EXIT`
     }
     return
   }
-  if (action === 'shell' || action === 'split-shell') {
+  if (action === 'shell' || action === 'split-shell' || action === 'reopen-shell') {
     const [folder, ...params] = args
     if (folder && !state.projects.includes(folder)) throw new Error('此项目尚未挂载。')
     let cwd = folder ? projectFor(folder, roots).cwd : ''
@@ -634,8 +639,13 @@ trap - EXIT`
         return
       }
     }
-    const p = locked('ensure', ensureFolder)
-    if (p.status !== 0) throw new Error('Ubuntu 启动失败。')
+    while (locked('ensure', ensureFolder).status !== 0) {
+      if (action !== 'reopen-shell' || !process.stdin.isTTY) throw new Error('Ubuntu 启动失败。')
+      console.error('虚拟环境尚未就绪。按回车重试，按 Ctrl+D 关闭此分屏。')
+      const line = Buffer.alloc(256)
+      if (!readSync(0, line, 0, line.length, null)) return
+    }
+    if (action === 'reopen-shell') console.error('虚拟机已重启，已在工作区目录重新打开终端。')
     const terminal = process.env.HC_TERMINAL_ID || ''
     const cmd = ['shell', '--workdir=' + (cwd || '/'), instance, 'sh', '-c', guestShell,
       'sh', cwd, ensureFolder, /^t[0-9][0-9a-z]*$/.test(terminal) ? terminal : '', ...argv]

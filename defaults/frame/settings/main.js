@@ -2,7 +2,7 @@
 
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, InputState, Input, Popup } from "gpui-base";
-import { hc, run, exec, theme, themes, fonts, updates, settings, layout, layoutOptions, unavailableLayoutOptions, layouts, shared, setShared, appHome, readTextFile, writeTextFile, playSound, props, closeOverlay, openOverlay, notify, window, machineSshPasswordsAvailable, setMachineSshPassword } from "herdr";
+import { hc, run, exec, panes, spaces, theme, themes, fonts, updates, settings, layout, layoutOptions, unavailableLayoutOptions, layouts, shared, setShared, appHome, readTextFile, writeTextFile, playSound, props, closeOverlay, openOverlay, notify, window, machineSshPasswordsAvailable, setMachineSshPassword } from "herdr";
 
 const I = (name) => `frame/settings/${name}.svg`;
 const SSH_PASSWORDS = "ssh-machine.passwords";
@@ -1222,9 +1222,16 @@ export default class Settings extends View {
     cx.notify();
     cx.spawn(async cx => {
       try {
-        const result = memory
-          ? await this.vmCommand("resize-memory", target, info.vmStatus)
-          : await this.vmCommand("resize-disk", target);
+        let result;
+        if (memory) {
+          const vmTabs = new Set(spaces().filter(s => s.ubuntu).flatMap(s => s.tabs.map(t => t.id)));
+          // Guest-only tabs omit location; mixed tabs explicitly mark their Mac panes.
+          const guestPanes = Object.fromEntries(panes().filter(p => vmTabs.has(p.tab) && p.location !== "local" && p.terminal)
+            .map(p => [p.pane, p.terminal]));
+          result = await this.vmCommand("resize-memory", target, info.vmStatus, JSON.stringify(guestPanes));
+        } else {
+          result = await this.vmCommand("resize-disk", target);
+        }
         notify({ title: memory ? `虚拟机内存已调整为 ${result.memoryGiB} GiB` : `扩容完成，当前容量 ${result.capacityGiB} GiB` });
         this.close();
       } catch (e) {
@@ -1258,7 +1265,7 @@ export default class Settings extends View {
       }
       const hint = applying
         ? (memory ? "正在应用内存设置…" : "正在扩容并验证 Ubuntu 根分区…")
-        : memory && info.vmStatus === "Stopped" ? "下次启动虚拟机时生效。" : "虚拟机会重启，正在运行的终端任务会中断。请先保存工作。";
+        : memory && info.vmStatus === "Stopped" ? "下次启动虚拟机时生效。" : memory ? "工作区和分屏会保留。虚拟机会重启，正在运行的终端任务会中断。" : "虚拟机会重启，正在运行的终端任务会中断。请先保存工作。";
       panel.child(div().text_size(12.5).line_height("18px").text_color(t.muted).child(hint));
     } else if (this.resourceBusy) {
       panel.child(div().text_size(13).text_color(t.muted).child("正在读取容量…"));

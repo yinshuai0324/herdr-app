@@ -1,3 +1,5 @@
+import { readFile } from 'node:fs/promises'
+import { save } from './account-store.mjs'
 import { totalmem } from 'node:os'
 
 const GiB = 1024 ** 3
@@ -5,6 +7,30 @@ const GiB = 1024 ** 3
 export function memoryInfo(instance) {
   if (!Number.isSafeInteger(instance.memory) || instance.memory <= 0) throw Error('无法读取虚拟机内存。')
   return { memoryGiB: instance.memory / GiB, maxMemoryGiB: Math.floor(totalmem() / GiB), vmStatus: instance.status }
+}
+
+// Record pane identities before Lima closes SSH. The Mac client can then
+// replace just the terminal address in each existing layout slot, even after
+// an app restart or if that terminal was started by an older release.
+export async function withMemoryRestart(file, panes, operation) {
+  const previous = await readFile(file, 'utf8').then(JSON.parse, error => {
+    if (error.code === 'ENOENT') return {}
+    throw error
+  })
+  const started = Date.now()
+  const journal = Object.create(null)
+  for (const [pane, terminal] of Object.entries(panes)) {
+    if (!pane || typeof terminal !== 'string' || !/^t[0-9a-z]+$/.test(terminal)) throw Error('无效的虚拟机终端记录。')
+    const prior = previous[pane]
+    journal[pane] = { terminal, since: prior?.terminal === terminal ? prior.since : started }
+  }
+  await save(file, journal)
+  try { return await operation() }
+  finally {
+    const until = Date.now()
+    for (const entry of Object.values(journal)) entry.until = until
+    await save(file, journal)
+  }
 }
 
 // The caller holds the account's VM lock. Lima persists this setting in lima.yaml.

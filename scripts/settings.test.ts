@@ -103,6 +103,15 @@ const values: Record<string, any> = {
   svg: makeElement,
   Popup: { new: makeElement },
   window: () => ({ platform }),
+  spaces: () => [{ ubuntu: true, tabs: [{ id: "mixed" }, { id: "guest" }] },
+    { ubuntu: false, tabs: [{ id: "ssh" }] }],
+  panes: () => [
+    { tab: "mixed", pane: "p1", terminal: "t1", location: "remote" },
+    { tab: "mixed", pane: "p2", terminal: "t2", location: "local" },
+    { tab: "guest", pane: "p3", terminal: "t3" },
+    { tab: "guest", pane: "p4", terminal: null },
+    { tab: "ssh", pane: "p5", terminal: "server/t1", location: "remote" },
+  ],
   openOverlay: (spec: unknown) => { openedOverlays.push(spec); return "test-dialog"; },
   updates: () => ({ core: { version: "0.1.22" } }),
   hc: async () => ({ code: 0, stdout: '{"machines":[]}', stderr: "" }),
@@ -458,6 +467,6 @@ test("memory confirmation validates the size and sends the displayed VM state", 
   view.applySize(context);
   view.applySize(context);
   await job;
-  expect(calls).toEqual([["resize-memory", "4", "Running"]]);
+  expect(calls).toEqual([["resize-memory", "4", "Running", JSON.stringify({ p1: "t1", p3: "t3" })]]);
   expect(closes).toBe(2);
 });
