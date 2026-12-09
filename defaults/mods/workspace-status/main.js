@@ -130,6 +130,8 @@ export default class WorkspaceStatus extends View {
     return h_flex().size_full().px(14).pt(2).gap(16).items_center().bg(t.chrome).border_t(1).border_color(t.border).text_size(11.8).text_color(t.muted)
       .child(h_flex().id("status-hosts").flex_1().min_w(0).gap(16).items_center().overflow_x_scroll()
         .when(Boolean(proxy), row => row.child(h_flex().id("proxy-status").flex_none().gap(6).items_center().text_size(statusTextSize)
+          .when(!proxy.connected && !proxy.reconnecting, el => el.cursor_pointer().hover(s => s.text_color(t.foreground))
+            .tooltip("点击重连代理").on_click(() => run("app.reconnect_proxy")))
           .child(div().size(6).rounded_full().bg(proxy.connected ? t.ansi2 : t.ansi1))
           .child(div().whitespace_nowrap().child(proxy.label))))
         .children(hosts)

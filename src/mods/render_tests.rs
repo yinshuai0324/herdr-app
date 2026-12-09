@@ -2239,6 +2239,26 @@ fn managed_vm_sidebar_omits_host_workspaces_in_both_widths(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+fn status_bar_proxy_reconnect_is_only_clickable_while_offline(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    for (entry, props) in [("mods/workspace-status", props()), ("mods/win98", json!({"role":"taskbar"}))] {
+        for (proxy, clickable) in [
+            (json!({"connected":false,"label":"代理离线 · 分配 IP 192.0.2.5"}), true),
+            (json!({"connected":false,"label":"代理重连失败","error":"出口 IP 不一致"}), true),
+            (json!({"connected":false,"reconnecting":true,"label":"正在重连代理…"}), false),
+            (json!({"connected":true,"label":"虚拟环境当前 IP：192.0.2.5"}), false),
+        ] {
+            let mut values = fixture(false, props.clone(), updates("current", "current"));
+            values.get_mut("window").unwrap()["proxyStatus"] = proxy;
+            let tree = describe_with_values(cx, &staged, entry, values, None).unwrap();
+            let status = tree.lines().find(|line| line.contains("proxy-status")).unwrap();
+            assert_eq!(status.contains(":on_click"), clickable, "{entry}: {status}");
+        }
+    }
+}
+
+#[gpui::test]
 fn status_bar_win98_tray_shows_offline_proxy_and_assigned_ip(cx: &mut TestAppContext) {
     cx.update(herdr_shell::init);
     let staged = Staged::new();

@@ -440,7 +440,10 @@ export default class Taskbar {
       .items_center()
       .gap(u(3))
       .px(u(2))
-      .when(Boolean(proxy), row => row.child(div().id("proxy-status").whitespace_nowrap().child(proxy.label)))
+      .when(Boolean(proxy), row => row.child(div().id("proxy-status").whitespace_nowrap()
+        .when(!proxy.connected && !proxy.reconnecting, el => own(el).cursor_pointer()
+          .tooltip("点击重连代理").on_click(() => run("app.reconnect_proxy")))
+        .child(proxy.label)))
       .children((this.usage ?? []).filter(item => item.provider).map(item =>
         h_flex().id("usage-" + item.provider).flex_none().gap(u(4)).items_center().tooltip(item.title)
           .child(programIcon(u, { icon: `icons/${item.provider}.svg` }, 14))
