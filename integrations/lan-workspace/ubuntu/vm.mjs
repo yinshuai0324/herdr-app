@@ -11,6 +11,7 @@ import { configureAccount, readAccount } from './managed-network.mjs'
 import { accountStore, baseFor, save, vmHomeFor } from './account-store.mjs'
 import { ensureProject } from './live-share.mjs'
 import { startCallbackForwards } from './callback-forwards.mjs'
+import { resizeMemory } from './memory.mjs'
 import { manageDisk } from './disk.mjs'
 import { prepareImage, matchesDigest } from './image-cache.mjs'
 import { imageUpdate } from './image-update.mjs'
@@ -314,7 +315,7 @@ async function main() {
     await ctl('start', '--tty=false', '--timeout=5m', instance)
     startCallbackForwards(dirname(config))
   }
-  const lockTimeout = { 'begin-image': '2', 'disconnect-proxy': '20', 'account-proxy': '20', 'claude-token': '20', 'resize-disk': '20' }
+  const lockTimeout = { 'begin-image': '2', 'disconnect-proxy': '20', 'account-proxy': '20', 'claude-token': '20', 'resize-disk': '20', 'resize-memory': '20' }
   const lockArgs = (operation, ...params) => [
     '-k', '-t', lockTimeout[operation] ?? '540', join(cache, 'vm.lock'), process.execPath, fileURLToPath(import.meta.url),
     profile, 'locked-' + operation, ...params,
@@ -325,7 +326,7 @@ async function main() {
     process.exitCode = await boundedSetup('/usr/bin/lockf', lockArgs(action), env)
     return
   }
-  if (['download', 'select-account', 'logout', 'boot', 'mount', 'ensure', 'resize-disk', 'begin-image'].includes(action)) {
+  if (['download', 'select-account', 'logout', 'boot', 'mount', 'ensure', 'resize-disk', 'resize-memory', 'begin-image'].includes(action)) {
     const p = locked(action, ...args)
     if (p.error) throw p.error
     process.exitCode = p.status ?? 1
@@ -397,14 +398,13 @@ exec /usr/bin/python3 "$file" read`
   const identity = guestIdentity({ ctl, instance, config, state, saveState: value => save(stateFile, value) })
   const roots = state.mountRoots ?? mountsFor(state.projects).map(mount => mount.location)
   const guest = (params, input) => command(lima, ['shell', '--workdir=/', instance, ...params], env, input)
-  const update = imageUpdate({ vmHome, instance, state, stateFile, owner, ctl, start, template, identity, ensureFirewall, phase,
-    async restoreProjects() {
-      for (const folder of state.projects) {
-        const { mount, cwd } = projectFor(folder, roots)
-        await ensureProject(mount, cwd, guest, env)
-      }
-    },
-  })
+  async function restoreProjects() {
+    for (const folder of state.projects) {
+      const { mount, cwd } = projectFor(folder, roots)
+      await ensureProject(mount, cwd, guest, env)
+    }
+  }
+  const update = imageUpdate({ vmHome, instance, state, stateFile, owner, ctl, start, template, identity, ensureFirewall, phase, restoreProjects })
   const imageCache = async opts => prepareImage({
     source: imageFor(await json(join(here, 'images.json')), process.arch),
     cache, phase, command: (program, args) => command(program, args, env), ...opts,
@@ -462,7 +462,7 @@ exec /usr/bin/python3 "$file" read`
     } catch (e) { await save(jobFile, { status: 'error', message: e.message }) }
     return
   }
-  if (['locked-boot', 'locked-account-proxy', 'locked-claude-token', 'locked-mount', 'locked-ensure', 'locked-resize-disk'].includes(action)) await update.recover()
+  if (['locked-boot', 'locked-account-proxy', 'locked-claude-token', 'locked-mount', 'locked-ensure', 'locked-resize-disk', 'locked-resize-memory'].includes(action)) await update.recover()
   if (action === 'locked-download' || action === 'locked-boot') {
     if (action === 'locked-download') {
       await access(lima, 1)
@@ -562,6 +562,17 @@ trap - EXIT`
     } finally {
       await image.close()
     }
+    return
+  }
+  if (action === 'locked-resize-memory') {
+    if ((state.profileId ?? state.guestUsername) !== owner) throw new Error('虚拟环境用户不匹配。')
+    if (args.length !== 2) throw new Error('请指定目标内存并确认虚拟机状态。')
+    if (state.imageConfigPending || await exists(join(data, 'disk-resize.json'))) throw new Error('请先完成镜像更新或磁盘扩容。')
+    const info = await resizeMemory({ ctl, instance, start, restoreGuest: async () => {
+      await ensureFirewall()
+      await restoreProjects()
+    } }, ...args)
+    console.log(JSON.stringify(info))
     return
   }
   if (action === 'disk-info' || action === 'locked-resize-disk') {

@@ -1,5 +1,6 @@
 import { readFile, rm, stat } from 'node:fs/promises'
 import { join } from 'node:path'
+import { memoryInfo } from './memory.mjs'
 import { save } from './account-store.mjs'
 
 const GiB = 1024 ** 3
@@ -38,7 +39,7 @@ export async function manageDisk({ ctl, instance, data, start, ensureFirewall },
   if (!backing.isFile() || backing.size <= 0) throw Error('无法读取已有虚拟机的系统磁盘。')
   const capacityGiB = Math.max(info.disk, backing.size) / GiB
   if (!Number.isFinite(capacityGiB) || capacityGiB <= 0) throw Error('无法读取虚拟磁盘容量。')
-  if (target === undefined) return { capacityGiB, pendingGiB: pending?.targetGiB ?? null }
+  if (target === undefined) return { capacityGiB, pendingGiB: pending?.targetGiB ?? null, ...memoryInfo(info) }
 
   const size = Number(target)
   if (!/^[1-9][0-9]*$/.test(target) || !Number.isSafeInteger(size * GiB)) throw Error('请输入有效的整数容量（GiB）。')

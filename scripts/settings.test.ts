@@ -415,13 +415,18 @@ test("Settings saves Windows as no distro", async () => {
   expect(JSON.parse(disk.raw!)).toEqual({ font: "Geist" });
 });
 
-test("disk resize opens a separate centered dialog without starting a resize", () => {
+test("memory and disk settings open confirmation dialogs before changing the VM", () => {
   record = true;
   openedOverlays.length = 0;
   try {
     const view = new Settings();
-    view.disk = { capacityGiB: 20, pendingGiB: null };
+    view.resources = { capacityGiB: 20, pendingGiB: null, memoryGiB: 2, maxMemoryGiB: 16, vmStatus: "Running" };
     const settings = view.virtualMachine({});
+    const memory = control(settings, "st-vm-memory");
+    expect(memory?.items).toContain("调整");
+    memory!.click!(null, {});
+    expect(openedOverlays.pop()).toEqual({ mod: "frame-settings", kind: "dialog", modal: true,
+      width: 390, props: { dialog: "resize-memory" } });
     const button = control(settings, "st-vm-grow");
     expect(button?.items).toContain("扩容");
     expect(control(settings, "st-vm-confirm")).toBeUndefined();
@@ -429,4 +434,30 @@ test("disk resize opens a separate centered dialog without starting a resize", (
     expect(openedOverlays).toEqual([{ mod: "frame-settings", kind: "dialog", modal: true,
       width: 390, props: { dialog: "resize-disk" } }]);
   } finally { record = false; }
+});
+
+test("memory confirmation validates the size and sends the displayed VM state", async () => {
+  const view = new Settings();
+  view.resizeAction = "resize-memory";
+  view.resources = { memoryGiB: 2, maxMemoryGiB: 8, vmStatus: "Running" };
+  let value = "9", closes = 0;
+  const calls: string[][] = [];
+  view.sizeInput = { value: () => value };
+  view.close = () => { closes++; };
+  view.vmCommand = async (...args: string[]) => { calls.push(args); return { memoryGiB: 4 }; };
+  let job: Promise<void> | undefined;
+  const context = { notify() {}, spawn(task: (cx: unknown) => Promise<void>) { job = task(context); } };
+  view.applySize(context);
+  expect(view.resourceError).toContain("1 至 8 GiB");
+  expect(calls).toEqual([]);
+  value = "2";
+  view.applySize(context);
+  expect(closes).toBe(1);
+  expect(calls).toEqual([]);
+  value = "4";
+  view.applySize(context);
+  view.applySize(context);
+  await job;
+  expect(calls).toEqual([["resize-memory", "4", "Running"]]);
+  expect(closes).toBe(2);
 });

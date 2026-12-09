@@ -94,6 +94,7 @@ export function imageUpdate({ vmHome, instance, state, stateFile, owner, ctl, st
       await link(join(original, 'disk'), join(share, 'disk.raw'))
       const config = template(image, image.disk, [{ location: share, mountPoint: oldDiskMount, writable: false }], name)
       config.user.uid = old.config.user.uid
+      config.memory = old.config.memory ?? config.memory
       config.disk = old.config.disk
       const source = join(txn, 'new.yaml')
       await save(source, config)

@@ -25,7 +25,7 @@ guest=$arch
 [[ "$arch" != arm64 ]] || guest=aarch64
 /usr/bin/tar -xzf "$archive" -C "$out/lima" ./bin/limactl ./share/lima/templates \
   "./share/lima/lima-guestagent.Linux-$guest.gz" ./share/doc/lima/LICENSE
-/usr/bin/install -m 600 "$src/vm.mjs" "$src/callback-forwards.mjs" "$src/agent-usage.mjs" "$src/identity.mjs" "$src/disk.mjs" "$src/image-cache.mjs" "$src/image-update.mjs" "$src/account-store.mjs" "$src/live-share.mjs" "$src/project-sftp.sb" "$src/managed-network.mjs" "$src/kernels.json" "$out/"
+/usr/bin/install -m 600 "$src/vm.mjs" "$src/callback-forwards.mjs" "$src/agent-usage.mjs" "$src/identity.mjs" "$src/disk.mjs" "$src/memory.mjs" "$src/image-cache.mjs" "$src/image-update.mjs" "$src/account-store.mjs" "$src/live-share.mjs" "$src/project-sftp.sb" "$src/managed-network.mjs" "$src/kernels.json" "$out/"
 /usr/bin/install -m 600 "${DUODIAN_UBUNTU_IMAGES:-$src/images.json}" "$out/images.json"
 
 
