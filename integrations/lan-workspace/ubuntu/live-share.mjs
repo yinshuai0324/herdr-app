@@ -42,11 +42,12 @@ printf %s "$dir/usr/bin/sshfs"`
 }
 
 export async function ensureProject(mount, cwd, guest, env) {
-  const tag = fsName(mount)
+  const tag = mount.tag ?? fsName(mount)
   const check = () => guest(['sh', '-ec', probeScript, 'sh', mount.mountPoint, cwd, tag])
   if (await check() === 'ready') return
   const client = await guestClient(guest)
-  await guest(['sh', '-ec', `set -eu
+  // Home mappings have already been prepared as the unprivileged guest user.
+  if (!mount.tag) await guest(['sh', '-ec', `set -eu
 sudo -n mkdir -p -- "$1"
 test ! -L "$1"
 if test -n "$(sudo -n ls -A -- "$1")"; then echo '虚拟机中的挂载点非空。' >&2; exit 1; fi

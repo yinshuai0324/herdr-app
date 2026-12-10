@@ -2,7 +2,7 @@
 
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, InputState, Input, Popup } from "gpui-base";
-import { hc, run, exec, panes, spaces, theme, themes, fonts, updates, settings, layout, layoutOptions, unavailableLayoutOptions, layouts, shared, setShared, appHome, readTextFile, writeTextFile, playSound, props, closeOverlay, openOverlay, notify, window, machineSshPasswordsAvailable, setMachineSshPassword } from "herdr";
+import { hc, run, exec, panes, spaces, theme, themes, fonts, updates, settings, layout, layoutOptions, unavailableLayoutOptions, layouts, shared, setShared, appHome, pickFolder, readTextFile, writeTextFile, playSound, props, closeOverlay, openOverlay, notify, window, machineSshPasswordsAvailable, setMachineSshPassword } from "herdr";
 
 const I = (name) => `frame/settings/${name}.svg`;
 const SSH_PASSWORDS = "ssh-machine.passwords";
@@ -31,6 +31,13 @@ const DEFAULT_UI_FONT = "Geist";
 export default class Settings extends View {
   init(_props, cx) {
     const dialog = props()?.dialog;
+    if (dialog === "directory-mappings") {
+      this.mappingRows = [];
+      this.handle = cx.focus_handle();
+      this.handle.focus();
+      this.manageMappings(cx, "list-mappings");
+      return;
+    }
     if (dialog === "resize-disk" || dialog === "resize-memory") {
       this.resizeAction = dialog;
       this.handle = cx.focus_handle();
@@ -1253,6 +1260,56 @@ export default class Settings extends View {
     });
   }
 
+  manageMappings(cx, action, location) {
+    if (this.mappingBusy) return;
+    this.mappingBusy = true;
+    this.mappingError = "";
+    cx.notify();
+    cx.spawn(async cx => {
+      try {
+        if (action === "add-mapping" && !location) {
+          location = await pickFolder({ prompt: "选择要映射的 Mac 文件夹" });
+          if (!location) return;
+        }
+        this.mappingRows = await this.vmCommand(action, ...(location ? [location] : []));
+        this.mappingsLoaded = true;
+      } catch (e) {
+        this.mappingError = e.message;
+      } finally {
+        this.mappingBusy = false;
+        cx.notify();
+      }
+    });
+  }
+
+  directoryMappingsDialog(t) {
+    const panel = v_flex().id("st-mappings-dialog").track_focus(this.handle)
+      .w_full().p(20).gap(12).rounded(10).overflow_hidden().bg(t.popover).text_color(t.foreground)
+      .child(div().font_semibold().text_size(16).child("目录映射"));
+    if (this.mappingRows.length) {
+      const list = v_flex().id("st-mapping-list").max_h(260).overflow_y_scrollbar();
+      for (const [i, m] of this.mappingRows.entries()) {
+        list.child(h_flex().items_center().gap(8).py(8).border_b(1).border_color(t.border)
+          .child(v_flex().flex_1().min_w(0).gap(4)
+            .child(div().truncate().text_size(13).child("Mac　" + m.location).tooltip(m.location))
+            .child(div().truncate().text_size(12.5).text_color(t.muted)
+              .child("Ubuntu　" + m.guestPath + (m.mounted ? "" : "（未挂载）")).tooltip(m.guestPath)))
+          .when(!this.mappingBusy && !m.mounted, el => el.child(this.button(t, "st-map-retry-" + i, "重试", (_e, cx) => this.manageMappings(cx, "add-mapping", m.location))))
+          .when(!this.mappingBusy, el => el.child(this.button(t, "st-map-remove-" + i, "移除", (_e, cx) => this.manageMappings(cx, "remove-mapping", m.location)))));
+      }
+      panel.child(list);
+    } else if (this.mappingsLoaded && !this.mappingBusy) {
+      panel.child(this.caption(t, "尚未添加目录映射。"));
+    }
+    if (this.mappingBusy) panel.child(this.caption(t, "正在处理目录映射…"));
+    if (this.mappingError) panel.child(this.caption(t, this.mappingError).text_color(t.blocked));
+    return panel.child(h_flex().gap(8).justify_end()
+      .child(this.button(t, "st-map-close", "关闭", () => this.close()))
+      .when(!this.mappingBusy, el => el.child(this.mappingsLoaded
+        ? this.button(t, "st-map-add", "添加目录", (_e, cx) => this.manageMappings(cx, "add-mapping"))
+        : this.button(t, "st-map-refresh", "重试", (_e, cx) => this.manageMappings(cx, "list-mappings")))));
+  }
+
   capacityDialog(t) {
     const info = this.resources;
     const memory = this.resizeAction === "resize-memory";
@@ -1291,7 +1348,7 @@ export default class Settings extends View {
   virtualMachine(t) {
     const info = this.resources;
     const openForm = dialog => openOverlay({ mod: "frame-settings", kind: "dialog",
-      modal: true, width: 390, props: { dialog } });
+      modal: true, width: dialog === "directory-mappings" ? 540 : 390, props: { dialog } });
     const imageBusy = ["running", "configuring"].includes(this.imageJob?.status) || (this.imageJob?.status === "available" && !this.imageLater);
     const busy = this.resourceBusy || imageBusy;
     const reading = this.resourceBusy ? "正在读取容量…" : null;
@@ -1303,6 +1360,11 @@ export default class Settings extends View {
     const resources = this.group(t, "虚拟机资源", [
       this.row(t, "虚拟机内存", info ? `当前分配 ${info.memoryGiB} GiB` : reading, memoryAction),
       this.row(t, "虚拟磁盘", info ? `当前容量 ${info.capacityGiB} GiB` : reading, diskAction),
+      this.row(t, "目录映射", "在虚拟环境中读写选定的 Mac 文件夹。",
+        this.button(t, "st-vm-mappings", "管理", (_e, cx) => {
+          cx.stop_propagation();
+          openForm("directory-mappings");
+        })).id("st-vm-mappings-row").cursor_pointer().on_click(() => openForm("directory-mappings")),
     ]);
     if (this.resourceError) resources.child(this.caption(t, this.resourceError).text_color(t.blocked));
     const proxy = window()?.proxyStatus;
@@ -1335,6 +1397,7 @@ export default class Settings extends View {
 
   render(cx) {
     const t = theme();
+    if (this.mappingRows) return this.directoryMappingsDialog(t);
     if (this.sizeInput) return this.capacityDialog(t);
     const u = updates();
     const waiting = Boolean(u.app.ready || (u.app.available && !(u.mode === "auto" && u.app.downloading)) || (u.core.ready && !u.core.managed));

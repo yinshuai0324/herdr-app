@@ -437,6 +437,9 @@ test("memory and disk settings open confirmation dialogs before changing the VM"
     expect(Array.from(renderedItems(connections))).toContain("SSH 连接");
     expect(control(connections, "st-vm-reconnect-proxy")).toBeDefined();
     expect(control(image, "st-image-update")).toBeDefined();
+    control(resources, "st-vm-mappings-row")!.click!(null, {});
+    expect(openedOverlays.pop()).toEqual({ mod: "frame-settings", kind: "dialog", modal: true,
+      width: 540, props: { dialog: "directory-mappings" } });
     const memory = control(resources, "st-vm-memory");
     expect(memory?.items).toContain("调整");
     memory!.click!(null, {});

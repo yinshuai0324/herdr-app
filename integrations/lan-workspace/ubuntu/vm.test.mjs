@@ -2,6 +2,7 @@ import { loginName } from './identity.mjs'
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import test from 'node:test'
+import { directoryMapping, checkOverlap } from './directory-mappings.mjs'
 import { boundedSetup, imageFor, mountsFor, projectFor, proxyStatus, splitDirectory, template, waitForFirewallInstall } from './vm.mjs'
 
 test('status reports verified egress only while the Ubuntu firewall lease is live', () => {
@@ -136,4 +137,21 @@ test('quota badges show remaining 5-hour and 7-day limits and omit unreported wi
   assert.equal(usageBadge('Claude', '虚拟环境', null, now), null)
   assert.equal(usageBadge('Codex', '本机', snapshot, now + 20), null)
   assert.equal(usageBadge('Claude', '虚拟环境', { observed: now, windows: { week: {} } }, now), null)
+})
+
+test('directory mappings use the guest login home, keep external volumes distinct, and translate split paths', () => {
+  const mapping = path => directoryMapping(path, 'guest', '/Users/mac')
+  const a = mapping('/Users/mac/a/b')
+  const volume = mapping('/Volumes/disk/b')
+  assert.equal(a.mountPoint, '/home/guest/a/b')
+  assert.equal(volume.guestPath, '~/Mac/Volumes/disk/b')
+  assert.doesNotThrow(() => checkOverlap([a], a))
+  assert.doesNotThrow(() => checkOverlap([a], volume))
+  for (const path of ['/Users/mac/a', '/Users/mac/a/b/c']) {
+    assert.throws(() => checkOverlap([a], mapping(path)), /重叠/)
+  }
+  assert.throws(() => checkOverlap([volume], mapping('/Users/mac/Mac/Volumes/disk/b')), /重叠/)
+  for (const path of ['/', '/Users', '/Users/mac', '../a']) assert.throws(() => mapping(path))
+  assert.equal(splitDirectory([], 'guest', a.mountPoint + '/src', 'host', [a]).cwd, '/Users/mac/a/b/src')
+  assert.equal(splitDirectory([], 'host', a.location + '/src', 'guest', [a]).cwd, '/home/guest/a/b/src')
 })

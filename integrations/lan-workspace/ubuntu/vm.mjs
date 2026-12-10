@@ -11,6 +11,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { configureAccount, readAccount } from './managed-network.mjs'
 import { accountStore, baseFor, save, vmHomeFor } from './account-store.mjs'
 import { ensureProject } from './live-share.mjs'
+import { checkOverlap, directoryMapping, mappingTarget, mountDirectory } from './directory-mappings.mjs'
 import { startCallbackForwards } from './callback-forwards.mjs'
 import { resizeMemory, withMemoryRestart } from './memory.mjs'
 import { manageDisk } from './disk.mjs'
@@ -66,10 +67,10 @@ export function projectFor(folder, roots) {
 
 // The guest and the Mac have different absolute paths. Match whole components
 // and prefer the innermost share when both a project and its parent were added.
-export function splitDirectory(roots, source, cwd, target) {
+export function splitDirectory(roots, source, cwd, target, mappings = []) {
   const from = source === 'host' ? 'location' : 'mountPoint'
   const to = target === 'host' ? 'location' : 'mountPoint'
-  const match = roots.map(projectMount).filter(m => cwd === m[from] || cwd.startsWith(m[from] + '/'))
+  const match = [...roots.map(projectMount), ...mappings].filter(m => cwd === m[from] || cwd.startsWith(m[from] + '/'))
     .sort((a, b) => b[from].length - a[from].length)[0]
   return { cwd: source === target ? cwd : match ? join(match[to], relative(match[from], cwd)) : '',
     mount: match }
@@ -318,7 +319,7 @@ async function main() {
     await ctl('start', '--tty=false', '--timeout=5m', instance)
     startCallbackForwards(dirname(config))
   }
-  const lockTimeout = { 'begin-image': '2', 'disconnect-proxy': '20', 'account-proxy': '20', 'claude-token': '20', 'resize-disk': '20', 'resize-memory': '20' }
+  const lockTimeout = { 'begin-image': '2', 'add-mapping': '20', 'remove-mapping': '20', 'disconnect-proxy': '20', 'account-proxy': '20', 'claude-token': '20', 'resize-disk': '20', 'resize-memory': '20' }
   const lockArgs = (operation, ...params) => [
     '-k', '-t', lockTimeout[operation] ?? '540', join(cache, 'vm.lock'), process.execPath, fileURLToPath(import.meta.url),
     profile, 'locked-' + operation, ...params,
@@ -329,7 +330,7 @@ async function main() {
     process.exitCode = await boundedSetup('/usr/bin/lockf', lockArgs(action), env)
     return
   }
-  if (['download', 'select-account', 'logout', 'boot', 'mount', 'ensure', 'resize-disk', 'resize-memory', 'begin-image'].includes(action)) {
+  if (['download', 'select-account', 'logout', 'boot', 'mount', 'ensure', 'resize-disk', 'resize-memory', 'begin-image', 'add-mapping', 'remove-mapping'].includes(action)) {
     const p = locked(action, ...args)
     if (p.error) throw p.error
     process.exitCode = p.status ?? 1
@@ -401,11 +402,27 @@ exec /usr/bin/python3 "$file" read`
   const identity = guestIdentity({ ctl, instance, config, state, saveState: value => save(stateFile, value) })
   const roots = state.mountRoots ?? mountsFor(state.projects).map(mount => mount.location)
   const guest = (params, input) => command(lima, ['shell', '--workdir=/', instance, ...params], env, input)
+  const mappings = () => (state.directoryMappings ?? []).map(folder => directoryMapping(folder, state.guestUsername))
+  async function restoreMappings() {
+    // An unplugged Mac volume must not block other shares or the login screen.
+    for (const mount of mappings()) {
+      try { await mountDirectory(mount, guest, env) }
+      catch (e) { console.error(mount.guestPath + '：' + e.message) }
+    }
+  }
+  async function listMappings() {
+    return Promise.all(mappings().map(async mount => {
+      const { location, guestPath } = mount
+      const mounted = await mappingTarget(mount, guest, 'status').then(s => s === 'mounted', () => false)
+      return { location, guestPath, mounted }
+    }))
+  }
   async function restoreProjects() {
     for (const folder of state.projects) {
       const { mount, cwd } = projectFor(folder, roots)
       await ensureProject(mount, cwd, guest, env)
     }
+    await restoreMappings()
   }
   const update = imageUpdate({ vmHome, instance, state, stateFile, owner, ctl, start, template, identity, ensureFirewall, phase, restoreProjects })
   const imageCache = async opts => prepareImage({
@@ -465,7 +482,7 @@ exec /usr/bin/python3 "$file" read`
     } catch (e) { await save(jobFile, { status: 'error', message: e.message }) }
     return
   }
-  if (['locked-boot', 'locked-account-proxy', 'locked-claude-token', 'locked-mount', 'locked-ensure', 'locked-resize-disk', 'locked-resize-memory'].includes(action)) await update.recover()
+  if (['locked-boot', 'locked-account-proxy', 'locked-claude-token', 'locked-mount', 'locked-ensure', 'locked-resize-disk', 'locked-resize-memory', 'locked-add-mapping', 'locked-remove-mapping'].includes(action)) await update.recover()
   if (action === 'locked-download' || action === 'locked-boot') {
     if (action === 'locked-download') {
       await access(lima, 1)
@@ -475,6 +492,7 @@ exec /usr/bin/python3 "$file" read`
     if (bootName && await exists(config)) {
       if (!await exists(join(dirname(config), 'disk'))) throw new Error('找不到已有 Ubuntu 的磁盘，请恢复虚拟机文件后重试。')
       await identity.verify(owner, bootName)
+      await restoreMappings()
       return
     }
     await phase('正在校验 Ubuntu 镜像…')
@@ -543,6 +561,36 @@ exec /usr/bin/python3 "$file" read`
     return
   }
   if (!state.ready) throw new Error('请先完成 Ubuntu 代理设置。')
+  if (['list-mappings', 'locked-add-mapping', 'locked-remove-mapping'].includes(action)) {
+    if ((state.profileId ?? state.guestUsername) !== owner) throw Error('虚拟环境用户不匹配。')
+    if (action !== 'list-mappings') {
+      const [source] = args
+      if (!source || !isAbsolute(source)) throw Error('请选择一个 Mac 文件夹。')
+      const adding = action === 'locked-add-mapping'
+      const known = state.directoryMappings ?? []
+      const folder = adding && !known.includes(source)
+        ? await realpath(source).catch(() => { throw Error('Mac 文件夹不可用：' + source) })
+        : source
+      const mount = directoryMapping(folder, state.guestUsername)
+      if (adding) {
+        checkOverlap(mappings(), mount)
+        await mountDirectory(mount, guest, env)
+        if (!known.includes(folder)) {
+          try { await save(stateFile, { ...state, directoryMappings: [...known, folder] }) }
+          catch (e) { await mappingTarget(mount, guest, 'remove'); throw e }
+          state.directoryMappings = [...known, folder]
+        }
+      } else if (known.includes(folder)) {
+        const info = JSON.parse(await ctl('list', '--json', instance))
+        if (info.status !== 'Stopped') await mappingTarget(mount, guest, 'remove')
+        const remaining = known.filter(f => f !== folder)
+        await save(stateFile, { ...state, directoryMappings: remaining })
+        state.directoryMappings = remaining
+      }
+    }
+    console.log(JSON.stringify(await listMappings()))
+    return
+  }
   if (action === 'paste-image') {
     if ((state.profileId ?? state.guestUsername) !== owner) throw new Error('虚拟环境用户不匹配。')
     const [path] = args
@@ -587,6 +635,7 @@ trap - EXIT`
     if (action === 'locked-resize-disk' && args.length !== 1) throw new Error('请指定目标磁盘容量。')
     const disk = await manageDisk({ ctl, instance, data, start, ensureFirewall },
       action === 'locked-resize-disk' ? args[0] : undefined)
+    if (action === 'locked-resize-disk') await restoreMappings()
     if (action === 'disk-info' && await exists(sshConfig)) {
       disk.sshCommand = `ssh -F ~/${relative(homedir(), sshConfig)} ${sshHost}`
     }
@@ -595,10 +644,18 @@ trap - EXIT`
   }
   if (action === 'locked-ensure' || action === 'locked-mount') {
     if ((state.profileId ?? state.guestUsername) !== owner) throw new Error('虚拟环境用户不匹配。')
+    const stopped = mappings().length && JSON.parse(await ctl('list', '--json', instance)).status === 'Stopped'
     if (state.pendingGuestUsername) await identity.verify(owner, state.pendingGuestUsername)
     else await start()
     await ensureFirewall()
+    if (stopped) await restoreMappings()
     if (action === 'locked-ensure' && !args[0]) return
+    if (action === 'locked-ensure' && args[1] === 'mapping') {
+      const mount = mappings().find(m => m.location === args[0])
+      if (!mount) throw Error('此目录映射已移除。')
+      await mountDirectory(mount, guest, env)
+      return
+    }
     if (!args[0] || !isAbsolute(args[0])) throw new Error('请选择一个项目文件夹。')
     const folder = await realpath(args[0])
     if (folder === '/' || !(await stat(folder)).isDirectory()) throw new Error('请选择一个项目文件夹。')
@@ -618,6 +675,7 @@ trap - EXIT`
     if (folder && !state.projects.includes(folder)) throw new Error('此项目尚未挂载。')
     let cwd = folder ? projectFor(folder, roots).cwd : ''
     let ensureFolder = folder || ''
+    let mapped = false
     let argv = params
     if (action === 'split-shell') {
       const [source, origin, target, ...commandArgs] = params
@@ -630,7 +688,8 @@ trap - EXIT`
         if (live) cwd = live
         else console.error('未取得原终端的当前目录，按工作区起始位置打开。')
       }
-      const dest = splitDirectory(roots, source, cwd, target)
+      const dest = splitDirectory(roots, source, cwd, target, mappings())
+      mapped = Boolean(dest.mount?.tag)
       cwd = dest.cwd
       ensureFolder = dest.mount?.location ?? ''
       if (target === 'host') {
@@ -644,7 +703,7 @@ trap - EXIT`
         return
       }
     }
-    while (locked('ensure', ensureFolder).status !== 0) {
+    while (locked('ensure', ensureFolder, mapped ? 'mapping' : 'project').status !== 0) {
       if (action !== 'reopen-shell' || !process.stdin.isTTY) throw new Error('Ubuntu 启动失败。')
       console.error('虚拟环境尚未就绪。按回车重试，按 Ctrl+D 关闭此分屏。')
       const line = Buffer.alloc(256)
