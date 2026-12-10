@@ -445,6 +445,25 @@ test("memory and disk settings open confirmation dialogs before changing the VM"
   } finally { record = false; }
 });
 
+test("VM settings copy the displayed SSH command only when available", () => {
+  record = true;
+  try {
+    const view = new Settings();
+    view.resources = { capacityGiB: 20, memoryGiB: 2 };
+    expect(control(view.virtualMachine({}), "st-vm-ssh-copy")).toBeUndefined();
+    const command = "ssh -F ~/.duodian-vm/0123456789abcdef/ubuntu/ssh.config lima-ubuntu";
+    view.resources.sshCommand = command;
+    const panel = view.virtualMachine({});
+    expect(Array.from(renderedItems(panel))).toContain(command);
+    let copied = "";
+    control(panel, "st-vm-ssh-copy")!.click!(null, {
+      write_to_clipboard(text: string) { copied = text; }, notify() {},
+    });
+    expect(copied).toBe(command);
+    expect(control(view.virtualMachine({}), "st-vm-ssh-copy")?.items).toContain("已复制");
+  } finally { record = false; }
+});
+
 test("memory confirmation validates the size and sends the displayed VM state", async () => {
   const view = new Settings();
   view.resizeAction = "resize-memory";

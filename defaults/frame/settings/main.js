@@ -890,11 +890,7 @@ export default class Settings extends View {
         .child(div().text_size(12.5).text_color(t.blocked).child(passwordSaved ? "需要登录。如果自动登录后仍显示此状态，可以更新密码或手动登录。" : "需要登录。请运行"))
         .child(h_flex().gap(8).items_center()
           .child(div().flex_1().min_w(0).text_size(12.5).text_color(t.foreground).child(command))
-          .child(this.button(t, `st-m-login-copy-${m.name}`, this.copiedLogin === command ? "已复制" : "复制", (_e, cx) => {
-            cx.write_to_clipboard(command);
-            this.copiedLogin = command;
-            cx.notify();
-          }))));
+          .child(this.copyCommandButton(t, `st-m-login-copy-${m.name}`, command))));
     }
     if (busy === "update") row.child(div().text_size(12.5).text_color(t.dim).child("正在复制本机的 herdr-core，远端终端保持运行。"));
     if (edit && !busy) {
@@ -1132,6 +1128,14 @@ export default class Settings extends View {
   }
 
 
+  copyCommandButton(t, id, command) {
+    return this.button(t, id, this.copiedCommand === command ? "已复制" : "复制", (_e, cx) => {
+      cx.write_to_clipboard(command);
+      this.copiedCommand = command;
+      cx.notify();
+    });
+  }
+
   async vmCommand(action, ...args) {
     const home = appHome();
     const runtime = JSON.parse(await readTextFile(home + "/mods/lan-workspace/runtime.json"));
@@ -1308,6 +1312,9 @@ export default class Settings extends View {
       : this.button(t, "st-vm-reconnect-proxy", "重连代理", () => run("app.reconnect_proxy"));
     return panel.child(div().h(18)).child(this.heading(t, "网络代理"))
       .child(this.row(t, "虚拟机代理", proxy?.error ?? proxy?.label, reconnect))
+      .child(div().h(18)).child(this.heading(t, "SSH 连接"))
+      .child(this.row(t, "在 Mac 终端运行", info?.sshCommand ?? (info ? "启动虚拟机后可查看连接命令。" : null),
+        info?.sshCommand ? this.copyCommandButton(t, "st-vm-ssh-copy", info.sshCommand) : div()))
       .child(div().h(18)).child(this.imageSettings(t));
   }
 

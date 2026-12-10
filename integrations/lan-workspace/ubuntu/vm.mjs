@@ -231,15 +231,17 @@ async function main() {
   const cache = join(base, 'ubuntu')
   await mkdir(cache, { recursive: true, mode: 0o700 })
   const vmHome = vmHomeFor(profile)
+  const sshConfig = join(vmHome, instance, 'ssh.config')
+  const sshHost = 'lima-' + instance
   const lima = join(here, 'lima/bin/limactl')
   const env = { ...process.env, LIMA_HOME: vmHome }
   // Use independent management connections so a transport stranded by a rule
   // change cannot block verification or disrupt the user's terminal sessions.
   const guestControl = (args, input, signal, stdinFd) => {
     const remote = args.map(arg => "'" + arg.replaceAll("'", "'\\''") + "'").join(' ')
-    return command('/usr/bin/ssh', ['-T', '-F', join(vmHome, instance, 'ssh.config'),
+    return command('/usr/bin/ssh', ['-T', '-F', sshConfig,
       '-o', 'ControlPath=none', '-o', 'ControlMaster=no', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5',
-      '-o', 'ServerAliveInterval=3', '-o', 'ServerAliveCountMax=3', 'lima-' + instance, remote], env, input, signal, stdinFd)
+      '-o', 'ServerAliveInterval=3', '-o', 'ServerAliveCountMax=3', sshHost, remote], env, input, signal, stdinFd)
   }
   const guestNetwork = async (operation, args = [], input, signal) => {
     const script = await readFile(join(here, 'mihomo-guest.py'), 'utf8')
@@ -585,6 +587,9 @@ trap - EXIT`
     if (action === 'locked-resize-disk' && args.length !== 1) throw new Error('请指定目标磁盘容量。')
     const disk = await manageDisk({ ctl, instance, data, start, ensureFirewall },
       action === 'locked-resize-disk' ? args[0] : undefined)
+    if (action === 'disk-info' && await exists(sshConfig)) {
+      disk.sshCommand = `ssh -F ~/${relative(homedir(), sshConfig)} ${sshHost}`
+    }
     console.log(JSON.stringify(disk))
     return
   }
