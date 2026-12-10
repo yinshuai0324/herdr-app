@@ -1173,7 +1173,6 @@ export default class Settings extends View {
     const job = this.imageJob ?? {};
     const busy = this.imageRequest || job.status === "running" || this.resourceBusy === "apply";
     const confirm = job.status === "available" && !this.imageLater;
-    const panel = v_flex().w_full().child(this.heading(t, "系统镜像"));
     const description = {
       running: job.message || "正在准备更新…",
       available: "新镜像已下载并通过校验。",
@@ -1188,15 +1187,15 @@ export default class Settings extends View {
           this.imageLater = false;
           this.refreshImage(cx, "download");
         });
-    panel.child(this.row(t, "Ubuntu 镜像", description, button));
+    const rows = [this.row(t, "Ubuntu 镜像", description, button)];
     if (confirm) {
-      panel.child(v_flex().w_full().pt(10).gap(10)
+      rows.push(v_flex().w_full().px(16).py(12).gap(8)
         .child(div().text_size(12.5).text_color(t.muted).child("重建会停止当前账号的虚拟机和终端任务。用户主目录和项目挂载会迁入新系统，另行安装的系统软件需要重新安装。请先保存工作。"))
-        .child(h_flex().gap(8)
+        .child(h_flex().flex_wrap().justify_end().gap(8)
           .child(this.button(t, "st-image-later", "稍后", (_e, cx) => { this.imageLater = true; cx.notify(); }))
           .child(this.button(t, "st-image-apply", "重建并迁移", (_e, cx) => this.refreshImage(cx, "apply")))));
     }
-    return panel;
+    return this.group(t, "系统镜像", rows);
   }
 
   readResources(cx) {
@@ -1291,7 +1290,6 @@ export default class Settings extends View {
 
   virtualMachine(t) {
     const info = this.resources;
-    const panel = v_flex().w_full().child(this.heading(t, "内存"));
     const openForm = dialog => openOverlay({ mod: "frame-settings", kind: "dialog",
       modal: true, width: 390, props: { dialog } });
     const imageBusy = ["running", "configuring"].includes(this.imageJob?.status) || (this.imageJob?.status === "available" && !this.imageLater);
@@ -1299,23 +1297,26 @@ export default class Settings extends View {
     const reading = this.resourceBusy ? "正在读取容量…" : null;
     const memoryAction = !busy && !info?.pendingGiB && ["Running", "Stopped"].includes(info?.vmStatus)
       ? this.button(t, "st-vm-memory", "调整", () => openForm("resize-memory")) : div();
-    panel.child(this.row(t, "虚拟机内存", info ? `当前分配 ${info.memoryGiB} GiB` : reading, memoryAction));
-    panel.child(div().h(18)).child(this.heading(t, "存储空间"));
     const diskAction = busy ? div() : info
       ? this.button(t, "st-vm-grow", info.pendingGiB ? "继续扩容" : "扩容", () => openForm("resize-disk"))
       : this.button(t, "st-vm-refresh", "重试", (_e, cx) => this.readResources(cx));
-    panel.child(this.row(t, "虚拟磁盘", info ? `当前容量 ${info.capacityGiB} GiB` : reading, diskAction));
-    if (this.resourceError) panel.child(div().pt(10).text_size(12.5).text_color(t.blocked).child(this.resourceError));
+    const resources = this.group(t, "虚拟机资源", [
+      this.row(t, "虚拟机内存", info ? `当前分配 ${info.memoryGiB} GiB` : reading, memoryAction),
+      this.row(t, "虚拟磁盘", info ? `当前容量 ${info.capacityGiB} GiB` : reading, diskAction),
+    ]);
+    if (this.resourceError) resources.child(this.caption(t, this.resourceError).text_color(t.blocked));
     const proxy = window()?.proxyStatus;
     const reconnect = proxy?.reconnecting
       ? div().text_size(13).text_color(t.dim).child("重连中…")
       : this.button(t, "st-vm-reconnect-proxy", "重连代理", () => run("app.reconnect_proxy"));
-    return panel.child(div().h(18)).child(this.heading(t, "网络代理"))
-      .child(this.row(t, "虚拟机代理", proxy?.error ?? proxy?.label, reconnect))
-      .child(div().h(18)).child(this.heading(t, "SSH 连接"))
-      .child(this.row(t, "在 Mac 终端运行", info?.sshCommand ?? (info ? "启动虚拟机后可查看连接命令。" : null),
-        info?.sshCommand ? this.copyCommandButton(t, "st-vm-ssh-copy", info.sshCommand) : div()))
-      .child(div().h(18)).child(this.imageSettings(t));
+    return v_flex().w_full().gap(26)
+      .child(resources)
+      .child(this.group(t, "网络与连接", [
+        this.row(t, "网络代理", proxy?.error ?? proxy?.label, reconnect),
+        this.row(t, "SSH 连接", info?.sshCommand ?? (info ? "启动虚拟机后可查看连接命令。" : null),
+          info?.sshCommand ? this.copyCommandButton(t, "st-vm-ssh-copy", info.sshCommand).tooltip("复制命令，在 Mac 终端运行") : div()),
+      ]))
+      .child(this.imageSettings(t));
   }
 
   about(t, version) {

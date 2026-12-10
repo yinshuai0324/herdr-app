@@ -431,12 +431,18 @@ test("memory and disk settings open confirmation dialogs before changing the VM"
     const view = new Settings();
     view.resources = { capacityGiB: 20, pendingGiB: null, memoryGiB: 2, maxMemoryGiB: 16, vmStatus: "Running" };
     const settings = view.virtualMachine({});
-    const memory = control(settings, "st-vm-memory");
+    const [resources, connections, image] = settings.items;
+    expect(settings.items).toHaveLength(3);
+    expect(Array.from(renderedItems(resources))).toContain("虚拟机资源");
+    expect(Array.from(renderedItems(connections))).toContain("SSH 连接");
+    expect(control(connections, "st-vm-reconnect-proxy")).toBeDefined();
+    expect(control(image, "st-image-update")).toBeDefined();
+    const memory = control(resources, "st-vm-memory");
     expect(memory?.items).toContain("调整");
     memory!.click!(null, {});
     expect(openedOverlays.pop()).toEqual({ mod: "frame-settings", kind: "dialog", modal: true,
       width: 390, props: { dialog: "resize-memory" } });
-    const button = control(settings, "st-vm-grow");
+    const button = control(resources, "st-vm-grow");
     expect(button?.items).toContain("扩容");
     expect(control(settings, "st-vm-confirm")).toBeUndefined();
     button!.click!(null, {});
