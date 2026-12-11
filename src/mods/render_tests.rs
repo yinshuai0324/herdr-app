@@ -2219,6 +2219,38 @@ fn settings_wsl_distinguishes_active_and_pending_distros(cx: &mut TestAppContext
 }
 
 #[gpui::test]
+fn workspace_sidebar_displays_claude_session_titles(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    for entry in ["mods/spaces", "mods/sheet-side"] {
+        let mut values = fixture(true, props(), updates("current", "current"));
+        values.insert("shared".into(), json!({"duodian.ubuntu":true}));
+        values.insert("layout".into(), json!({"id":"sidebar","size":{"px":268}}));
+        values.insert("checking".into(), json!(true));
+        values.insert("spaces".into(), json!([
+            {"id":"s1","name":"多点终端","ubuntu":true,"active":true,"folder":"","tabs":[{"id":"a"},{"id":"b","active":true}]},
+            {"id":"s2","name":"项目甲","ubuntu":true,"folder":"","tabs":[{"id":"c","active":true}]},
+            {"id":"s3","name":"多点终端","ubuntu":true,"folder":"","tabs":[{"id":"d"}]}
+        ]));
+        values.insert("panes".into(), json!([
+            {"tab":"a","terminal":"t1","app":"claude-code","title":"后台会话"},
+            {"tab":"b","terminal":"t2","app":"claude-code","title":"另一分屏"},
+            {"tab":"b","terminal":"t3","app":"claude-code","title":"✳ 修复 @client 登录","focused":true},
+            {"tab":"c","terminal":"t4","program":{"key":"claude"},"title":"回归验证"},
+            {"tab":"d","terminal":"t5","app":"claude-code","title":"Claude Code"},
+            {"tab":"d","terminal":"t6","title":"shell 输出"}
+        ]));
+        let tree = describe_with_values(cx, &staged, entry, values, None).unwrap();
+        for label in ["修复 @client 登录", "项目甲 · 回归验证", "多点终端"] {
+            assert!(tree.contains(label), "{entry}: missing {label}: {tree}");
+        }
+        for hidden in ["多点终端 · 修复", "后台会话", "另一分屏", "shell 输出", "✳", "· Claude Code"] {
+            assert!(!tree.contains(hidden), "{entry}: unexpected {hidden}: {tree}");
+        }
+    }
+}
+
+#[gpui::test]
 fn managed_vm_sidebar_omits_host_workspaces_in_both_widths(cx: &mut TestAppContext) {
     cx.update(herdr_shell::init);
     let staged = Staged::new();

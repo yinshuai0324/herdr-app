@@ -7,6 +7,32 @@ import { div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { spaces, machines, panes, run, openOverlay, exec, hc, shared, setShared, watchFolder, window, checking, layoutOptions } from "herdr";
 
+const cleanTitle = (s) => (s ?? "").replace(/^(?:\[ [!.] \] |[✋⏳]\uFE0F?(?=\s)|(?!(?:\p{Emoji}\uFE0F|[#*]\u20E3))[^\p{L}\p{N}\p{Ps}\p{Pi}\p{Emoji_Presentation}])+/u, "").trim();
+
+// A workspace can have several Claude sessions. Prefer its selected tab and
+// the focused Claude split; use another session only if it has a useful title.
+function claudeTitlesByTab(ps) {
+  const titles = new Map();
+  for (const p of ps) {
+    if (!p.terminal || (p.app !== "claude-code" && p.program?.key !== "claude")) continue;
+    if (titles.has(p.tab) && !p.focused) continue;
+    const title = cleanTitle(p.title);
+    if (!title || title === p.terminal || title === "多点终端" || title === p.program?.name ||
+        /^claude(?: code)?$/i.test(title) || /^[^\s@]+@[^\s@]+(?:\s|$)/u.test(title) ||
+        /^[~/]|^[A-Za-z]:\\/.test(p.title.replace(/^[^\p{L}\p{N}~/]+/u, ""))) continue;
+    titles.set(p.tab, title);
+  }
+  return titles;
+}
+
+function sidebarName(w, titles) {
+  const tabs = w.tabs ?? [];
+  const tab = tabs.find(tab => tab.active && titles.has(tab.id)) ?? tabs.find(tab => titles.has(tab.id));
+  const title = titles.get(tab?.id);
+  if (!title || title === w.name) return w.name;
+  return spaceGroup(w) === "vm:ubuntu" && w.name === "多点终端" ? title : w.name + " · " + title;
+}
+
 // Where a space is now: its first terminal's live folder, else where it was made.
 // `ps`: panes(), read once by the caller (each read copies every pane).
 export function place(s, ps) {
@@ -369,13 +395,15 @@ export class SpaceList {
 
   // Spaces in order, each worktree space moved under its main checkout's.
   ordered(sp, ms) {
-    const { locations } = spaceLocations(sp, panes());
+    const ps = panes();
+    const { locations } = spaceLocations(sp, ps);
+    const titles = claudeTitlesByTab(ps);
     const now = Date.now();
     const list = sp.map((w, i) => {
       const key = locations[i].key;
       if (!this.shown.has(w.id) && (key in this.git || now - (this.born[w.id] ??= now) > 1500))
         this.shown.add(w.id);
-      return { w, i, g: this.git[key] ?? null };
+      return { w, i, name: sidebarName(w, titles), g: this.git[key] ?? null };
     });
     const repo = r => JSON.stringify([spaceGroup(r.w), r.g.repo]);
     const mains = new Set(list.filter((r) => r.g && !r.g.linked).map((r) => repo(r)));
@@ -555,9 +583,9 @@ export class SpaceList {
       .when(g.behind > 0, (el) => el.child(div().flex_none().child(`\u2193${g.behind}`)));
   }
 
-  row({ w, i, g, tree }, t, fill, fromIndex, sp) {
+  row({ w, i, g, tree, name = w.name }, t, fill, fromIndex, sp) {
     const on = w.active;
-    const emoji = EMOJI.exec(w.name)?.[0];
+    const emoji = EMOJI.exec(name)?.[0];
     const letters = lettersOn();
     return v_flex()
       .relative()
@@ -600,21 +628,22 @@ export class SpaceList {
         cx.notify();
       })
       .on_mouse_down("right", () => this.menu(w))
+      .when(name !== w.name, el => el.tooltip(name))
       .child(
         h_flex()
           .gap(9)
           .items_center()
           .when(Boolean(tree), el => el.pl(22).child(svg("mods/workspace-chrome/branch.svg").size(13).flex_none().text_color(t.dim)))
-          .when(!tree && letters, el => el.child(letterMark(w.name, fill, 18, 10.5)))
+          .when(!tree && letters, el => el.child(letterMark(name, fill, 18, 10.5)))
           .when(!tree && !letters, el => el.child(h_flex().w(15).flex_none().items_center().justify_center()
             .child(emoji ? div().text_size(13).child(emoji) : div().size(9).rounded(3).bg(fill))))
-          .child(div().flex_initial().min_w(SIDE_MIN).truncate().text_color(on ? t.foreground : t.muted).child(emoji && !tree ? w.name.slice(emoji.length).trimStart() : w.name))
+          .child(div().flex_initial().min_w(SIDE_MIN).truncate().text_color(on ? t.foreground : t.muted).child(emoji && !tree ? name.slice(emoji.length).trimStart() : name))
           .child(g ? this.gitTail(g, tree, w.name, t) : div().flex_1()),
       );
   }
 
-  compact({ w }, t, fill) {
-    const emoji = EMOJI.exec(w.name)?.[0];
+  compact({ w, name = w.name }, t, fill) {
+    const emoji = EMOJI.exec(name)?.[0];
     return railCell(h_flex()
       .id(`space-${w.id}`)
       .relative()
@@ -627,9 +656,9 @@ export class SpaceList {
       .when(!w.active, (el) => el.hover((s) => s.bg(t.hover)))
       .on_click(() => run("space.select", { id: w.id }))
       .on_mouse_down("right", () => this.menu(w))
-      .tooltip(w.name)
+      .tooltip(name)
       // The same mark as the open list (the color dot a size up), so a folded space is still recognised.
-      .child(lettersOn() ? letterMark(w.name, fill, 18, 10.5)
+      .child(lettersOn() ? letterMark(name, fill, 18, 10.5)
         : emoji ? div().text_size(14).child(emoji)
         : div().size(12).rounded(4).bg(fill).opacity(w.active ? 1 : 0.75))
       .child(div().absolute().right(2).text_size(10).text_color(tone(t, w.status)).child(glyph(w.status))));

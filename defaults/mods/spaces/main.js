@@ -27,6 +27,32 @@ function machineState(state) {
 
 const narrow = () => (find(layout(), "sidebar")?.size?.px ?? Infinity) < 160;
 
+const cleanTitle = (s) => (s ?? "").replace(/^(?:\[ [!.] \] |[✋⏳]\uFE0F?(?=\s)|(?!(?:\p{Emoji}\uFE0F|[#*]\u20E3))[^\p{L}\p{N}\p{Ps}\p{Pi}\p{Emoji_Presentation}])+/u, "").trim();
+
+// A workspace can have several Claude sessions. Prefer its selected tab and
+// the focused Claude split; use another session only if it has a useful title.
+function claudeTitlesByTab(ps) {
+  const titles = new Map();
+  for (const p of ps) {
+    if (!p.terminal || (p.app !== "claude-code" && p.program?.key !== "claude")) continue;
+    if (titles.has(p.tab) && !p.focused) continue;
+    const title = cleanTitle(p.title);
+    if (!title || title === p.terminal || title === "多点终端" || title === p.program?.name ||
+        /^claude(?: code)?$/i.test(title) || /^[^\s@]+@[^\s@]+(?:\s|$)/u.test(title) ||
+        /^[~/]|^[A-Za-z]:\\/.test(p.title.replace(/^[^\p{L}\p{N}~/]+/u, ""))) continue;
+    titles.set(p.tab, title);
+  }
+  return titles;
+}
+
+function sidebarName(w, titles) {
+  const tabs = w.tabs ?? [];
+  const tab = tabs.find(tab => tab.active && titles.has(tab.id)) ?? tabs.find(tab => titles.has(tab.id));
+  const title = titles.get(tab?.id);
+  if (!title || title === w.name) return w.name;
+  return spaceGroup(w) === "vm:ubuntu" && w.name === "多点终端" ? title : w.name + " · " + title;
+}
+
 // Where a space is now: its first terminal's live folder, else where it was made.
 // `ps`: panes(), read once by the caller (each read copies every pane).
 function place(s, ps) {
@@ -324,7 +350,8 @@ export default class Spaces extends View {
     const sp = spaces(), ps = panes();
     const ready = (w) => this.shown.has(w.id) || where(w, ps) in this.git || Date.now() - (this.born[w.id] ??= Date.now()) > 1500;
     for (const w of sp) if (!this.shown.has(w.id) && ready(w)) this.shown.add(w.id);
-    const list = sp.map((w, i) => ({ w, i, g: this.git[where(w, ps)] ?? null }));
+    const titles = claudeTitlesByTab(ps);
+    const list = sp.map((w, i) => ({ w, i, name: sidebarName(w, titles), g: this.git[where(w, ps)] ?? null }));
     const repo = (r) => JSON.stringify([spaceGroup(r.w), r.g.repo]);
     const mains = new Set(list.filter((r) => r.g && !r.g.linked).map(repo));
     const nested = (r) => r.g?.linked && mains.has(repo(r));
@@ -496,7 +523,7 @@ export default class Spaces extends View {
       .when(g.behind > 0, (el) => el.child(div().flex_none().text_color(t.ansi1).child(`\u2193${g.behind}`)));
   }
 
-  row({ w, i, g, tree }, t) {
+  row({ w, i, g, tree, name = w.name }, t) {
     const on = w.active;
     const fromIndex = this.pressed === null ? -1 : spaces().findIndex(s => s.id === this.pressed);
     const colors = shared("space.colors") ?? {};
@@ -542,21 +569,23 @@ export default class Spaces extends View {
         cx.notify();
       })
       .on_mouse_down("right", () => this.menu(w))
+      .when(name !== w.name, el => el.tooltip(name))
       .child(
         h_flex()
           .gap(9)
           .items_center()
           .when(Boolean(tree), el => el.pl(22).child(svg("mods/workspace-chrome/branch.svg").size(13).flex_none().text_color(t.dim)))
-          .when(!tree, el => el.child(h_flex().size(18).flex_none().rounded(5).bg(fill).items_center().justify_center().text_size(10.5).font_bold().text_color("#ffffff").child(spaceAvatar(w.name))))
-          .child(div().flex_initial().min_w(SIDE_MIN).truncate().text_color(t.foreground).child(w.name))
+          .when(!tree, el => el.child(h_flex().size(18).flex_none().rounded(5).bg(fill).items_center().justify_center().text_size(10.5).font_bold().text_color("#ffffff").child(spaceAvatar(name))))
+          .child(div().flex_initial().min_w(SIDE_MIN).truncate().text_color(t.foreground).child(name))
           .child(g ? this.gitTail(g, tree, w.name, t) : div().flex_1()),
       );
   }
 
-  compact({ w, i }, t) {
+  compact({ w, i, name = w.name }, t) {
     return railCell(h_flex()
       .id(`space-${w.id}`)
       .relative()
+      .tooltip(name)
       .w(RAIL_CELL)
       .h(26)
       .rounded(6)

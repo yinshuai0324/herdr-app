@@ -115,6 +115,7 @@ the highlighted line shows where it will land.
   a space nobody named is called after where its first terminal is now
   (its repo, else its folder, `~` at home) and follows it; once named
   (`space.rename`), the name stays; renaming to "" goes back.
+  The expanded workspace sidebar shows the live Claude session title alongside the name. For a VM workspace with the default name 多点终端 it shows just the session title. The selected tab and focused Claude split take priority.
   `spaces()[i].named` says which. Where a space is now is its terminals'
   live folders (`panes()[i].cwd`), not the folder it was made in: new
   tabs start where its focused pane is, and the default mods take a
