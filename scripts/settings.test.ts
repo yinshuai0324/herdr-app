@@ -473,6 +473,70 @@ test("VM settings copy the displayed SSH command only when available", () => {
   } finally { record = false; }
 });
 
+test("enabling the SSH shortcut keeps the full IP command visible and separately copyable", async () => {
+  record = true;
+  try {
+    const view = new Settings();
+    const full = "ssh -p 51758 -i ~/.duodian-vm/0123456789abcdef/_config/user alice@127.0.0.1";
+    view.resources = { capacityGiB: 20, memoryGiB: 2, sshPort: 51758, sshTarget: "alice@127.0.0.1", sshCommand: full, sshAlias: false };
+    const before = view.virtualMachine({});
+    expect(Array.from(renderedItems(before))).toContain("SSH 连接 · alice@127.0.0.1:51758");
+    expect(Array.from(renderedItems(before))).toContain(full);
+    expect(control(before, "st-vm-ssh-alias-copy")).toBeUndefined();
+    const actions: string[] = [];
+    view.vmCommand = async (action: string) => {
+      actions.push(action);
+      return action === "disk-info" ? { ...view.resources, sshAlias: true } : true;
+    };
+    let job: Promise<void> | undefined;
+    const copied: string[] = [];
+    const cx = {
+      spawn(task: (cx: unknown) => Promise<void>) { job = task(cx); },
+      write_to_clipboard(text: string) { copied.push(text); }, notify() {},
+    };
+    control(before, "st-vm-ssh-alias")!.click!(null, cx);
+    await job;
+    expect(actions).toEqual(["enable-ssh-alias", "disk-info"]);
+    const after = view.virtualMachine({});
+    expect(control(after, "st-vm-ssh-alias")).toBeUndefined();
+    expect(Array.from(renderedItems(after))).toContain(full);
+    expect(Array.from(renderedItems(after))).toContain("ssh duodian-vm");
+    control(after, "st-vm-ssh-copy")!.click!(null, cx);
+    control(after, "st-vm-ssh-alias-copy")!.click!(null, cx);
+    expect(copied).toEqual([full, "ssh duodian-vm"]);
+  } finally { record = false; }
+});
+
+test("SSH Agent switch loads immediately, retries a failed load, and works with the VM stopped", async () => {
+  record = true;
+  try {
+    const view = new Settings();
+    view.resources = { vmStatus: "Running", sshAgent: { enabled: false, status: "off" } };
+    const actions: string[][] = [];
+    view.vmCommand = async (...args: string[]) => {
+      actions.push(args);
+      if (args[1] === "disable") return { enabled: false, status: "off" };
+      return { enabled: true, status: actions.length === 1 ? "unavailable" : "loaded" };
+    };
+    let job: Promise<void> | undefined;
+    const cx = { notify() {}, spawn(task: (cx: unknown) => Promise<void>) { job = task(cx); } };
+    const click = async (id: string) => {
+      control(view.virtualMachine({}), id)!.click!(null, cx);
+      await job;
+    };
+    expect(Array.from(renderedItems(view.virtualMachine({})))).toContain("自动加载 SSH 密钥");
+    await click("st-vm-agent");
+    expect(Array.from(renderedItems(view.virtualMachine({})))).toContain("暂时无法连接 Mac 的 SSH Agent");
+    await click("st-vm-agent-retry");
+    expect(Array.from(renderedItems(view.virtualMachine({})))).toContain("已加载到 Mac 的 SSH Agent");
+    expect(control(view.virtualMachine({}), "st-vm-agent-retry")).toBeUndefined();
+    view.resources.vmStatus = "Stopped";
+    await click("st-vm-agent");
+    expect(view.resources.sshAgent.enabled).toBe(false);
+    expect(actions).toEqual([["ssh-agent", "enable"], ["ssh-agent", "enable"], ["ssh-agent", "disable"]]);
+  } finally { record = false; }
+});
+
 test("memory confirmation validates the size and sends the displayed VM state", async () => {
   const view = new Settings();
   view.resizeAction = "resize-memory";

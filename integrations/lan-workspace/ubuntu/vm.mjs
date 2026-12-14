@@ -19,6 +19,8 @@ import { prepareImage, matchesDigest } from './image-cache.mjs'
 import { imageUpdate } from './image-update.mjs'
 import { codexQuota, usageBadge } from './agent-usage.mjs'
 import { guestIdentity, loginName } from './identity.mjs'
+import { availableSSHPort, defaultSSHPort, ipSSHConnection, pinExistingSSHPort, runningSSHPort, sshAlias } from './ssh-access.mjs'
+import { vmSSHAgent } from './ssh-agent.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const instance = 'ubuntu'
@@ -140,7 +142,7 @@ policy -6 0xda0049 200 block src ::/0 dst ::/0
 ip -4 xfrm policy update dir fwd index 0xda0052 priority 200 action block src 0.0.0.0/0 dst 0.0.0.0/0
 ip -6 xfrm policy update dir fwd index 0xda005a priority 200 action block src ::/0 dst ::/0`
 
-export function template(image, disk, mounts, username) {
+export function template(image, disk, mounts, username, localPort = defaultSSHPort) {
   const name = loginName(username)
   return {
     vmType: 'vz', mountType: 'virtiofs', mounts, images: [{ location: disk, digest: 'sha256:' + image.sha256 }],
@@ -150,7 +152,7 @@ export function template(image, disk, mounts, username) {
     // first boot must not wait on apt before the user has configured their proxy.
     provision: [{ mode: 'dependency', skipDefaultDependencyResolution: true, script: '#!/bin/sh\ntrue' },
       { mode: 'boot', script: bootstrapFirewall }],
-    ssh: { loadDotSSHPubKeys: false, forwardAgent: false }, propagateProxyEnv: false,
+    ssh: { localPort, loadDotSSHPubKeys: false, forwardAgent: false }, propagateProxyEnv: false,
   }
 }
 
@@ -319,7 +321,7 @@ async function main() {
     await ctl('start', '--tty=false', '--timeout=5m', instance)
     startCallbackForwards(dirname(config))
   }
-  const lockTimeout = { 'begin-image': '2', 'add-mapping': '20', 'remove-mapping': '20', 'disconnect-proxy': '20', 'account-proxy': '20', 'claude-token': '20', 'resize-disk': '20', 'resize-memory': '20' }
+  const lockTimeout = { 'ssh-agent': '2', 'enable-ssh-alias': '2', 'begin-image': '2', 'add-mapping': '20', 'remove-mapping': '20', 'disconnect-proxy': '20', 'account-proxy': '20', 'claude-token': '20', 'resize-disk': '20', 'resize-memory': '20' }
   const lockArgs = (operation, ...params) => [
     '-k', '-t', lockTimeout[operation] ?? '540', join(cache, 'vm.lock'), process.execPath, fileURLToPath(import.meta.url),
     profile, 'locked-' + operation, ...params,
@@ -330,7 +332,7 @@ async function main() {
     process.exitCode = await boundedSetup('/usr/bin/lockf', lockArgs(action), env)
     return
   }
-  if (['download', 'select-account', 'logout', 'boot', 'mount', 'ensure', 'resize-disk', 'resize-memory', 'begin-image', 'add-mapping', 'remove-mapping'].includes(action)) {
+  if (['download', 'select-account', 'logout', 'boot', 'mount', 'ensure', 'resize-disk', 'resize-memory', 'begin-image', 'add-mapping', 'remove-mapping', 'enable-ssh-alias', 'ssh-agent'].includes(action)) {
     const p = locked(action, ...args)
     if (p.error) throw p.error
     process.exitCode = p.status ?? 1
@@ -400,6 +402,13 @@ exec /usr/bin/python3 "$file" read`
   const bootName = action === 'locked-boot' ? loginName(args[1] ?? state.pendingGuestUsername ?? state.guestUsername ?? args[0]) : null
   if (bootName && args[0] !== owner) throw new Error('当前账号与虚拟环境不匹配。')
   const identity = guestIdentity({ ctl, instance, config, state, saveState: value => save(stateFile, value) })
+  const aliasFor = port => sshAlias({ vmHome, baseHome: vmHomeFor(base), username: state.guestUsername, port })
+  async function liveAlias() {
+    const info = JSON.parse(await ctl('list', '--json', instance))
+    const port = runningSSHPort(info)
+    if (!port || info.config.user.name !== state.guestUsername) throw Error('请先启动当前账号的虚拟机。')
+    return aliasFor(port)
+  }
   const roots = state.mountRoots ?? mountsFor(state.projects).map(mount => mount.location)
   const guest = (params, input) => command(lima, ['shell', '--workdir=/', instance, ...params], env, input)
   const mappings = () => (state.directoryMappings ?? []).map(folder => directoryMapping(folder, state.guestUsername))
@@ -491,6 +500,7 @@ exec /usr/bin/python3 "$file" read`
     }
     if (bootName && await exists(config)) {
       if (!await exists(join(dirname(config), 'disk'))) throw new Error('找不到已有 Ubuntu 的磁盘，请恢复虚拟机文件后重试。')
+      await pinExistingSSHPort({ ctl, instance, vmHome })
       await identity.verify(owner, bootName)
       await restoreMappings()
       return
@@ -500,7 +510,7 @@ exec /usr/bin/python3 "$file" read`
     const disk = image.disk
     if (action === 'locked-boot') {
       const source = join(data, 'template.yaml')
-      await save(source, template(image, disk, [], bootName))
+      await save(source, template(image, disk, [], bootName, await availableSSHPort()))
       await ctl('create', '--tty=false', '--name=' + instance, source)
       state.imageSha256 = image.sha256
       await identity.verify(owner, bootName)
@@ -553,7 +563,10 @@ exec /usr/bin/python3 "$file" read`
     }, addresses)
     startCallbackForwards(dirname(config))
     delete state.imageConfigPending
+    await vmSSHAgent(vmHome, state, 'restore').catch(() => {})
     await save(stateFile, { ...state, ready: true, network: 'protected' })
+    // Optional Mac SSH shortcuts must never block account setup.
+    await liveAlias().then(alias => alias.refresh()).catch(() => {})
     if (await exists(join(vmHome, '_image-update', 'journal.json'))) {
       await save(jobFile, { status: 'updated', digest: state.imageSha256 })
       await update.recover({ proxyReady: true })
@@ -561,6 +574,20 @@ exec /usr/bin/python3 "$file" read`
     return
   }
   if (!state.ready) throw new Error('请先完成 Ubuntu 代理设置。')
+  if (action === 'locked-ssh-agent') {
+    if ((state.profileId ?? state.guestUsername) !== owner) throw Error('虚拟环境用户不匹配。')
+    if (args.length !== 1 || !['enable', 'disable'].includes(args[0])) throw Error('无效的 SSH Agent 操作。')
+    const agent = await vmSSHAgent(vmHome, state, args[0])
+    await save(stateFile, state)
+    console.log(JSON.stringify(agent))
+    return
+  }
+  if (action === 'locked-enable-ssh-alias') {
+    if ((state.profileId ?? state.guestUsername) !== owner) throw Error('虚拟环境用户不匹配。')
+    await (await liveAlias()).enable()
+    console.log(JSON.stringify(true))
+    return
+  }
   if (['list-mappings', 'locked-add-mapping', 'locked-remove-mapping'].includes(action)) {
     if ((state.profileId ?? state.guestUsername) !== owner) throw Error('虚拟环境用户不匹配。')
     if (action !== 'list-mappings') {
@@ -636,8 +663,11 @@ trap - EXIT`
     const disk = await manageDisk({ ctl, instance, data, start, ensureFirewall },
       action === 'locked-resize-disk' ? args[0] : undefined)
     if (action === 'locked-resize-disk') await restoreMappings()
-    if (action === 'disk-info' && await exists(sshConfig)) {
-      disk.sshCommand = `ssh -F ~/${relative(homedir(), sshConfig)} ${sshHost}`
+    if (action === 'disk-info') disk.sshAgent = await vmSSHAgent(vmHome, state, 'status')
+    if (action === 'disk-info' && disk.sshPort && await exists(join(vmHome, '_config/user')) &&
+        await exists(join(vmHome, instance, 'ssh.known_hosts'))) {
+      disk.sshAlias = await aliasFor(disk.sshPort).enabled().catch(() => false)
+      Object.assign(disk, ipSSHConnection({ vmHome, username: state.guestUsername, port: disk.sshPort }))
     }
     console.log(JSON.stringify(disk))
     return
@@ -649,6 +679,11 @@ trap - EXIT`
     else await start()
     await ensureFirewall()
     if (stopped) await restoreMappings()
+    if (state.sshAgent?.enabled) {
+      const previous = state.sshAgent.managed
+      await vmSSHAgent(vmHome, state, 'restore').catch(() => {})
+      if (previous !== state.sshAgent.managed) await save(stateFile, state)
+    }
     if (action === 'locked-ensure' && !args[0]) return
     if (action === 'locked-ensure' && args[1] === 'mapping') {
       const mount = mappings().find(m => m.location === args[0])

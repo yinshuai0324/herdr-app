@@ -1345,13 +1345,72 @@ export default class Settings extends View {
     return panel;
   }
 
+  sshAgentRow(t, agent, busy) {
+    const pending = this.resourceBusy === "ssh-agent";
+    const detail = {
+      off: "开启后，登录时自动将当前虚拟机的密钥加载到 Mac 的 SSH Agent。",
+      loaded: "已加载到 Mac 的 SSH Agent",
+      missing: "当前密钥尚未加载",
+      unavailable: "暂时无法连接 Mac 的 SSH Agent",
+      "invalid-key": "请检查虚拟机密钥文件及其权限",
+      failed: "密钥加载失败",
+      "remove-failed": "密钥尚未从 SSH Agent 移除",
+    };
+    const change = (enable, cx) => {
+      if (busy || this.resourceBusy) return;
+      this.resourceBusy = "ssh-agent";
+      this.agentError = "";
+      cx.notify();
+      cx.spawn(async cx => {
+        try { this.resources.sshAgent = await this.vmCommand("ssh-agent", enable ? "enable" : "disable"); }
+        catch (e) { this.agentError = e.message; }
+        finally { this.resourceBusy = null; cx.notify(); }
+      });
+    };
+    const retry = !busy && !["off", "loaded"].includes(agent.status);
+    return this.row(t, "自动加载 SSH 密钥", pending ? "正在更新…" : this.agentError || detail[agent.status],
+      h_flex().items_center().gap(10)
+        .when(retry, el => el.child(this.button(t, "st-vm-agent-retry", "重试", (_e, cx) => change(agent.enabled, cx))))
+        .child(this.toggle(t, "st-vm-agent", agent.enabled, (_e, cx) => change(!agent.enabled, cx))));
+  }
+
+  sshRows(t, info, busy) {
+    const agent = info?.sshAgent ? [this.sshAgentRow(t, info.sshAgent, busy)] : [];
+    if (!info?.sshCommand) {
+      return [this.row(t, "SSH 连接", info ? "启动虚拟机后可查看连接命令。" : null, div()), ...agent];
+    }
+    const rows = [this.row(t, info.sshPort ? `SSH 连接 · ${info.sshTarget ?? "127.0.0.1"}:${info.sshPort}` : "SSH 连接",
+      info.sshCommand, this.copyCommandButton(t, "st-vm-ssh-copy", info.sshCommand).tooltip("复制命令，在 Mac 终端运行")), ...agent];
+    if (!info.sshPort) return rows;
+    if (info.sshAlias) {
+      const command = "ssh duodian-vm";
+      rows.push(this.row(t, "SSH 别名", command, this.copyCommandButton(t, "st-vm-ssh-alias-copy", command)));
+    } else {
+      rows.push(this.row(t, "SSH 别名", "duodian-vm",
+        this.button(t, "st-vm-ssh-alias", "启用别名", (_e, cx) => {
+          if (busy) return;
+          this.resourceBusy = "ssh";
+          this.sshError = "";
+          cx.spawn(async cx => {
+            try {
+              await this.vmCommand("enable-ssh-alias");
+              this.resources = await this.vmCommand("disk-info");
+            } catch (e) { this.sshError = e.message; }
+            finally { this.resourceBusy = null; cx.notify(); }
+          });
+        }).tooltip("将 ssh duodian-vm 添加到 Mac 的 ~/.ssh/config")));
+      if (this.sshError) rows.push(this.caption(t, this.sshError).text_color(t.blocked));
+    }
+    return rows;
+  }
+
   virtualMachine(t) {
     const info = this.resources;
     const openForm = dialog => openOverlay({ mod: "frame-settings", kind: "dialog",
       modal: true, width: dialog === "directory-mappings" ? 540 : 390, props: { dialog } });
     const imageBusy = ["running", "configuring"].includes(this.imageJob?.status) || (this.imageJob?.status === "available" && !this.imageLater);
     const busy = this.resourceBusy || imageBusy;
-    const reading = this.resourceBusy ? "正在读取容量…" : null;
+    const reading = this.resourceBusy === "read" ? "正在读取容量…" : null;
     const memoryAction = !busy && !info?.pendingGiB && ["Running", "Stopped"].includes(info?.vmStatus)
       ? this.button(t, "st-vm-memory", "调整", () => openForm("resize-memory")) : div();
     const diskAction = busy ? div() : info
@@ -1375,8 +1434,7 @@ export default class Settings extends View {
       .child(resources)
       .child(this.group(t, "网络与连接", [
         this.row(t, "网络代理", proxy?.error ?? proxy?.label, reconnect),
-        this.row(t, "SSH 连接", info?.sshCommand ?? (info ? "启动虚拟机后可查看连接命令。" : null),
-          info?.sshCommand ? this.copyCommandButton(t, "st-vm-ssh-copy", info.sshCommand).tooltip("复制命令，在 Mac 终端运行") : div()),
+        ...this.sshRows(t, info, busy),
       ]))
       .child(this.imageSettings(t));
   }

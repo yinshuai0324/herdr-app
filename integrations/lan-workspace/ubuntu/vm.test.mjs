@@ -82,6 +82,8 @@ test('first boot shares no host files and needs no apt downloads before proxy se
   assert.equal(config.provision[0].skipDefaultDependencyResolution, true)
   assert.equal(config.containerd.user || config.containerd.system, false)
   assert.equal(config.ssh.loadDotSSHPubKeys, false)
+  assert.equal(config.ssh.localPort, 51007)
+  assert.equal(template({ sha256: 'a'.repeat(64) }, '/disk', [], 'alex_2', 51123).ssh.localPort, 51123)
 })
 
 test('nested projects reuse one export; different folders with the same name stay distinct', () => {

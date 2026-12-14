@@ -4,6 +4,7 @@ import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { loginName } from './identity.mjs'
 import { accountFingerprint } from './managed-network.mjs'
+import { vmSSHAgent } from './ssh-agent.mjs'
 
 export const vmHomeFor = profile => join(homedir(), '.duodian-vm', createHash('sha256').update(profile).digest('hex').slice(0, 16))
 export const baseFor = profile => basename(dirname(profile)) === 'accounts' ? dirname(dirname(profile)) : profile
@@ -52,7 +53,11 @@ export async function accountStore(base, ctlFor, homeFor = vmHomeFor) {
     await stop(profile)
     const statePath = join(profile, 'ubuntu/state.json')
     const state = await read(statePath, null)
-    if (state) await save(statePath, { ...state, ready: false })
+    if (state) {
+      // A missing or locked Mac agent must not prevent logout.
+      if (state.sshAgent?.managed) await vmSSHAgent(homeFor(profile), state, 'retire').catch(() => {})
+      await save(statePath, { ...state, ready: false })
+    }
   }
   return {
     active(profile) { return record.active && profileFor(record.active) === profile ? record.active : null },
