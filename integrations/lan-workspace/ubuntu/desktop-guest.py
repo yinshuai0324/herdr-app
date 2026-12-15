@@ -24,6 +24,8 @@ PROGRESS = Path("/run/duodian-desktop-install.json")
 CINDY_INSTALL = "duodian-cindy-install.service"
 CINDY_PROGRESS = Path("/run/duodian-cindy-install.json")
 CINDY_RECEIPT = Path("/var/lib/duodian-cindy.json")
+CINDY_BUILD_INFO = Path("/usr/lib/cindy/resources/linux-build-info")
+CINDY_PACKAGE = re.compile(r"cindy(?:[-.][a-z0-9][a-z0-9.+-]*)?")
 CINDY_HOST = "app-build-apk.oss-cn-shenzhen.aliyuncs.com"
 CINDY_EDITIONS = {"global": "国际版", "cn": "大陆版"}
 RUNTIME = Path("/run/user") / str(os.getuid())
@@ -98,7 +100,7 @@ def begin_install():
         if current["status"] in ("installed", "installing"):
             return current
         if active(CINDY_INSTALL):
-            raise RuntimeError("正在安装 Cindy，请稍后重试。")
+            raise RuntimeError("正在处理 Cindy，请稍后重试。")
         if shutil.disk_usage("/").free < 2 * 1024**3:
             raise RuntimeError("虚拟磁盘剩余空间不足，请先预留 2 GiB。")
         progress("installing", "正在准备安装…")
@@ -141,28 +143,47 @@ def package_version(package):
         return result.stdout.split()[1]
 
 
+def cindy_package():
+    try:
+        receipt = json.loads(CINDY_RECEIPT.read_text())
+    except (FileNotFoundError, ValueError):
+        receipt = {}
+    if not isinstance(receipt, dict):
+        receipt = {}
+    package = receipt.get("package", "cindy")
+    if not isinstance(package, str) or not CINDY_PACKAGE.fullmatch(package):
+        raise RuntimeError("Cindy 安装记录无效。")
+    version = package_version(package)
+    if not version:
+        return package, None, None
+    # Both official packages are named cindy. Check the installed files first
+    # so a manual installation or a same-version switch supersedes our receipt.
+    edition = receipt.get("edition") if receipt.get("version") == version else None
+    try:
+        info = CINDY_BUILD_INFO.read_text().splitlines()
+        if len(info) >= 4 and info[:3] == ["cindy-linux-v1", version, "arm64"]:
+            edition = info[3]
+    except (OSError, UnicodeError):
+        pass
+    return package, version, edition if edition in CINDY_EDITIONS else None
+
+
 def cindy_status():
     try:
         job = json.loads(CINDY_PROGRESS.read_text())
     except FileNotFoundError:
         job = {}
     if active(CINDY_INSTALL):
-        return job if job.get("status") == "installing" else dict(status="installing", message="正在完成安装…")
-    if job.get("status") == "error":
-        return job
-    if job.get("status") == "installing":
-        return dict(status="error", message="安装已中断，请重新选择版本。")
-    # Two editions can share the same Debian package name. Don't infer an
-    # edition from the package name when Cindy was installed outside Settings.
-    try:
-        receipt = json.loads(CINDY_RECEIPT.read_text())
-    except (FileNotFoundError, ValueError):
-        receipt = {}
-    version = package_version(receipt.get("package", "cindy"))
+        return job if job.get("status") in ("installing", "uninstalling") else dict(status="installing", message="正在完成操作…")
+    if job.get("status") in ("installing", "uninstalling"):
+        job = dict(status="error", message="操作已中断，请重试。")
+    _, version, edition = cindy_package()
     if not version:
-        return dict(status="missing")
-    edition = CINDY_EDITIONS.get(receipt.get("edition"), "") if receipt.get("version") == version else ""
-    return dict(status="installed", message=f"已安装{edition} {version}")
+        return job if job.get("status") == "error" else dict(status="missing")
+    message = f"已安装{CINDY_EDITIONS.get(edition, '')} {version}"
+    if job.get("status") == "error":
+        message += " · " + job["message"]
+    return dict(status="installed", edition=edition, message=message)
 
 
 def begin_cindy(edition):
@@ -172,12 +193,35 @@ def begin_cindy(edition):
             raise RuntimeError("请先完成桌面环境安装。")
         if active(CINDY_INSTALL):
             return cindy_status()
+        if edition == "uninstall":
+            _, version, _ = cindy_package()
+            if not version:
+                return dict(status="missing")
+            message = "正在卸载 Cindy…"
+            progress("uninstalling", message, CINDY_PROGRESS)
+            service(CINDY_INSTALL, "cindy-remove-worker")
+            return dict(status="uninstalling", message=message)
         if sp.check_output(["dpkg", "--print-architecture"], text=True, timeout=5).strip() != "arm64":
             raise RuntimeError("Cindy 安装包仅支持 ARM64 虚拟机。")
         message = f"正在准备安装{CINDY_EDITIONS[edition]}…"
         progress("installing", message, CINDY_PROGRESS)
         service(CINDY_INSTALL, "cindy-worker-" + edition)
         return dict(status="installing", message=message)
+
+
+def uninstall_cindy():
+    try:
+        package, version, _ = cindy_package()
+        if version:
+            # Remove only this package. Don't purge settings or autoremove dependencies.
+            run("dpkg", "--remove", package, timeout=None)
+            if package_version(package):
+                raise RuntimeError("Cindy 仍处于已安装状态。")
+        CINDY_RECEIPT.unlink(missing_ok=True)
+        CINDY_PROGRESS.unlink(missing_ok=True)
+    except (RuntimeError, sp.SubprocessError, OSError):
+        progress("error", "卸载 Cindy 失败，请稍后重试。", CINDY_PROGRESS)
+        raise
 
 
 def download_cindy(edition, dest):
@@ -226,7 +270,7 @@ def install_cindy(edition):
             def field(key):
                 return sp.check_output(["dpkg-deb", "-f", deb, key], text=True, timeout=20).strip()
             package, version = field("Package"), field("Version")
-            if not re.fullmatch(r"cindy(?:[-.][a-z0-9][a-z0-9.+-]*)?", package) or not version or field("Architecture") != "arm64":
+            if not CINDY_PACKAGE.fullmatch(package) or not version or field("Architecture") != "arm64":
                 raise RuntimeError("安装包不匹配，请上传 Cindy 的 ARM64 版 .deb 文件。")
             # Give _apt read-only access to this one package. Both the file
             # and its temporary parent remain owned by root.
@@ -372,6 +416,12 @@ def main(action):
             return
         if action == "install-worker":
             install()
+            return
+        if action == "uninstall-cindy":
+            print(json.dumps(dict(status="installed", cindy=begin_cindy("uninstall"))))
+            return
+        if action == "cindy-remove-worker":
+            uninstall_cindy()
             return
         for edition in CINDY_EDITIONS:
             if action == "install-cindy-" + edition:

@@ -64,11 +64,15 @@ export function desktopKey(profile, owner, create, invoke = spawnSync) {
   return key
 }
 
-const cindyInstalls = ['install-cindy-global', 'install-cindy-cn']
+const cindyActions = ['install-cindy-global', 'install-cindy-cn', 'uninstall-cindy']
 
-function desktopJob(job) {
-  if (!['installed', 'installing', 'missing', 'error'].includes(job?.status)) throw Error('无法读取桌面环境状态。')
-  return { status: job.status, ...(typeof job.message === 'string' ? { message: job.message.slice(0, 160) } : {}) }
+function desktopJob(job, cindy = false) {
+  if (!['installed', 'installing', 'missing', 'error'].includes(job?.status) &&
+      !(cindy && job?.status === 'uninstalling')) throw Error('无法读取桌面环境状态。')
+  const result = { status: job.status }
+  if (typeof job.message === 'string') result.message = job.message.slice(0, 160)
+  if (cindy && job.status === 'installed' && ['global', 'cn'].includes(job.edition)) result.edition = job.edition
+  return result
 }
 
 export async function vmDesktop(operation, { owner, state, sshConfig, control, online, script, keyring }) {
@@ -77,10 +81,10 @@ export async function vmDesktop(operation, { owner, state, sshConfig, control, o
   }
   // A legacy viewer may still request "stop". Disconnecting is local only.
   if (operation === 'stop') return { status: 'done' }
-  const install = operation === 'install' || cindyInstalls.includes(operation)
-  if (!install && !['status', 'open'].includes(operation)) throw Error('未知的桌面操作。')
-  if (install && !(await online())) throw Error('请先重连虚拟机代理，再安装' + (operation === 'install' ? '桌面环境。' : ' Cindy。'))
-  const prefix = install ? ['sudo', '-n'] : []
+  const modify = operation === 'install' || cindyActions.includes(operation)
+  if (!modify && !['status', 'open'].includes(operation)) throw Error('未知的桌面操作。')
+  if (modify && operation !== 'uninstall-cindy' && !(await online())) throw Error('请先重连虚拟机代理，再安装' + (operation === 'install' ? '桌面环境。' : ' Cindy。'))
+  const prefix = modify ? ['sudo', '-n'] : []
   const args = [...prefix, '/usr/bin/python3', '-I', '-c', script, operation]
   const signal = AbortSignal.timeout(operation === 'status' ? 12000 : 45000)
   let reply = await control(args, undefined, signal)
@@ -89,10 +93,10 @@ export async function vmDesktop(operation, { owner, state, sshConfig, control, o
     try { reply = await control(args, key, signal) }
     finally { key.fill(0) }
   }
-  if (install || operation === 'status') {
+  if (modify || operation === 'status') {
     const job = JSON.parse(reply)
     const result = desktopJob(job)
-    if (job.cindy || cindyInstalls.includes(operation)) result.cindy = desktopJob(job.cindy)
+    if (job.cindy || cindyActions.includes(operation)) result.cindy = desktopJob(job.cindy, true)
     return result
   }
   if (reply.trim() !== 'ready') throw Error('未能打开虚拟机桌面。')
@@ -382,7 +386,7 @@ async function main() {
     process.exitCode = await boundedSetup('/usr/bin/lockf', lockArgs(action), env)
     return
   }
-  if ((action === 'desktop' && (args[0] === 'open' || cindyInstalls.includes(args[0]))) ||
+  if ((action === 'desktop' && (args[0] === 'open' || cindyActions.includes(args[0]))) ||
       ['download', 'select-account', 'logout', 'boot', 'mount', 'ensure', 'resize-disk', 'resize-memory', 'resize-cpus', 'resize-resources', 'begin-image', 'add-mapping', 'remove-mapping', 'enable-ssh-alias', 'ssh-agent'].includes(action)) {
     const p = locked(action, ...args)
     if (p.error) throw p.error

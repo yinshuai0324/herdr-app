@@ -186,6 +186,25 @@ test('desktop status and viewing never invoke the privileged installer', async (
   await assert.rejects(vmDesktop('status', { ...options, control: async () => '{}' }), /无法读取/)
 })
 
+test('Cindy removal uses the current VM offline and reports only known installed editions', async () => {
+  const options = {
+    owner: 'alice', state: { guestUsername: 'alice', ready: true }, script: 'source',
+    online: () => assert.fail('removing a local package needs no proxy'),
+    control: async args => {
+      assert.deepEqual(args, ['sudo', '-n', '/usr/bin/python3', '-I', '-c', 'source', 'uninstall-cindy'])
+      return JSON.stringify({ status: 'installed', cindy: { status: 'uninstalling' } })
+    },
+  }
+  assert.equal((await vmDesktop('uninstall-cindy', options)).cindy.status, 'uninstalling')
+  await assert.rejects(vmDesktop('uninstall-cindy', { ...options, owner: 'bob' }), /当前账号/)
+  await assert.rejects(vmDesktop('cindy-remove-worker', options), /未知/)
+  for (const edition of ['global', 'cn', 'other']) {
+    const control = async () => JSON.stringify({ status: 'installed', cindy: { status: 'installed', edition } })
+    const result = await vmDesktop('status', { ...options, control })
+    assert.equal(result.cindy.edition, edition === 'other' ? undefined : edition)
+  }
+})
+
 test('Cindy accepts only explicit edition installs with a ready account and a verified proxy', async () => {
   const calls = []
   const options = {

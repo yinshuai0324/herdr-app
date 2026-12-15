@@ -33,8 +33,8 @@ const VM_ALLOCATIONS = [
   { key: "memoryGiB", max: "maxMemoryGiB", unit: "GiB", label: "内存（GiB）" },
 ];
 const CINDY_INSTALLS = [
-  { action: "install-cindy-global", label: "安装国际版" },
-  { action: "install-cindy-cn", label: "安装大陆版" },
+  { edition: "global", action: "install-cindy-global", label: "安装国际版" },
+  { edition: "cn", action: "install-cindy-cn", label: "安装大陆版" },
 ];
 
 function allocationSummary(info) {
@@ -138,7 +138,7 @@ export default class Settings extends View {
       if (["running", "configuring"].includes(this.imageJob?.status)) this.refreshImage(cx);
     });
     cx.timer.every(3000, (cx) => {
-      if (this.section === "vm" && this.desktopInstalling()) this.refreshDesktop(cx);
+      if (this.section === "vm" && this.desktopBusy()) this.refreshDesktop(cx);
       if (this.section !== "machines") return;
       cx.spawn(async (cx) => {
         await this.loadMachines();
@@ -1195,29 +1195,35 @@ export default class Settings extends View {
     this.refreshImage(cx);
   }
 
-  desktopInstalling() {
-    return this.desktop?.status === "installing" || this.desktop?.cindy?.status === "installing";
+  desktopBusy() {
+    return this.desktop?.status === "installing" || ["installing", "uninstalling"].includes(this.desktop?.cindy?.status);
   }
 
-  // Only an explicit install click starts apt. The VM owns the job, so reopening
-  // Settings after closing the window resumes its progress without restarting it.
+  // The VM owns the job. Reopening Settings only checks its progress.
   refreshDesktop(cx, action = "status") {
     if (this.desktopRequest || this.resources?.vmStatus !== "Running") return;
     const cindy = CINDY_INSTALLS.find(item => item.action === action);
-    if (action !== "status" && (this.resourceBusy || this.desktopInstalling())) return;
+    const remove = action === "uninstall-cindy";
+    const previous = this.desktop?.cindy;
+    if (action !== "status" && (this.resourceBusy || this.desktopBusy())) return;
     if (action === "install" && !["missing", "error"].includes(this.desktop?.status)) return;
-    if (cindy && this.desktop?.status !== "installed") return;
+    if ((cindy || remove) && this.desktop?.status !== "installed") return;
+    if (cindy && previous?.status === "installed" && (!previous.edition || previous.edition === cindy.edition)) return;
+    if (remove && (previous?.status !== "installed" || this.cindyConfirmation !== previous)) return;
+    this.cindyConfirmation = null;
     this.desktopRequest = true;
     if (action === "install") this.desktop = { status: "installing", message: "正在准备安装…" };
     if (cindy) this.desktop.cindy = { status: "installing", message: `正在准备${cindy.label}…` };
+    if (remove) this.desktop.cindy = { status: "uninstalling", message: "正在卸载 Cindy…" };
     cx.notify();
     cx.spawn(async cx => {
       try {
-        const wasInstalling = this.desktopInstalling();
+        const wasBusy = this.desktopBusy();
         this.desktop = await this.vmCommand("desktop", action);
-        if (wasInstalling && !this.desktopInstalling() && this.desktop.status === "installed") this.readResources(cx);
+        if (wasBusy && !this.desktopBusy() && this.desktop.status === "installed") this.readResources(cx);
       } catch (e) {
-        if (cindy) this.desktop = { status: "installed", cindy: { status: "error", message: e.message } };
+        if (cindy || remove) this.desktop.cindy = previous?.status === "installed"
+          ? { ...previous, message: e.message } : { status: "error", message: e.message };
         else this.desktop = { status: action === "install" ? "error" : "unavailable", message: e.message };
       } finally {
         this.desktopRequest = false;
@@ -1251,12 +1257,27 @@ export default class Settings extends View {
     if (this.resources?.vmStatus !== "Running") return row(this.resources ? "启动虚拟机后可安装。" : null);
     if (this.desktop?.status !== "installed") return row(this.desktop ? "请先安装桌面环境。" : null);
     const job = this.desktop.cindy;
-    if (job?.status === "installing") {
-      return row(job.message || "正在安装 Cindy…", div().text_size(13).text_color(t.dim).child("安装中"));
+    if (job?.status === "installing" || job?.status === "uninstalling") {
+      const label = job.status === "uninstalling" ? "卸载" : "安装";
+      return row(job.message || `正在${label} Cindy…`, div().text_size(13).text_color(t.dim).child(label + "中"));
     }
-    const actions = busy ? div() : h_flex().flex_wrap().gap(8).children(CINDY_INSTALLS.map(({ action, label }) =>
-      this.button(t, "st-vm-" + action, label, (_e, cx) => this.refreshDesktop(cx, action))));
-    return row(job?.message ?? "未安装", actions);
+    const detail = job?.message ?? "未安装";
+    if (busy) return row(detail);
+    const actions = h_flex().flex_wrap().gap(8);
+    const installed = job?.status === "installed";
+    if (installed && this.cindyConfirmation === job) {
+      return row("卸载 Cindy？个人配置和数据将保留。", actions
+        .child(this.button(t, "st-vm-cindy-cancel", "取消", (_e, cx) => { this.cindyConfirmation = null; cx.notify(); }))
+        .child(this.button(t, "st-vm-cindy-confirm", "确认卸载", (_e, cx) => this.refreshDesktop(cx, "uninstall-cindy")).text_color(t.blocked)));
+    }
+    const uninstall = () => this.button(t, "st-vm-uninstall-cindy", "卸载", (_e, cx) => {
+      this.cindyConfirmation = job;
+      cx.notify();
+    });
+    if (installed && !job.edition) return row(detail, uninstall());
+    return row(detail, actions.children(CINDY_INSTALLS.map(({ edition, action, label }) =>
+      installed && job.edition === edition ? uninstall()
+        : this.button(t, "st-vm-" + action, label, (_e, cx) => this.refreshDesktop(cx, action)))));
   }
 
   refreshImage(cx, operation) {
@@ -1277,8 +1298,8 @@ export default class Settings extends View {
 
   imageSettings(t) {
     const job = this.imageJob ?? {};
-    const busy = this.imageRequest || job.status === "running" || this.resourceBusy === "apply" || this.desktopInstalling();
-    const confirm = job.status === "available" && !this.imageLater && !this.desktopInstalling();
+    const busy = this.imageRequest || job.status === "running" || this.resourceBusy === "apply" || this.desktopBusy();
+    const confirm = job.status === "available" && !this.imageLater && !this.desktopBusy();
     const description = {
       running: job.message || "正在准备更新…",
       available: "新镜像已下载并通过校验。",
@@ -1540,7 +1561,7 @@ export default class Settings extends View {
     const openForm = dialog => openOverlay({ mod: "frame-settings", kind: "dialog",
       modal: true, width: dialog === "directory-mappings" ? 540 : 390, props: { dialog } });
     const imageBusy = ["running", "configuring"].includes(this.imageJob?.status) || (this.imageJob?.status === "available" && !this.imageLater);
-    const busy = this.resourceBusy || imageBusy || this.desktopInstalling();
+    const busy = this.resourceBusy || imageBusy || this.desktopBusy();
     const reading = this.resourceBusy === "read" ? "正在读取配置…" : null;
     const canAdjust = !busy && !info?.pendingGiB && ["Running", "Stopped"].includes(info?.vmStatus);
     const allocationAction = canAdjust && VM_ALLOCATIONS.every(({ key, max }) => info[key] && info[max])
@@ -1616,6 +1637,7 @@ export default class Settings extends View {
             .hover((st) => st.bg(t.hover))
             .on_click((_e, cx) => {
               this.section = s.id;
+              this.cindyConfirmation = null;
               if (s.id === "vm") this.openVirtualMachine(cx);
               this.picking = null;
               this.machineEdit = null;

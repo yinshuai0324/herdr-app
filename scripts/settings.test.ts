@@ -478,7 +478,7 @@ for (const [edition, label] of [["global", "安装国际版"], ["cn", "安装大
     record = true;
     try {
       const calls: string[][] = [];
-      let cindy = { status: "installing", message: "正在下载 · 45%" };
+      let cindy: {status: string, message: string, edition?: string} = { status: "installing", message: "正在下载 · 45%" };
       let job: Promise<void> | undefined;
       const cx = { notify() {}, spawn(task: (cx: unknown) => Promise<void>) { job = task(cx); } };
       const settings = () => {
@@ -509,23 +509,74 @@ for (const [edition, label] of [["global", "安装国际版"], ["cn", "安装大
       for (const button of ["st-vm-install-cindy-global", "st-vm-install-cindy-cn", "st-vm-resources", "st-vm-grow", "st-image-update"]) {
         expect(control(ongoing, button)).toBeUndefined();
       }
-      cindy = { status: "installed", message: "已" + label + " 1.0.1" };
+      cindy = { status: "installed", edition, message: "已" + label + " 1.0.1" };
       reopened.refreshDesktop(cx);
       let previous;
       do { previous = job; await previous; } while (previous !== job);
       expect(Array.from(renderedItems(reopened.virtualMachine({})))).toContain(cindy.message);
       expect(calls).toEqual([["desktop", "install-cindy-" + edition], ["desktop", "status"],
         ["desktop", "status"], ["disk-info"], ["desktop", "status"]]);
+      const other = "st-vm-install-cindy-" + (edition === "global" ? "cn" : "global");
+      expect(control(reopened.virtualMachine({}), id)).toBeUndefined();
+      expect(control(reopened.virtualMachine({}), "st-vm-uninstall-cindy")!.items).toContain("卸载");
       reopened.vmCommand = async () => { throw Error("请先重连虚拟机代理，再安装 Cindy。"); };
-      control(reopened.virtualMachine({}), id)!.click!(null, cx);
+      control(reopened.virtualMachine({}), other)!.click!(null, cx);
       await job;
       expect(reopened.desktop.status).toBe("installed");
-      expect(reopened.desktop.cindy.status).toBe("error");
+      expect(reopened.desktop.cindy.message).toContain("重连虚拟机代理");
       expect(control(reopened.virtualMachine({}), "st-vm-desktop-view")).toBeDefined();
-      expect(control(reopened.virtualMachine({}), id)).toBeDefined();
+      expect(control(reopened.virtualMachine({}), "st-vm-uninstall-cindy")).toBeDefined();
+      expect(control(reopened.virtualMachine({}), other)).toBeDefined();
     } finally { record = false; }
   });
 }
+
+test("Cindy uninstall requires confirmation, supports cancel and retry, and restores both install options", async () => {
+  record = true;
+  try {
+    const view = new Settings();
+    view.resources = { vmStatus: "Running" };
+    view.desktop = { status: "installed", cindy: { status: "installed", message: "已安装 1.0" } };
+    const calls: string[][] = [];
+    let job: Promise<void> | undefined;
+    const cx = { notify() {}, spawn(task: (cx: unknown) => Promise<void>) { job = task(cx); } };
+    const button = (id: string) => control(view.virtualMachine({}), "st-vm-" + id);
+    const click = (id: string) => button(id)!.click!(null, cx);
+    view.vmCommand = async (...args: string[]) => {
+      calls.push(args);
+      if (calls.length === 1) throw Error("卸载失败");
+      if (args[0] === "disk-info") return view.resources;
+      return { status: "installed", cindy: { status: args[1] === "uninstall-cindy" ? "uninstalling" : "missing" } };
+    };
+    expect(button("install-cindy-cn")).toBeUndefined();
+    expect(button("install-cindy-global")).toBeUndefined();
+    view.refreshDesktop(cx, "uninstall-cindy");
+    click("uninstall-cindy");
+    click("cindy-cancel");
+    expect(button("cindy-confirm")).toBeUndefined();
+    expect(calls).toEqual([]);
+    click("uninstall-cindy");
+    click("cindy-confirm");
+    await job;
+    expect(view.desktop.cindy.message).toContain("卸载失败");
+    click("uninstall-cindy");
+    const confirm = button("cindy-confirm")!;
+    confirm.click!(null, cx);
+    confirm.click!(null, cx);
+    await job;
+    expect(calls).toEqual([["desktop", "uninstall-cindy"], ["desktop", "uninstall-cindy"]]);
+    expect(Array.from(renderedItems(view.virtualMachine({})))).toContain("卸载中");
+    expect(button("uninstall-cindy")).toBeUndefined();
+    expect(button("grow")).toBeUndefined();
+    view.refreshDesktop(cx);
+    let previous;
+    do { previous = job; await previous; } while (previous !== job);
+    expect(button("uninstall-cindy")).toBeUndefined();
+    expect(button("install-cindy-global")).toBeDefined();
+    expect(button("install-cindy-cn")).toBeDefined();
+    expect(button("desktop-view")).toBeDefined();
+  } finally { record = false; }
+});
 
 test("desktop status failures can be checked again without starting an installation", async () => {
   record = true;

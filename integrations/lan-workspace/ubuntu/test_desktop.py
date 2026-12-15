@@ -28,7 +28,7 @@ class CindyTests(unittest.TestCase):
         stack = ExitStack()
         self.addCleanup(stack.close)
         self.root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
-        for key in ("INSTALL_LOCK", "PROGRESS", "CINDY_PROGRESS", "CINDY_RECEIPT"):
+        for key in ("INSTALL_LOCK", "PROGRESS", "CINDY_PROGRESS", "CINDY_RECEIPT", "CINDY_BUILD_INFO"):
             stack.enter_context(mock.patch.object(guest, key, self.root / key))
         self.active = stack.enter_context(mock.patch.object(guest, "active", return_value=False))
         self.connection = stack.enter_context(mock.patch.object(guest.http.client, "HTTPSConnection")).return_value
@@ -70,8 +70,47 @@ class CindyTests(unittest.TestCase):
         self.assertTrue(Path(args[-1]).is_absolute())
         self.assertFalse(Path(args[-1]).exists())
         self.assertEqual(guest.cindy_status()["message"], "已安装大陆版 0.1.180")
+        self.assertEqual(guest.cindy_status()["edition"], "cn")
         self.package.return_value = None
         self.assertEqual(guest.cindy_status()["status"], "missing")
+
+    def test_manual_install_and_same_version_switch_use_actual_edition(self):
+        self.package.return_value = "1.0"
+        guest.CINDY_BUILD_INFO.write_text("cindy-linux-v1\n1.0\narm64\nglobal\nCindy\n")
+        self.assertEqual(guest.cindy_status()["edition"], "global")
+        guest.CINDY_RECEIPT.write_text('{"edition":"cn","version":"1.0","package":"cindy"}')
+        self.assertEqual(guest.cindy_status()["edition"], "global")
+        self.package.return_value = None
+        self.assertEqual(guest.cindy_status(), {"status": "missing"})
+
+    def test_uninstall_joins_running_job_and_removes_only_cindy(self):
+        guest.CINDY_RECEIPT.write_text('{"edition":"cn","version":"1.0","package":"cindy"}')
+        self.package.return_value = "1.0"
+        with mock.patch.object(guest, "installed", return_value=True), mock.patch.object(guest, "service") as service:
+            job = guest.begin_cindy("uninstall")
+            self.assertEqual(job["status"], "uninstalling")
+            self.active.side_effect = lambda unit: unit == guest.CINDY_INSTALL
+            self.assertEqual(guest.begin_cindy("cn"), job)
+            service.assert_called_once_with(guest.CINDY_INSTALL, "cindy-remove-worker")
+        self.package.side_effect = ["1.0", None]
+        guest.uninstall_cindy()
+        self.run.assert_called_once_with("dpkg", "--remove", "cindy", timeout=None)
+        self.connection.request.assert_not_called()
+        self.assertFalse(guest.CINDY_RECEIPT.exists())
+        self.assertFalse(guest.CINDY_PROGRESS.exists())
+
+    def test_failed_uninstall_preserves_installed_state_and_rejects_unrelated_packages(self):
+        self.package.return_value = "1.0"
+        guest.CINDY_RECEIPT.write_text('{"package":"unrelated"}')
+        with self.assertRaisesRegex(RuntimeError, "安装记录"):
+            guest.uninstall_cindy()
+        self.run.assert_not_called()
+        guest.CINDY_RECEIPT.write_text('{"edition":"cn","version":"1.0","package":"cindy"}')
+        with self.assertRaisesRegex(RuntimeError, "仍处于已安装"):
+            guest.uninstall_cindy()
+        job = guest.cindy_status()
+        self.assertEqual((job["status"], job["edition"]), ("installed", "cn"))
+        self.assertIn("卸载 Cindy 失败", job["message"])
 
     def test_switching_editions_permits_only_a_requested_older_version(self):
         for edition, old, new, result in [("cn", "0.1.181", "0.1.180", 0), ("global", "0.1.180", "0.1.181", 1)]:
