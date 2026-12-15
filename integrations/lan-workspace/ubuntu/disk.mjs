@@ -6,6 +6,21 @@ import { save } from './account-store.mjs'
 
 const GiB = 1024 ** 3
 
+// The guest's free blocks for ordinary users exclude ext4's root reserve.
+// The Mac disk image size and host free space cannot tell us this value.
+async function rootAvailableBytes(guestControl, capacityGiB) {
+  try {
+    const output = await guestControl(['/usr/bin/stat', '-f', '-c', '%a %S', '/'], undefined, AbortSignal.timeout(2000))
+    const match = /^(\d+) ([1-9]\d*)$/.exec(output.trim())
+    if (!match) return null
+    const bytes = Number(match[1]) * Number(match[2])
+    return Number.isSafeInteger(bytes) && bytes <= capacityGiB * GiB ? bytes : null
+  } catch {
+    // A guest that is still starting should not block the other VM settings.
+    return null
+  }
+}
+
 // The bundled Ubuntu image has a GPT root partition and an ext4 filesystem.
 // Derive its device from the root mount and verify both layers after growing.
 const growRoot = `set -eu
@@ -29,7 +44,7 @@ size=$(printf '%s\\n' "$meta" | awk '/^Block size:/ {print $3}')
 left=$(( $(blockdev --getsize64 "$part") - blocks * size ))
 test "$left" -ge 0 && test "$left" -lt "$size"`
 
-export async function manageDisk({ ctl, instance, data, start, ensureFirewall }, target) {
+export async function manageDisk({ ctl, instance, data, start, ensureFirewall, guestControl }, target) {
   const pendingFile = join(data, 'disk-resize.json')
   const pending = await readFile(pendingFile, 'utf8').then(JSON.parse, error => {
     if (error.code === 'ENOENT') return null
@@ -40,7 +55,10 @@ export async function manageDisk({ ctl, instance, data, start, ensureFirewall },
   if (!backing.isFile() || backing.size <= 0) throw Error('无法读取已有虚拟机的系统磁盘。')
   const capacityGiB = Math.max(info.disk, backing.size) / GiB
   if (!Number.isFinite(capacityGiB) || capacityGiB <= 0) throw Error('无法读取虚拟磁盘容量。')
-  if (target === undefined) return { capacityGiB, pendingGiB: pending?.targetGiB ?? null, ...resourceInfo(info), sshPort: runningSSHPort(info) }
+  if (target === undefined) {
+    const availableBytes = info.status === 'Running' ? await rootAvailableBytes(guestControl, capacityGiB) : null
+    return { capacityGiB, availableBytes, pendingGiB: pending?.targetGiB ?? null, ...resourceInfo(info), sshPort: runningSSHPort(info) }
+  }
 
   const size = Number(target)
   if (!/^[1-9][0-9]*$/.test(target) || !Number.isSafeInteger(size * GiB)) throw Error('请输入有效的整数容量（GiB）。')

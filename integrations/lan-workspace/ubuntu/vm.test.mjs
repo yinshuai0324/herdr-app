@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import test from 'node:test'
 import { directoryMapping, checkOverlap } from './directory-mappings.mjs'
-import { boundedSetup, imageFor, mountsFor, projectFor, proxyStatus, splitDirectory, template, waitForFirewallInstall } from './vm.mjs'
+import { boundedSetup, desktopKey, imageFor, mountsFor, projectFor, proxyStatus, splitDirectory, template, vmDesktop, waitForFirewallInstall } from './vm.mjs'
 
 test('status reports verified egress only while the Ubuntu firewall lease is live', () => {
   const snapshot = (ip, seconds) => ip + '\n' + JSON.stringify({ nftables: [{ set: {
@@ -159,7 +159,6 @@ test('directory mappings use the guest login home, keep external volumes distinc
 })
 
 test('desktop status and viewing never invoke the privileged installer', async () => {
-  const { vmDesktop } = await import('./vm.mjs')
   const calls = []
   const options = {
     state: { profileId: 'a', ready: true }, owner: 'a', script: 'code', sshConfig: 'local-config',
@@ -185,4 +184,55 @@ test('desktop status and viewing never invoke the privileged installer', async (
   ])
   await assert.rejects(vmDesktop('open', { ...options, control: async () => 'missing' }), /未能打开/)
   await assert.rejects(vmDesktop('status', { ...options, control: async () => '{}' }), /无法读取/)
+})
+
+test('desktop keys are scoped to the account and never replaced on a failed lookup', () => {
+  const keys = new Map()
+  const invoke = (file, [action, id], { input }) => {
+    assert.equal(file, '/app/runtime/keychain')
+    assert.match(id, /^[0-9a-f]{64}$/)
+    if (action === 'get') return keys.has(id) ? { status: 0, stdout: keys.get(id) } : { status: 3 }
+    assert.equal(action, 'save')
+    assert.equal(keys.has(id), false)
+    assert.match(input.toString(), /^[0-9a-f]{64}$/)
+    keys.set(id, Buffer.from(input))
+    return { status: 0 }
+  }
+  const read = (user, create) => desktopKey('/app/accounts/a', user, create, invoke)
+  const key = read('a', true)
+  assert.ok(read('a', false).equals(key))
+  assert.ok(read('a', true).equals(key))
+  assert.throws(() => read('b', false), /缺少/)
+  assert.equal(keys.size, 1)
+  assert.ok(!read('b', true).equals(key))
+  for (const failure of [{status: 1}, {status: 0, stdout: Buffer.from('corrupt')}]) {
+    let count = 0
+    assert.throws(() => desktopKey('/app', 'a', true, () => { count++; return failure }), /无法读取/)
+    assert.equal(count, 1)
+  }
+})
+
+test('only a desktop open challenge receives keychain data via stdin, cleared even on errors', async () => {
+  for (const create of [true, false]) {
+    const key = Buffer.from('a'.repeat(64))
+    let calls = 0
+    const opening = vmDesktop('open', {
+      owner: 'a', state: { profileId: 'a', ready: true }, script: 'code', sshConfig: 'config',
+      keyring: requested => { assert.equal(requested, create); return key },
+      control: async (args, input) => {
+        assert.deepEqual(args, ['/usr/bin/python3', '-I', '-c', 'code', 'open'])
+        if (++calls === 1) {
+          assert.equal(input, undefined)
+          return create ? 'create-keyring\n' : 'unlock-keyring\n'
+        }
+        assert.equal(input, key)
+        if (!create) throw Error('locked')
+        return 'ready'
+      },
+    })
+    if (create) assert.equal((await opening).status, 'ready')
+    else await assert.rejects(opening, /locked/)
+    assert.equal(calls, 2)
+    assert.ok(key.every(byte => byte === 0))
+  }
 })

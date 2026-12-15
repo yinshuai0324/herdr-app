@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { lookup } from 'node:dns/promises'
 import { isIP } from 'node:net'
 import { homedir } from 'node:os'
@@ -49,7 +49,22 @@ export function proxyStatus(snapshot) {
   return { connected, ip: ip || null, ...(!connected && error ? { error: error.trim() } : {}) }
 }
 
-export async function vmDesktop(operation, { owner, state, sshConfig, control, online, script }) {
+// Called under vm.lock only when the guest needs a new login keyring or a
+// previously managed one is locked. The credential survives image rebuilds.
+export function desktopKey(profile, owner, create, invoke = spawnSync) {
+  const id = createHash('sha256').update(JSON.stringify(['duodian-desktop-v1', profile, owner])).digest('hex')
+  const helper = join(baseFor(profile), 'runtime/keychain')
+  const call = (action, input) => invoke(helper, [action, id], { input, timeout: 8000, maxBuffer: 8192 })
+  const read = call('get')
+  if (read.status === 0 && read.stdout.length === 64 && /^[0-9a-f]+$/.test(read.stdout.toString())) return read.stdout
+  if (read.status !== 3) throw Error('无法读取 Mac 钥匙串，请解锁后重试。')
+  if (!create) throw Error('Mac 钥匙串中缺少此桌面的密钥，请恢复原钥匙串后重试。')
+  const key = Buffer.from(randomBytes(32).toString('hex'))
+  if (call('save', key).status !== 0) throw Error('无法将桌面密钥保存到 Mac 钥匙串。')
+  return key
+}
+
+export async function vmDesktop(operation, { owner, state, sshConfig, control, online, script, keyring }) {
   if (!owner || (state.profileId ?? state.guestUsername) !== owner || !state.ready) {
     throw Error('当前账号的虚拟环境尚未就绪。')
   }
@@ -57,7 +72,13 @@ export async function vmDesktop(operation, { owner, state, sshConfig, control, o
   if (operation === 'install' && !(await online())) throw Error('请先重连虚拟机代理，再安装桌面环境。')
   const prefix = operation === 'install' ? ['sudo', '-n'] : []
   const args = [...prefix, '/usr/bin/python3', '-I', '-c', script, operation]
-  const reply = await control(args, undefined, AbortSignal.timeout(operation === 'status' ? 12000 : 45000))
+  const signal = AbortSignal.timeout(operation === 'status' ? 12000 : 45000)
+  let reply = await control(args, undefined, signal)
+  if (operation === 'open' && ['create-keyring', 'unlock-keyring'].includes(reply.trim())) {
+    const key = keyring(reply.trim() === 'create-keyring')
+    try { reply = await control(args, key, signal) }
+    finally { key.fill(0) }
+  }
   if (operation === 'stop') return { status: 'done' }
   if (operation === 'install' || operation === 'status') {
     const job = JSON.parse(reply)
@@ -340,7 +361,7 @@ async function main() {
     await ctl('start', '--tty=false', '--timeout=5m', instance)
     startCallbackForwards(dirname(config))
   }
-  const lockTimeout = { 'ssh-agent': '2', 'enable-ssh-alias': '2', 'begin-image': '2', 'add-mapping': '20', 'remove-mapping': '20', 'disconnect-proxy': '20', 'account-proxy': '20', 'claude-token': '20', 'resize-disk': '20', 'resize-memory': '20', 'resize-cpus': '20' }
+  const lockTimeout = { desktop: '5', 'ssh-agent': '2', 'enable-ssh-alias': '2', 'begin-image': '2', 'add-mapping': '20', 'remove-mapping': '20', 'disconnect-proxy': '20', 'account-proxy': '20', 'claude-token': '20', 'resize-disk': '20', 'resize-memory': '20', 'resize-cpus': '20' }
   const lockArgs = (operation, ...params) => [
     '-k', '-t', lockTimeout[operation] ?? '540', join(cache, 'vm.lock'), process.execPath, fileURLToPath(import.meta.url),
     profile, 'locked-' + operation, ...params,
@@ -351,7 +372,8 @@ async function main() {
     process.exitCode = await boundedSetup('/usr/bin/lockf', lockArgs(action), env)
     return
   }
-  if (['download', 'select-account', 'logout', 'boot', 'mount', 'ensure', 'resize-disk', 'resize-memory', 'resize-cpus', 'begin-image', 'add-mapping', 'remove-mapping', 'enable-ssh-alias', 'ssh-agent'].includes(action)) {
+  if ((action === 'desktop' && args[0] === 'open') ||
+      ['download', 'select-account', 'logout', 'boot', 'mount', 'ensure', 'resize-disk', 'resize-memory', 'resize-cpus', 'begin-image', 'add-mapping', 'remove-mapping', 'enable-ssh-alias', 'ssh-agent'].includes(action)) {
     const p = locked(action, ...args)
     if (p.error) throw p.error
     process.exitCode = p.status ?? 1
@@ -417,9 +439,10 @@ exec /usr/bin/python3 "$file" read`
       undefined, AbortSignal.timeout(4500))
     return proxyStatus(snapshot)
   }
-  if (action === 'desktop') {
+  if (action === 'desktop' || action === 'locked-desktop') {
     if (args.length !== 1) throw Error('缺少桌面操作。')
     const reply = await vmDesktop(args[0], { owner, state, sshConfig, control: guestControl,
+      keyring: create => desktopKey(profile, owner, create),
       online: async () => (await currentProxy()).connected,
       script: await readFile(join(here, 'desktop-guest.py'), 'utf8') })
     console.log(JSON.stringify(reply))
@@ -692,7 +715,7 @@ trap - EXIT`
   if (action === 'disk-info' || action === 'locked-resize-disk') {
     if ((state.profileId ?? state.guestUsername) !== owner) throw new Error('虚拟环境用户不匹配。')
     if (action === 'locked-resize-disk' && args.length !== 1) throw new Error('请指定目标磁盘容量。')
-    const disk = await manageDisk({ ctl, instance, data, start, ensureFirewall },
+    const disk = await manageDisk({ ctl, instance, data, start, ensureFirewall, guestControl },
       action === 'locked-resize-disk' ? args[0] : undefined)
     if (action === 'locked-resize-disk') await restoreMappings()
     if (action === 'disk-info') disk.sshAgent = await vmSSHAgent(vmHome, state, 'status')

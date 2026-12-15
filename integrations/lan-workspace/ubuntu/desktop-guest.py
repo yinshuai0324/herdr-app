@@ -5,6 +5,9 @@ import os
 from pathlib import Path
 import secrets
 import shutil
+import socket
+import stat
+import struct
 import subprocess as sp
 import sys
 import time
@@ -12,17 +15,22 @@ import time
 UNIT = "duodian-desktop.service"
 INSTALL = "duodian-desktop-install.service"
 PROGRESS = Path("/run/duodian-desktop-install.json")
-ROOT = Path("/run/user") / str(os.getuid()) / "duodian-desktop"
+RUNTIME = Path("/run/user") / str(os.getuid())
+ROOT = RUNTIME / "duodian-desktop"
 RFB = ROOT / "rfb.sock"
 DISPLAY = ":97"
+SECRETS = "org.freedesktop.secrets"
+SERVICE = "/org/freedesktop/secrets"
+LOGIN = SERVICE + "/collection/login"
 TOOLS = ("Xtigervnc", "xfce4-session", "xfwm4", "xfce4-panel", "xfdesktop", "thunar",
-         "xfce4-terminal", "xauth", "xdpyinfo", "socat", "dbus-run-session")
+         "xfce4-terminal", "xauth", "xdpyinfo", "socat", "dbus-update-activation-environment",
+         "gnome-keyring-daemon", "busctl")
 PACKAGES = (
     "xfce4-session", "xfce4-panel", "xfce4-settings", "xfwm4", "xfdesktop4",
     "xfce4-appfinder", "xfce4-terminal", "thunar", "dbus-x11", "x11-xserver-utils",
     "xdg-user-dirs", "xdg-utils", "adwaita-icon-theme", "fonts-noto-cjk",
     "fonts-dejavu-core", "tigervnc-standalone-server", "xauth", "x11-utils",
-    "socat", "epiphany-browser",
+    "socat", "epiphany-browser", "dbus-user-session", "gnome-keyring", "libsecret-1-0",
 )
 QUIET = dict(stdout=sp.DEVNULL, stderr=sp.DEVNULL, stdin=sp.DEVNULL)
 
@@ -108,6 +116,80 @@ def install():
         raise
 
 
+def desktop_bus():
+    # SSH and systemd can have different environments. Xfce and all activated
+    # applications must use the same user bus as the Secret Service.
+    os.environ.update(XDG_RUNTIME_DIR=str(RUNTIME), DBUS_SESSION_BUS_ADDRESS="unix:path=" + str(RUNTIME / "bus"),
+                      GNOME_KEYRING_CONTROL=str(RUNTIME / "keyring"))
+
+
+def bus(*args):
+    reply = sp.check_output(["busctl", "--user", "--json=short", "--timeout=4s", *args],
+                            stderr=sp.DEVNULL, timeout=5)
+    if reply.strip():
+        return json.loads(reply)["data"]
+
+
+def default_collection():
+    return bus("call", SECRETS, SERVICE, "org.freedesktop.Secret.Service", "ReadAlias", "s", "default")[0]
+
+
+def locked():
+    return bus("get-property", SECRETS, LOGIN, "org.freedesktop.Secret.Collection", "Locked")
+
+
+def unlock_login(password):
+    # Use GNOME Keyring's PAM login operation on the running daemon. Running
+    # another daemon with --unlock can leave the actual D-Bus owner locked.
+    path = RUNTIME / "keyring/control"
+    info = path.lstat()
+    if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid():
+        raise RuntimeError("无法确认桌面密钥环服务的身份。")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(5)
+        client.connect(str(path))
+        _, uid, _ = struct.unpack("3i", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        if uid != os.getuid():
+            raise RuntimeError("桌面密钥环服务不属于当前用户。")
+        # GNOME gkd-control: credentials byte, frame size, OP_UNLOCK, string length.
+        client.sendall(bytes(1))
+        client.sendall(struct.pack("!III", 12 + len(password), 1, len(password)) + password)
+        if client.recv(8, socket.MSG_WAITALL) != struct.pack("!II", 8, 0):
+            raise RuntimeError("无法解锁桌面密钥环，已保留原有凭据。")
+
+
+def prepare_keyring():
+    data = Path.home() / ".local/share"
+    marker = data / "duodian-desktop/managed-login-v1"
+    default = default_collection()
+    if default not in ("/", LOGIN):
+        return
+    collections = bus("get-property", SECRETS, SERVICE, "org.freedesktop.Secret.Service", "Collections")
+    managed = marker.is_file()
+    if not managed:
+        # Leave existing user-created keyrings (including locked ones) to
+        # the native desktop prompter. Never reset them or change their alias.
+        if default != "/" or set(collections) - {SERVICE + "/collection/session"} or any(
+                (data / "keyrings").glob("*.keyring")):
+            return
+    if LOGIN not in collections or locked():
+        password = sys.stdin.buffer.read(65)
+        if not password:
+            return "unlock-keyring" if managed else "create-keyring"
+        if len(password) != 64 or not all(c in b"0123456789abcdef" for c in password):
+            raise RuntimeError("桌面密钥环密钥无效。")
+        if not managed:
+            marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            marker.touch(mode=0o600, exist_ok=False)
+        unlock_login(password)
+        if locked() is not False:
+            raise RuntimeError("桌面密钥环仍处于锁定状态。")
+    if default_collection() == "/":
+        bus("call", SECRETS, SERVICE, "org.freedesktop.Secret.Service", "SetAlias", "so", "default", LOGIN)
+    if default_collection() != LOGIN:
+        raise RuntimeError("无法确认桌面的默认密钥环。")
+
+
 def session():
     # Only a private Unix socket is exposed to the SSH viewer, never a TCP port.
     os.environ.update(DISPLAY=DISPLAY, XAUTHORITY=str(ROOT / "Xauthority"),
@@ -129,10 +211,13 @@ def session():
         time.sleep(.1)
     else:
         raise RuntimeError("虚拟显示器启动超时。")
+    # Only publish display settings to activated apps, never the whole SSH environment.
+    run("dbus-update-activation-environment", "--systemd", "DISPLAY", "XAUTHORITY",
+        "XDG_SESSION_TYPE", "XDG_CURRENT_DESKTOP", "GNOME_KEYRING_CONTROL")
     # Leave application selection and installation entirely to the user.
     desktop = sp.Popen(["/bin/sh", "-ec", """
       if test -r /etc/profile.d/duodian-network.sh; then . /etc/profile.d/duodian-network.sh; fi
-      exec dbus-run-session -- /usr/bin/xfce4-session
+      exec /usr/bin/xfce4-session
     """])
     while desktop.poll() is None:
         if server.poll() is not None:
@@ -153,6 +238,7 @@ def main(action):
     if action == "status":
         print(json.dumps(status()))
         return
+    desktop_bus()
     if action == "session":
         session()
         return
@@ -168,6 +254,14 @@ def main(action):
         if status()["status"] != "installed":
             raise RuntimeError("请先在「设置 → 虚拟机」完成桌面环境安装。")
         if not active(UNIT):
+            try:
+                run("systemctl", "--user", "start", "gnome-keyring-daemon.service", timeout=6)
+                request = prepare_keyring()
+            except (OSError, sp.SubprocessError, ValueError, KeyError, IndexError) as error:
+                raise RuntimeError("无法连接桌面密钥环，请检查用户会话后重试。") from error
+            if request:
+                print(request)
+                return
             RFB.unlink(missing_ok=True)
             service(UNIT, "session")
         for _ in range(120):

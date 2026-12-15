@@ -34,6 +34,15 @@ const VM_ALLOCATIONS = {
   "resize-memory": { title: "虚拟机内存", key: "memoryGiB", max: "maxMemoryGiB", unit: "GiB", label: "内存大小（GiB）", placeholder: "输入内存大小" },
 };
 
+function diskSummary({ capacityGiB, availableBytes }) {
+  const capacity = `当前容量 ${capacityGiB} GiB`;
+  if (!Number.isSafeInteger(availableBytes) || availableBytes < 0) return capacity;
+  const mib = availableBytes / 1024 ** 2;
+  const free = mib >= 1024 ? `${Math.round(mib / 1024 * 10) / 10} GiB`
+    : mib > 0 && mib < 1 ? "不足 1 MiB" : `${Math.floor(mib)} MiB`;
+  return `${capacity} · 剩余 ${free}`;
+}
+
 export default class Settings extends View {
   init(_props, cx) {
     const dialog = props()?.dialog;
@@ -1177,7 +1186,9 @@ export default class Settings extends View {
     cx.notify();
     cx.spawn(async cx => {
       try {
+        const wasInstalling = this.desktop?.status === "installing";
         this.desktop = await this.vmCommand("desktop", install ? "install" : "status");
+        if (wasInstalling && this.desktop.status === "installed") this.readResources(cx);
       } catch (e) {
         this.desktop = { status: install ? "error" : "unavailable", message: e.message };
       } finally {
@@ -1375,7 +1386,7 @@ export default class Settings extends View {
     if (info) {
       panel.child(div().text_size(12.5).text_color(t.muted).child(allocation
         ? `当前分配 ${info[allocation.key]} ${allocation.unit}，可选 1 至 ${info[allocation.max]} ${allocation.unit}`
-        : `当前容量 ${info.capacityGiB} GiB`));
+        : diskSummary(info)));
       if (!applying) {
         const label = allocation ? allocation.label : pending ? `目标总容量 ${pending} GiB` : "目标总容量（GiB）";
         panel.child(v_flex().gap(6).child(div().text_size(13).child(label))
@@ -1481,7 +1492,7 @@ export default class Settings extends View {
     const resources = this.group(t, "虚拟机资源", [
       allocationRow("resize-cpus", "st-vm-cpus"),
       allocationRow("resize-memory", "st-vm-memory"),
-      this.row(t, "虚拟磁盘", info ? `当前容量 ${info.capacityGiB} GiB` : reading, diskAction),
+      this.row(t, "虚拟磁盘", info ? diskSummary(info) : reading, diskAction),
       this.desktopRow(t, busy),
       this.row(t, "目录映射", "在虚拟环境中读写选定的 Mac 文件夹。",
         this.button(t, "st-vm-mappings", "管理", (_e, cx) => {
