@@ -434,7 +434,10 @@ test("desktop install is opt-in and the separate viewer opens only on request", 
     const calls: string[][] = [];
     let result = { status: "missing" };
     view.resources = { vmStatus: "Running" };
-    view.vmCommand = async (...args: string[]) => { calls.push(args); return result; };
+    view.vmCommand = async (...args: string[]) => {
+      calls.push(args);
+      return args[0] === "disk-info" ? { ...view.resources, availableBytes: 1024 ** 3 } : result;
+    };
     let job: Promise<void> | undefined;
     const cx = { notify() {}, spawn(task: (cx: unknown) => Promise<void>) { job = task(cx); } };
     const button = (id: string) => control(view.virtualMachine({}), "st-vm-desktop-" + id);
@@ -453,12 +456,15 @@ test("desktop install is opt-in and the separate viewer opens only on request", 
     expect(control(view.virtualMachine({}), "st-image-update")).toBeUndefined();
     result = { status: "installed" };
     view.refreshDesktop(cx);
-    await job;
+    // Installing the desktop re-reads VM resources and refreshes desktop status.
+    let previous;
+    do { previous = job; await previous; } while (previous !== job);
+    expect(view.resources.availableBytes).toBe(1024 ** 3);
     expect(commands.length).toBe(before);
     expect(button("install")).toBeUndefined();
     button("view")!.click!(null, cx);
     expect(commands.slice(before)).toEqual(["openVmDesktop"]);
-    expect(calls.map(c => c[1])).toEqual(["status", "install", "status"]);
+    expect(calls).toEqual([["desktop", "status"], ["desktop", "install"], ["desktop", "status"], ["disk-info"], ["desktop", "status"]]);
     view.resources.vmStatus = "Stopped";
     expect(button("view")).toBeUndefined();
     expect(button("install")).toBeUndefined();
@@ -466,6 +472,60 @@ test("desktop install is opt-in and the separate viewer opens only on request", 
     expect(menu).not.toMatch(/Cindy|openVmDesktop|桌面版/);
   } finally { record = false; commands.splice(before); }
 });
+
+for (const [edition, label] of [["global", "安装国际版"], ["cn", "安装大陆版"]]) {
+  test(`Cindy ${label} installs only on demand and remains trackable after reopening Settings`, async () => {
+    record = true;
+    try {
+      const calls: string[][] = [];
+      let cindy = { status: "installing", message: "正在下载 · 45%" };
+      let job: Promise<void> | undefined;
+      const cx = { notify() {}, spawn(task: (cx: unknown) => Promise<void>) { job = task(cx); } };
+      const settings = () => {
+        const view = new Settings();
+        view.resources = { vmStatus: "Running", cpus: 2, maxCpus: 8, memoryGiB: 4, maxMemoryGiB: 16 };
+        view.vmCommand = async (...args: string[]) => {
+          calls.push(args);
+          return args[0] === "disk-info" ? view.resources : { status: "installed", cindy };
+        };
+        return view;
+      };
+      const view = settings();
+      const id = "st-vm-install-cindy-" + edition;
+      view.desktop = { status: "missing" };
+      expect(control(view.virtualMachine({}), id)).toBeUndefined();
+      view.desktop = { status: "installed", cindy: { status: "missing" } };
+      const button = control(view.virtualMachine({}), id)!;
+      expect(button.items).toContain(label);
+      expect(calls).toEqual([]);
+      button.click!(null, cx);
+      button.click!(null, cx);
+      await job;
+      const reopened = settings();
+      reopened.refreshDesktop(cx);
+      await job;
+      const ongoing = reopened.virtualMachine({});
+      expect(Array.from(renderedItems(ongoing))).toContain(cindy.message);
+      for (const button of ["st-vm-install-cindy-global", "st-vm-install-cindy-cn", "st-vm-resources", "st-vm-grow", "st-image-update"]) {
+        expect(control(ongoing, button)).toBeUndefined();
+      }
+      cindy = { status: "installed", message: "已" + label + " 1.0.1" };
+      reopened.refreshDesktop(cx);
+      let previous;
+      do { previous = job; await previous; } while (previous !== job);
+      expect(Array.from(renderedItems(reopened.virtualMachine({})))).toContain(cindy.message);
+      expect(calls).toEqual([["desktop", "install-cindy-" + edition], ["desktop", "status"],
+        ["desktop", "status"], ["disk-info"], ["desktop", "status"]]);
+      reopened.vmCommand = async () => { throw Error("请先重连虚拟机代理，再安装 Cindy。"); };
+      control(reopened.virtualMachine({}), id)!.click!(null, cx);
+      await job;
+      expect(reopened.desktop.status).toBe("installed");
+      expect(reopened.desktop.cindy.status).toBe("error");
+      expect(control(reopened.virtualMachine({}), "st-vm-desktop-view")).toBeDefined();
+      expect(control(reopened.virtualMachine({}), id)).toBeDefined();
+    } finally { record = false; }
+  });
+}
 
 test("desktop status failures can be checked again without starting an installation", async () => {
   record = true;
@@ -505,17 +565,13 @@ test("CPU, memory and disk settings open confirmation dialogs before changing th
     control(resources, "st-vm-mappings-row")!.click!(null, {});
     expect(openedOverlays.pop()).toEqual({ mod: "frame-settings", kind: "dialog", modal: true,
       width: 540, props: { dialog: "directory-mappings" } });
-    expect(Array.from(renderedItems(resources))).toContain("当前分配 2 核");
-    const cpu = control(resources, "st-vm-cpus");
-    expect(cpu?.items).toContain("调整");
-    cpu!.click!(null, {});
+    expect(Array.from(renderedItems(resources))).toContain("当前分配 2 核 CPU · 2 GiB 内存");
+    expect(Array.from(renderedItems(resources)).filter(item => item === "调整")).toHaveLength(1);
+    const allocation = control(resources, "st-vm-resources");
+    expect(allocation?.items).toContain("调整");
+    allocation!.click!(null, {});
     expect(openedOverlays.pop()).toEqual({ mod: "frame-settings", kind: "dialog", modal: true,
-      width: 390, props: { dialog: "resize-cpus" } });
-    const memory = control(resources, "st-vm-memory");
-    expect(memory?.items).toContain("调整");
-    memory!.click!(null, {});
-    expect(openedOverlays.pop()).toEqual({ mod: "frame-settings", kind: "dialog", modal: true,
-      width: 390, props: { dialog: "resize-memory" } });
+      width: 390, props: { dialog: "resize-resources" } });
     const button = control(resources, "st-vm-grow");
     expect(button?.items).toContain("扩容");
     expect(control(settings, "st-vm-confirm")).toBeUndefined();
@@ -608,52 +664,70 @@ test("SSH Agent switch loads immediately, retries a failed load, and works with 
   } finally { record = false; }
 });
 
-test("CPU adjustments wait for other VM operations and a stopped guest only needs Save", () => {
+test("CPU and memory adjustments wait for other VM operations and a stopped guest only needs Save", () => {
   record = true;
   try {
     const view = new Settings();
-    view.resizeAction = "resize-cpus";
-    view.resources = { cpus: 2, maxCpus: 8, vmStatus: "Stopped" };
-    expect(control(view.virtualMachine({}), "st-vm-cpus")).toBeDefined();
+    view.resizeAction = "resize-resources";
+    view.resourceInputs = { cpus: {}, memoryGiB: {} };
+    view.resources = { cpus: 2, maxCpus: 8, memoryGiB: 4, maxMemoryGiB: 16, vmStatus: "Stopped" };
+    expect(control(view.virtualMachine({}), "st-vm-resources")).toBeDefined();
     const dialog = view.capacityDialog({});
     expect(control(dialog, "st-vm-confirm")?.items).toContain("保存");
     expect(Array.from(renderedItems(dialog))).toContain("下次启动虚拟机时生效。");
     view.resources.pendingGiB = 30;
-    expect(control(view.virtualMachine({}), "st-vm-cpus")).toBeUndefined();
+    expect(control(view.virtualMachine({}), "st-vm-resources")).toBeUndefined();
     view.resources.pendingGiB = null;
     view.desktop = { status: "installing" };
-    expect(control(view.virtualMachine({}), "st-vm-cpus")).toBeUndefined();
+    expect(control(view.virtualMachine({}), "st-vm-resources")).toBeUndefined();
     view.desktop = null;
     view.imageJob = { status: "running" };
-    expect(control(view.virtualMachine({}), "st-vm-cpus")).toBeUndefined();
+    expect(control(view.virtualMachine({}), "st-vm-resources")).toBeUndefined();
   } finally { record = false; }
 });
 
-for (const [action, unit] of [["resize-memory", "GiB"], ["resize-cpus", "核"]]) {
-  test(`${action} validates the size and sends only guest panes and the displayed VM state`, async () => {
+for (const changes of [{ cpus: 4, memoryGiB: 8 }, { cpus: 4 }, { memoryGiB: 8 }]) {
+  test(`one confirmation sends only changed resources ${JSON.stringify(changes)} and only guest panes`, async () => {
     const view = new Settings();
-    view.resizeAction = action;
-    view.resources = { cpus: 2, maxCpus: 8, memoryGiB: 2, maxMemoryGiB: 8, vmStatus: "Running" };
-    let value = "9", closes = 0;
+    view.resizeAction = "resize-resources";
+    const resources = { cpus: 2, maxCpus: 8, memoryGiB: 4, maxMemoryGiB: 16, vmStatus: "Running" };
+    const field = () => {
+      let text = "";
+      return { value: () => text, set_value(value: string) { text = value; }, focus() {} };
+    };
+    const cpus = field(), memoryGiB = field();
+    view.resourceInputs = { cpus, memoryGiB };
+    let closes = 0;
     const calls: string[][] = [];
-    view.sizeInput = { value: () => value };
     view.close = () => { closes++; };
-    view.vmCommand = async (...args: string[]) => { calls.push(args); return { cpus: 4, memoryGiB: 4 }; };
+    view.vmCommand = async (...args: string[]) => {
+      if (args[0] === "disk-info") return resources;
+      calls.push(args);
+      return { ...resources, ...changes };
+    };
     let job: Promise<void> | undefined;
     const context = { notify() {}, spawn(task: (cx: unknown) => Promise<void>) { job = task(context); } };
-    view.applySize(context);
-    expect(view.resourceError).toContain(`1 至 8 ${unit}`);
-    expect(calls).toEqual([]);
-    value = "2";
+    view.readResources(context);
+    await job;
+    expect([cpus.value(), memoryGiB.value()]).toEqual(["2", "4"]);
     view.applySize(context);
     expect(closes).toBe(1);
+    cpus.set_value("9");
+    view.applySize(context);
+    expect(view.resourceError).toContain("1 至 8 核");
+    cpus.set_value("4");
+    memoryGiB.set_value("17");
+    view.applySize(context);
+    expect(view.resourceError).toContain("1 至 16 GiB");
     expect(calls).toEqual([]);
-    value = "4";
+    const target = { ...resources, ...changes };
+    cpus.set_value(String(target.cpus));
+    memoryGiB.set_value(String(target.memoryGiB));
     view.applySize(context);
     view.applySize(context);
     await job;
-    expect(calls).toEqual([[action, "4", "Running", JSON.stringify({ p1: "t1", p3: "t3" })]]);
-    expect(disk.toasts.at(-1).title).toContain(`已调整为 4 ${unit}`);
+    expect(calls).toEqual([["resize-resources", JSON.stringify(changes), "Running", JSON.stringify({ p1: "t1", p3: "t3" })]]);
+    expect(disk.toasts.at(-1).title).toContain(`${target.cpus} 核 CPU · ${target.memoryGiB} GiB 内存`);
     expect(closes).toBe(2);
   });
 }

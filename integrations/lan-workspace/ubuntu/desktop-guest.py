@@ -1,8 +1,12 @@
-"""On-demand Xfce desktop for the current account's Ubuntu VM."""
+"""On-demand Xfce desktop and Cindy installation in the current Ubuntu VM."""
+import base64
 import fcntl
+import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import socket
@@ -10,11 +14,18 @@ import stat
 import struct
 import subprocess as sp
 import sys
+import tempfile
 import time
 
 UNIT = "duodian-desktop.service"
 INSTALL = "duodian-desktop-install.service"
+INSTALL_LOCK = Path("/run/duodian-desktop-install.lock")
 PROGRESS = Path("/run/duodian-desktop-install.json")
+CINDY_INSTALL = "duodian-cindy-install.service"
+CINDY_PROGRESS = Path("/run/duodian-cindy-install.json")
+CINDY_RECEIPT = Path("/var/lib/duodian-cindy.json")
+CINDY_HOST = "app-build-apk.oss-cn-shenzhen.aliyuncs.com"
+CINDY_EDITIONS = {"global": "国际版", "cn": "大陆版"}
 RUNTIME = Path("/run/user") / str(os.getuid())
 ROOT = RUNTIME / "duodian-desktop"
 RFB = ROOT / "rfb.sock"
@@ -42,7 +53,8 @@ def run(*cmd, timeout=15):
 def service(unit, action):
     source = sys.orig_argv[sys.orig_argv.index("-c") + 1]
     user = ["--user"] if unit == UNIT else []
-    run("systemd-run", *user, "--collect", "--quiet", "--unit=" + unit,
+    # Keep dpkg-query format fields in the Python source literal.
+    run("systemd-run", *user, "--collect", "--quiet", "--expand-environment=no", "--unit=" + unit,
         "--property=Type=exec", "--property=StandardOutput=null", "--property=StandardError=null",
         "/usr/bin/python3", "-I", "-c", source, action)
 
@@ -56,12 +68,12 @@ def installed():
     return all(shutil.which(tool, path="/usr/bin:/bin") for tool in TOOLS)
 
 
-def progress(status, message):
+def progress(status, message, path=PROGRESS):
     # Store only fixed labels. Settings can be closed while apt is running.
-    temp = PROGRESS.with_suffix(".tmp")
+    temp = path.with_suffix(".tmp")
     temp.write_text(json.dumps(dict(status=status, message=message)))
     temp.chmod(0o644)
-    temp.replace(PROGRESS)
+    temp.replace(path)
 
 
 def status():
@@ -80,11 +92,13 @@ def status():
 
 def begin_install():
     # A named system service keeps the install alive across window/SSH closure.
-    with open("/run/duodian-desktop-install.lock", "a") as lock:
+    with INSTALL_LOCK.open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         current = status()
         if current["status"] in ("installed", "installing"):
             return current
+        if active(CINDY_INSTALL):
+            raise RuntimeError("正在安装 Cindy，请稍后重试。")
         if shutil.disk_usage("/").free < 2 * 1024**3:
             raise RuntimeError("虚拟磁盘剩余空间不足，请先预留 2 GiB。")
         progress("installing", "正在准备安装…")
@@ -92,10 +106,14 @@ def begin_install():
         return dict(status="installing", message="正在准备安装…")
 
 
-def install():
+def apt_command():
     os.environ.update(DEBIAN_FRONTEND="noninteractive", NEEDRESTART_MODE="l")
-    apt = ["apt-get", "-o", "Acquire::Retries=2", "-o", "Acquire::Languages=none",
-           "-o", "Acquire::http::Timeout=30", "-o", "DPkg::Lock::Timeout=60"]
+    return ["apt-get", "-o", "Acquire::Retries=2", "-o", "Acquire::Languages=none",
+            "-o", "Acquire::http::Timeout=30", "-o", "DPkg::Lock::Timeout=60"]
+
+
+def install():
+    apt = apt_command()
     stage = "更新 Ubuntu 软件索引"
     try:
         progress("installing", "正在更新 Ubuntu 软件索引…")
@@ -113,6 +131,127 @@ def install():
         PROGRESS.unlink(missing_ok=True)
     except (RuntimeError, sp.SubprocessError, OSError):
         progress("error", stage + "失败，请检查虚拟机网络和磁盘空间后重试。")
+        raise
+
+
+def package_version(package):
+    result = sp.run(["dpkg-query", "-W", "-f=${db:Status-Status} ${Version}", package],
+                    capture_output=True, text=True, timeout=8)
+    if result.returncode == 0 and result.stdout.startswith("installed "):
+        return result.stdout.split()[1]
+
+
+def cindy_status():
+    try:
+        job = json.loads(CINDY_PROGRESS.read_text())
+    except FileNotFoundError:
+        job = {}
+    if active(CINDY_INSTALL):
+        return job if job.get("status") == "installing" else dict(status="installing", message="正在完成安装…")
+    if job.get("status") == "error":
+        return job
+    if job.get("status") == "installing":
+        return dict(status="error", message="安装已中断，请重新选择版本。")
+    # Two editions can share the same Debian package name. Don't infer an
+    # edition from the package name when Cindy was installed outside Settings.
+    try:
+        receipt = json.loads(CINDY_RECEIPT.read_text())
+    except (FileNotFoundError, ValueError):
+        receipt = {}
+    version = package_version(receipt.get("package", "cindy"))
+    if not version:
+        return dict(status="missing")
+    edition = CINDY_EDITIONS.get(receipt.get("edition"), "") if receipt.get("version") == version else ""
+    return dict(status="installed", message=f"已安装{edition} {version}")
+
+
+def begin_cindy(edition):
+    with INSTALL_LOCK.open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if status()["status"] != "installed":
+            raise RuntimeError("请先完成桌面环境安装。")
+        if active(CINDY_INSTALL):
+            return cindy_status()
+        if sp.check_output(["dpkg", "--print-architecture"], text=True, timeout=5).strip() != "arm64":
+            raise RuntimeError("Cindy 安装包仅支持 ARM64 虚拟机。")
+        message = f"正在准备安装{CINDY_EDITIONS[edition]}…"
+        progress("installing", message, CINDY_PROGRESS)
+        service(CINDY_INSTALL, "cindy-worker-" + edition)
+        return dict(status="installing", message=message)
+
+
+def download_cindy(edition, dest):
+    # The privileged worker only contacts the built-in OSS host. Never follow
+    # redirects or use a URL supplied by a mod, shell or clipboard.
+    connection = http.client.HTTPSConnection(CINDY_HOST, timeout=45)
+    try:
+        connection.request("GET", f"/c/other/cindy-{edition}-arm64.deb", headers={"Cache-Control": "no-cache"})
+        with connection.getresponse() as response:
+            if response.status == 404:
+                raise RuntimeError(f"{CINDY_EDITIONS[edition]}安装包尚未上传。")
+            if response.status != 200:
+                raise RuntimeError(f"下载安装包失败（HTTP {response.status}），请稍后重试。")
+            total = response.length
+            if not total:
+                raise RuntimeError("无法确认安装包大小，请检查 OSS 文件。")
+            if total >= shutil.disk_usage(dest.parent).free:
+                raise RuntimeError("虚拟磁盘剩余空间不足。")
+            checksum = hashlib.md5(usedforsecurity=False)
+            received, last = 0, 0
+            with dest.open("xb") as output:
+                while chunk := response.read(512 * 1024):
+                    output.write(chunk)
+                    checksum.update(chunk)
+                    received += len(chunk)
+                    if time.monotonic() - last >= 1:
+                        progress("installing", f"正在下载{CINDY_EDITIONS[edition]} · {received * 100 // total}%", CINDY_PROGRESS)
+                        last = time.monotonic()
+            md5 = response.getheader("Content-MD5")
+            if received != total or (md5 and md5 != base64.b64encode(checksum.digest()).decode()):
+                raise RuntimeError("安装包下载不完整，请重试。")
+    finally:
+        connection.close()
+
+
+def install_cindy(edition):
+    name = CINDY_EDITIONS[edition]
+    stage = "下载" + name
+    try:
+        with tempfile.TemporaryDirectory(prefix="duodian-cindy-", dir="/var/tmp") as folder:
+            deb = Path(folder) / "cindy.deb"
+            progress("installing", f"正在{stage}…", CINDY_PROGRESS)
+            download_cindy(edition, deb)
+            stage = "校验" + name + "安装包"
+            progress("installing", f"正在{stage}…", CINDY_PROGRESS)
+            def field(key):
+                return sp.check_output(["dpkg-deb", "-f", deb, key], text=True, timeout=20).strip()
+            package, version = field("Package"), field("Version")
+            if not re.fullmatch(r"cindy(?:[-.][a-z0-9][a-z0-9.+-]*)?", package) or not version or field("Architecture") != "arm64":
+                raise RuntimeError("安装包不匹配，请上传 Cindy 的 ARM64 版 .deb 文件。")
+            # Give _apt read-only access to this one package. Both the file
+            # and its temporary parent remain owned by root.
+            deb.chmod(0o644)
+            deb.parent.chmod(0o755)
+            stage = "安装" + name
+            progress("installing", f"正在{stage}及依赖…", CINDY_PROGRESS)
+            # The two editions share a package name but ship independently.
+            # APT refuses -y when the selected edition has a lower version.
+            apt = [*apt_command(), "-y", "--no-remove", "--reinstall"]
+            current = package_version(package)
+            if current and current != version and sp.run(
+                    ["dpkg", "--compare-versions", current, "gt", version], timeout=5, **QUIET).returncode == 0:
+                apt.append("--allow-downgrades")
+            run(*apt, "install", str(deb), timeout=None)
+            if package_version(package) != version:
+                raise RuntimeError("未检测到目标版本，请检查安装包后重试。")
+            temp = CINDY_RECEIPT.with_suffix(".tmp")
+            temp.write_text(json.dumps(dict(edition=edition, package=package, version=version)))
+            temp.chmod(0o644)
+            temp.replace(CINDY_RECEIPT)
+            CINDY_PROGRESS.unlink(missing_ok=True)
+    except (RuntimeError, sp.SubprocessError, http.client.HTTPException, OSError) as error:
+        message = str(error) if isinstance(error, RuntimeError) else stage + "失败，请检查网络、磁盘空间和软件依赖后重试。"
+        progress("error", message, CINDY_PROGRESS)
         raise
 
 
@@ -234,9 +373,19 @@ def main(action):
         if action == "install-worker":
             install()
             return
+        for edition in CINDY_EDITIONS:
+            if action == "install-cindy-" + edition:
+                print(json.dumps(dict(status="installed", cindy=begin_cindy(edition))))
+                return
+            if action == "cindy-worker-" + edition:
+                install_cindy(edition)
+                return
         raise RuntimeError("请使用当前虚拟机用户打开桌面。")
     if action == "status":
-        print(json.dumps(status()))
+        desktop = status()
+        if desktop["status"] == "installed":
+            desktop["cindy"] = cindy_status()
+        print(json.dumps(desktop))
         return
     desktop_bus()
     if action == "session":

@@ -186,6 +186,34 @@ test('desktop status and viewing never invoke the privileged installer', async (
   await assert.rejects(vmDesktop('status', { ...options, control: async () => '{}' }), /无法读取/)
 })
 
+test('Cindy accepts only explicit edition installs with a ready account and a verified proxy', async () => {
+  const calls = []
+  const options = {
+    owner: 'alice', state: { profileId: 'alice', ready: true }, script: 'source',
+    online: async () => false,
+    control: async args => {
+      calls.push([args[0], args.at(-1)])
+      return JSON.stringify({ status: 'installed', cindy: { status: 'installing', message: '正在下载国际版 · 32%' } })
+    },
+  }
+  for (const operation of ['install-cindy-global', 'install-cindy-cn']) {
+    await assert.rejects(vmDesktop(operation, options), /代理/)
+    await assert.rejects(vmDesktop(operation, { ...options, owner: 'bob' }), /当前账号/)
+  }
+  for (const operation of ['install-cindy-unknown', 'cindy-worker-cn', 'https://example.org/a.deb']) {
+    await assert.rejects(vmDesktop(operation, options), /未知/)
+  }
+  assert.deepEqual(calls, [])
+  const online = { ...options, online: async () => true }
+  for (const operation of ['install-cindy-global', 'install-cindy-cn', 'status']) {
+    const result = await vmDesktop(operation, online)
+    assert.equal(result.status, 'installed')
+    assert.equal(result.cindy.message, '正在下载国际版 · 32%')
+  }
+  assert.deepEqual(calls, [['sudo', 'install-cindy-global'], ['sudo', 'install-cindy-cn'], ['/usr/bin/python3', 'status']])
+  await assert.rejects(vmDesktop('install-cindy-cn', { ...online, control: async () => '{"status":"installed"}' }), /状态/)
+})
+
 test('disconnecting a legacy viewer never sends a guest command and reopening reuses the desktop', async () => {
   const operations = []
   const options = {

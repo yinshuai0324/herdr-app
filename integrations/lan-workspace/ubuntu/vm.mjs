@@ -13,7 +13,7 @@ import { accountStore, baseFor, save, vmHomeFor } from './account-store.mjs'
 import { ensureProject } from './live-share.mjs'
 import { checkOverlap, directoryMapping, mappingTarget, mountDirectory } from './directory-mappings.mjs'
 import { startCallbackForwards } from './callback-forwards.mjs'
-import { resizeCpus, resizeMemory, withMemoryRestart } from './memory.mjs'
+import { resizeCpus, resizeMemory, resizeResources, withMemoryRestart } from './memory.mjs'
 import { manageDisk } from './disk.mjs'
 import { prepareImage, matchesDigest } from './image-cache.mjs'
 import { imageUpdate } from './image-update.mjs'
@@ -64,15 +64,23 @@ export function desktopKey(profile, owner, create, invoke = spawnSync) {
   return key
 }
 
+const cindyInstalls = ['install-cindy-global', 'install-cindy-cn']
+
+function desktopJob(job) {
+  if (!['installed', 'installing', 'missing', 'error'].includes(job?.status)) throw Error('无法读取桌面环境状态。')
+  return { status: job.status, ...(typeof job.message === 'string' ? { message: job.message.slice(0, 160) } : {}) }
+}
+
 export async function vmDesktop(operation, { owner, state, sshConfig, control, online, script, keyring }) {
   if (!owner || (state.profileId ?? state.guestUsername) !== owner || !state.ready) {
     throw Error('当前账号的虚拟环境尚未就绪。')
   }
   // A legacy viewer may still request "stop". Disconnecting is local only.
   if (operation === 'stop') return { status: 'done' }
-  if (!['status', 'install', 'open'].includes(operation)) throw Error('未知的桌面操作。')
-  if (operation === 'install' && !(await online())) throw Error('请先重连虚拟机代理，再安装桌面环境。')
-  const prefix = operation === 'install' ? ['sudo', '-n'] : []
+  const install = operation === 'install' || cindyInstalls.includes(operation)
+  if (!install && !['status', 'open'].includes(operation)) throw Error('未知的桌面操作。')
+  if (install && !(await online())) throw Error('请先重连虚拟机代理，再安装' + (operation === 'install' ? '桌面环境。' : ' Cindy。'))
+  const prefix = install ? ['sudo', '-n'] : []
   const args = [...prefix, '/usr/bin/python3', '-I', '-c', script, operation]
   const signal = AbortSignal.timeout(operation === 'status' ? 12000 : 45000)
   let reply = await control(args, undefined, signal)
@@ -81,10 +89,11 @@ export async function vmDesktop(operation, { owner, state, sshConfig, control, o
     try { reply = await control(args, key, signal) }
     finally { key.fill(0) }
   }
-  if (operation === 'install' || operation === 'status') {
+  if (install || operation === 'status') {
     const job = JSON.parse(reply)
-    if (!['installed', 'installing', 'missing', 'error'].includes(job?.status)) throw Error('无法读取桌面环境状态。')
-    return { status: job.status, ...(typeof job.message === 'string' ? { message: job.message.slice(0, 160) } : {}) }
+    const result = desktopJob(job)
+    if (job.cindy || cindyInstalls.includes(operation)) result.cindy = desktopJob(job.cindy)
+    return result
   }
   if (reply.trim() !== 'ready') throw Error('未能打开虚拟机桌面。')
   return { status: 'ready', sshConfig }
@@ -362,7 +371,7 @@ async function main() {
     await ctl('start', '--tty=false', '--timeout=5m', instance)
     startCallbackForwards(dirname(config))
   }
-  const lockTimeout = { desktop: '5', 'ssh-agent': '2', 'enable-ssh-alias': '2', 'begin-image': '2', 'add-mapping': '20', 'remove-mapping': '20', 'disconnect-proxy': '20', 'account-proxy': '20', 'claude-token': '20', 'resize-disk': '20', 'resize-memory': '20', 'resize-cpus': '20' }
+  const lockTimeout = { desktop: '5', 'ssh-agent': '2', 'enable-ssh-alias': '2', 'begin-image': '2', 'add-mapping': '20', 'remove-mapping': '20', 'disconnect-proxy': '20', 'account-proxy': '20', 'claude-token': '20', 'resize-disk': '20', 'resize-memory': '20', 'resize-cpus': '20', 'resize-resources': '20' }
   const lockArgs = (operation, ...params) => [
     '-k', '-t', lockTimeout[operation] ?? '540', join(cache, 'vm.lock'), process.execPath, fileURLToPath(import.meta.url),
     profile, 'locked-' + operation, ...params,
@@ -373,8 +382,8 @@ async function main() {
     process.exitCode = await boundedSetup('/usr/bin/lockf', lockArgs(action), env)
     return
   }
-  if ((action === 'desktop' && args[0] === 'open') ||
-      ['download', 'select-account', 'logout', 'boot', 'mount', 'ensure', 'resize-disk', 'resize-memory', 'resize-cpus', 'begin-image', 'add-mapping', 'remove-mapping', 'enable-ssh-alias', 'ssh-agent'].includes(action)) {
+  if ((action === 'desktop' && (args[0] === 'open' || cindyInstalls.includes(args[0]))) ||
+      ['download', 'select-account', 'logout', 'boot', 'mount', 'ensure', 'resize-disk', 'resize-memory', 'resize-cpus', 'resize-resources', 'begin-image', 'add-mapping', 'remove-mapping', 'enable-ssh-alias', 'ssh-agent'].includes(action)) {
     const p = locked(action, ...args)
     if (p.error) throw p.error
     process.exitCode = p.status ?? 1
@@ -545,7 +554,12 @@ exec /usr/bin/python3 "$file" read`
     } catch (e) { await save(jobFile, { status: 'error', message: e.message }) }
     return
   }
-  if (['locked-boot', 'locked-account-proxy', 'locked-claude-token', 'locked-mount', 'locked-ensure', 'locked-resize-disk', 'locked-resize-memory', 'locked-resize-cpus', 'locked-add-mapping', 'locked-remove-mapping'].includes(action)) await update.recover()
+  const resize = new Map([
+    ['locked-resize-resources', resizeResources],
+    ['locked-resize-memory', resizeMemory],
+    ['locked-resize-cpus', resizeCpus],
+  ]).get(action)
+  if (resize || ['locked-boot', 'locked-account-proxy', 'locked-claude-token', 'locked-mount', 'locked-ensure', 'locked-resize-disk', 'locked-add-mapping', 'locked-remove-mapping'].includes(action)) await update.recover()
   if (action === 'locked-download' || action === 'locked-boot') {
     if (action === 'locked-download') {
       await access(lima, 1)
@@ -696,20 +710,20 @@ trap - EXIT`
     }
     return
   }
-  if (action === 'locked-resize-memory' || action === 'locked-resize-cpus') {
-    const resize = action === 'locked-resize-cpus' ? resizeCpus : resizeMemory
+  if (resize) {
     if ((state.profileId ?? state.guestUsername) !== owner) throw new Error('虚拟环境用户不匹配。')
     if (args.length < 2 || args.length > 3) throw new Error('请指定目标值并确认虚拟机状态。')
     if (state.imageConfigPending || await exists(join(data, 'disk-resize.json'))) throw new Error('请先完成镜像更新或磁盘扩容。')
+    const targets = action === 'locked-resize-resources' ? JSON.parse(args[0]) : args[0]
     const panes = JSON.parse(args[2] ?? '{}')
-    // Both operations use the same recovery journal the window reads when SSH exits.
+    // The window uses the same recovery journal for any resource change.
     const resizeCtl = (command, ...params) => command === 'stop'
       ? withMemoryRestart(join(data, 'memory-panes.json'), panes, () => ctl(command, ...params))
       : ctl(command, ...params)
     const info = await resize({ ctl: resizeCtl, instance, start, restoreGuest: async () => {
       await ensureFirewall()
       await restoreProjects()
-    } }, args[0], args[1])
+    } }, targets, args[1])
     console.log(JSON.stringify(info))
     return
   }

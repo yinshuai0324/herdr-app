@@ -38,51 +38,67 @@ export async function withMemoryRestart(file, panes, operation) {
 }
 
 export function resizeMemory(vm, target, expectedStatus) {
-  return resizeResource(vm, target, expectedStatus, {
-    flag: '--memory', key: 'memoryGiB', max: 'maxMemoryGiB', label: '内存', unit: 'GiB',
-  })
+  return resizeResources(vm, { memoryGiB: target }, expectedStatus)
 }
 
 export function resizeCpus(vm, target, expectedStatus) {
-  return resizeResource(vm, target, expectedStatus, {
-    flag: '--cpus', key: 'cpus', max: 'maxCpus', label: 'CPU 核数', unit: '核',
-  })
+  return resizeResources(vm, { cpus: target }, expectedStatus)
 }
 
-// The caller holds the account's VM lock. Only edit the requested field in lima.yaml.
-async function resizeResource({ ctl, instance, start, restoreGuest }, target, expectedStatus, { flag, key, max, label, unit }) {
-  const inspect = async () => JSON.parse(await ctl('list', '--json', instance))
-  const edit = value => ctl('edit', '--tty=false', flag, String(value), instance)
-  const before = resourceInfo(await inspect())
-  const size = Number(target)
-  if (!/^[1-9]\d*$/.test(target) || !Number.isSafeInteger(size) || size > before[max]) {
-    throw Error(`${label}须为整数，范围为 1 至 ${before[max]} ${unit}。`)
+const resources = {
+  cpus: { flag: '--cpus', max: 'maxCpus', label: 'CPU 核数', unit: '核' },
+  memoryGiB: { flag: '--memory', max: 'maxMemoryGiB', label: '内存', unit: 'GiB' },
+}
+
+// Validate the entire request under the VM lock before shutting down. Pass all
+// changed flags to a single Lima edit, including when restoring the old values.
+export async function resizeResources({ ctl, instance, start, restoreGuest }, targets, expectedStatus) {
+  const inspect = async () => resourceInfo(JSON.parse(await ctl('list', '--json', instance)))
+  if (!targets || typeof targets !== 'object' || Array.isArray(targets) || !Object.keys(targets).length) {
+    throw Error('请指定 CPU 核数或内存。')
+  }
+  const before = await inspect()
+  const changes = {}
+  for (const [key, target] of Object.entries(targets)) {
+    if (!Object.hasOwn(resources, key)) throw Error('未知的虚拟机资源。')
+    const { max, label, unit } = resources[key]
+    if (!['string', 'number'].includes(typeof target) || !/^[1-9]\d*$/.test(target) ||
+        !Number.isSafeInteger(Number(target)) || Number(target) > before[max]) {
+      throw Error(`${label}须为整数，范围为 1 至 ${before[max]} ${unit}。`)
+    }
+    if (before[key] !== Number(target)) changes[key] = Number(target)
   }
   if (before.vmStatus !== expectedStatus || !['Running', 'Stopped'].includes(before.vmStatus)) {
     throw Error('虚拟机状态已变化，请核对后重试。')
   }
-  if (before[key] === size) return before
+  const keys = Object.keys(changes)
+  if (!keys.length) return before
+  const label = keys.length === 1 ? resources[keys[0]].label : 'CPU 核数和内存'
+  const matches = (info, values) => keys.every(key => info[key] === values[key])
+  const edit = values => ctl('edit', '--tty=false',
+    ...keys.flatMap(key => [resources[key].flag, String(values[key])]), instance)
 
   const running = before.vmStatus === 'Running'
+  let after
   try {
     if (running) await ctl('stop', instance)
-    await edit(size)
+    await edit(changes)
     if (running) await start()
-    const after = resourceInfo(await inspect())
-    if (after[key] !== size || after.vmStatus !== before.vmStatus) throw Error(`${label}设置未生效。`)
+    after = await inspect()
+    if (!matches(after, changes) || after.vmStatus !== before.vmStatus) throw Error(`${label}设置未生效。`)
   } catch {
     try {
-      const current = resourceInfo(await inspect())
-      if (current[key] !== before[key]) {
+      const current = await inspect()
+      if (!matches(current, before)) {
         if (current.vmStatus !== 'Stopped') await ctl('stop', instance)
-        await edit(before[key])
+        await edit(before)
       }
       if (running) {
         await start()
         await restoreGuest()
       }
-      const restored = resourceInfo(await inspect())
-      if (restored[key] !== before[key] || restored.vmStatus !== before.vmStatus) throw Error('回滚验证失败。')
+      const restored = await inspect()
+      if (!matches(restored, before) || restored.vmStatus !== before.vmStatus) throw Error('回滚验证失败。')
     } catch {
       throw Error(`${label}调整失败，原虚拟机状态尚未恢复。请检查虚拟机后重试。`)
     }
@@ -90,7 +106,10 @@ async function resizeResource({ ctl, instance, start, restoreGuest }, target, ex
   }
   if (running) {
     try { await restoreGuest() }
-    catch (error) { throw Error(`${label}已调整为 ${size} ${unit}，恢复虚拟环境失败：${error.message}`) }
+    catch (error) {
+      const values = keys.map(key => `${after[key]} ${resources[key].unit}`).join('、')
+      throw Error(`${label}已调整为 ${values}，恢复虚拟环境失败：${error.message}`)
+    }
   }
-  return { ...before, [key]: size }
+  return after
 }

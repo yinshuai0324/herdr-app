@@ -28,11 +28,18 @@ const APPEARANCES = [
 const DEFAULT_FONT = "JetBrains Mono";
 const DEFAULT_UI_FONT = "Geist";
 
-// CPU and memory changes share one confirmation and guest-pane recovery flow.
-const VM_ALLOCATIONS = {
-  "resize-cpus": { title: "虚拟机 CPU 核数", key: "cpus", max: "maxCpus", unit: "核", label: "CPU 核数", placeholder: "输入 CPU 核数" },
-  "resize-memory": { title: "虚拟机内存", key: "memoryGiB", max: "maxMemoryGiB", unit: "GiB", label: "内存大小（GiB）", placeholder: "输入内存大小" },
-};
+const VM_ALLOCATIONS = [
+  { key: "cpus", max: "maxCpus", unit: "核", label: "CPU 核数" },
+  { key: "memoryGiB", max: "maxMemoryGiB", unit: "GiB", label: "内存（GiB）" },
+];
+const CINDY_INSTALLS = [
+  { action: "install-cindy-global", label: "安装国际版" },
+  { action: "install-cindy-cn", label: "安装大陆版" },
+];
+
+function allocationSummary(info) {
+  return `${info.cpus} 核 CPU · ${info.memoryGiB} GiB 内存`;
+}
 
 function diskSummary({ capacityGiB, availableBytes }) {
   const capacity = `当前容量 ${capacityGiB} GiB`;
@@ -53,13 +60,25 @@ export default class Settings extends View {
       this.manageMappings(cx, "list-mappings");
       return;
     }
-    if (dialog === "resize-disk" || Object.hasOwn(VM_ALLOCATIONS, dialog)) {
+    if (dialog === "resize-disk" || dialog === "resize-resources") {
       this.resizeAction = dialog;
       this.handle = cx.focus_handle();
       this.handle.focus();
-      this.sizeInput = InputState.new({ placeholder: VM_ALLOCATIONS[dialog]?.placeholder ?? "输入目标容量" });
-      this.sizeInput.on("change", (_e, cx) => { this.resourceError = ""; cx.notify(); });
-      this.sizeInput.on("submit", (_e, cx) => this.applySize(cx));
+      const input = (placeholder, submit) => {
+        const state = InputState.new({ placeholder });
+        state.on("change", (_e, cx) => { this.resourceError = ""; cx.notify(); });
+        state.on("submit", submit);
+        return state;
+      };
+      const apply = (_e, cx) => this.applySize(cx);
+      if (dialog === "resize-resources") {
+        this.resourceInputs = {
+          cpus: input("输入 CPU 核数", () => this.resourceInputs.memoryGiB.focus()),
+          memoryGiB: input("输入内存大小", apply),
+        };
+      } else {
+        this.sizeInput = input("输入目标容量", apply);
+      }
       this.readResources(cx);
       return;
     }
@@ -119,7 +138,7 @@ export default class Settings extends View {
       if (["running", "configuring"].includes(this.imageJob?.status)) this.refreshImage(cx);
     });
     cx.timer.every(3000, (cx) => {
-      if (this.section === "vm" && this.desktop?.status === "installing") this.refreshDesktop(cx);
+      if (this.section === "vm" && this.desktopInstalling()) this.refreshDesktop(cx);
       if (this.section !== "machines") return;
       cx.spawn(async (cx) => {
         await this.loadMachines();
@@ -1176,21 +1195,30 @@ export default class Settings extends View {
     this.refreshImage(cx);
   }
 
+  desktopInstalling() {
+    return this.desktop?.status === "installing" || this.desktop?.cindy?.status === "installing";
+  }
+
   // Only an explicit install click starts apt. The VM owns the job, so reopening
   // Settings after closing the window resumes its progress without restarting it.
-  refreshDesktop(cx, install = false) {
+  refreshDesktop(cx, action = "status") {
     if (this.desktopRequest || this.resources?.vmStatus !== "Running") return;
-    if (install && (this.resourceBusy || !["missing", "error"].includes(this.desktop?.status))) return;
+    const cindy = CINDY_INSTALLS.find(item => item.action === action);
+    if (action !== "status" && (this.resourceBusy || this.desktopInstalling())) return;
+    if (action === "install" && !["missing", "error"].includes(this.desktop?.status)) return;
+    if (cindy && this.desktop?.status !== "installed") return;
     this.desktopRequest = true;
-    if (install) this.desktop = { status: "installing", message: "正在准备安装…" };
+    if (action === "install") this.desktop = { status: "installing", message: "正在准备安装…" };
+    if (cindy) this.desktop.cindy = { status: "installing", message: `正在准备${cindy.label}…` };
     cx.notify();
     cx.spawn(async cx => {
       try {
-        const wasInstalling = this.desktop?.status === "installing";
-        this.desktop = await this.vmCommand("desktop", install ? "install" : "status");
-        if (wasInstalling && this.desktop.status === "installed") this.readResources(cx);
+        const wasInstalling = this.desktopInstalling();
+        this.desktop = await this.vmCommand("desktop", action);
+        if (wasInstalling && !this.desktopInstalling() && this.desktop.status === "installed") this.readResources(cx);
       } catch (e) {
-        this.desktop = { status: install ? "error" : "unavailable", message: e.message };
+        if (cindy) this.desktop = { status: "installed", cindy: { status: "error", message: e.message } };
+        else this.desktop = { status: action === "install" ? "error" : "unavailable", message: e.message };
       } finally {
         this.desktopRequest = false;
         cx.notify();
@@ -1215,7 +1243,20 @@ export default class Settings extends View {
     }
     return row(message || "安装轻量级 Xfce 桌面，需预留 2 GiB 空间。", busy ? div() :
       this.button(t, "st-vm-desktop-install", status === "error" ? "重试安装" : "安装",
-        (_e, cx) => this.refreshDesktop(cx, true)));
+        (_e, cx) => this.refreshDesktop(cx, "install")));
+  }
+
+  cindyRow(t, busy) {
+    const row = (detail, action = div()) => this.row(t, "Cindy 桌面版", detail, action);
+    if (this.resources?.vmStatus !== "Running") return row(this.resources ? "启动虚拟机后可安装。" : null);
+    if (this.desktop?.status !== "installed") return row(this.desktop ? "请先安装桌面环境。" : null);
+    const job = this.desktop.cindy;
+    if (job?.status === "installing") {
+      return row(job.message || "正在安装 Cindy…", div().text_size(13).text_color(t.dim).child("安装中"));
+    }
+    const actions = busy ? div() : h_flex().flex_wrap().gap(8).children(CINDY_INSTALLS.map(({ action, label }) =>
+      this.button(t, "st-vm-" + action, label, (_e, cx) => this.refreshDesktop(cx, action))));
+    return row(job?.message ?? "未安装", actions);
   }
 
   refreshImage(cx, operation) {
@@ -1236,8 +1277,8 @@ export default class Settings extends View {
 
   imageSettings(t) {
     const job = this.imageJob ?? {};
-    const busy = this.imageRequest || job.status === "running" || this.resourceBusy === "apply" || this.desktop?.status === "installing";
-    const confirm = job.status === "available" && !this.imageLater && this.desktop?.status !== "installing";
+    const busy = this.imageRequest || job.status === "running" || this.resourceBusy === "apply" || this.desktopInstalling();
+    const confirm = job.status === "available" && !this.imageLater && !this.desktopInstalling();
     const description = {
       running: job.message || "正在准备更新…",
       available: "新镜像已下载并通过校验。",
@@ -1270,8 +1311,11 @@ export default class Settings extends View {
     cx.spawn(async cx => {
       try {
         this.resources = await this.vmCommand("disk-info");
-        if (this.sizeInput && !this.resources.pendingGiB) this.sizeInput.focus();
-        if (!this.sizeInput && this.resources.vmStatus === "Running") this.refreshDesktop(cx);
+        if (this.resourceInputs) {
+          for (const { key } of VM_ALLOCATIONS) this.resourceInputs[key].set_value(String(this.resources[key]));
+          this.resourceInputs.cpus.focus();
+        } else if (this.sizeInput && !this.resources.pendingGiB) this.sizeInput.focus();
+        if (!this.resizeAction && this.resources.vmStatus === "Running") this.refreshDesktop(cx);
         else this.desktop = null;
       }
       catch (e) { this.resources = null; this.resourceError = e.message; }
@@ -1281,28 +1325,39 @@ export default class Settings extends View {
 
   applySize(cx) {
     const info = this.resources;
-    if (this.resourceBusy || !this.sizeInput || !info) return;
-    const allocation = VM_ALLOCATIONS[this.resizeAction];
-    const target = String((!allocation && info.pendingGiB) || this.sizeInput.value()).trim();
-    const size = Number(target);
-    const valid = /^[1-9][0-9]*$/.test(target) && Number.isSafeInteger(size);
-    const inRange = allocation ? size <= info[allocation.max]
-      : Number.isSafeInteger(size * 1024 ** 3) && (info.pendingGiB || size > info.capacityGiB);
-    if (!valid || !inRange) {
-      this.resourceError = allocation
-        ? `请输入整数，范围为 1 至 ${info[allocation.max]} ${allocation.unit}。`
-        : "目标容量须为大于当前容量的整数。";
-      cx.notify();
-      return;
+    if (this.resourceBusy || !this.resizeAction || !info) return;
+    let target;
+    if (this.resourceInputs) {
+      const changes = {};
+      for (const { key, max, unit, label } of VM_ALLOCATIONS) {
+        const value = this.resourceInputs[key].value().trim();
+        if (value === String(info[key])) continue;
+        if (!/^[1-9][0-9]*$/.test(value) || !Number.isSafeInteger(Number(value)) || Number(value) > info[max]) {
+          this.resourceError = `${label}须为整数，范围为 1 至 ${info[max]} ${unit}。`;
+          this.resourceInputs[key].focus();
+          cx.notify();
+          return;
+        }
+        changes[key] = Number(value);
+      }
+      if (!Object.keys(changes).length) return this.close();
+      target = JSON.stringify(changes);
+    } else {
+      target = String(info.pendingGiB || this.sizeInput.value()).trim();
+      const size = Number(target);
+      if (!/^[1-9][0-9]*$/.test(target) || !Number.isSafeInteger(size * 1024 ** 3) || (!info.pendingGiB && size <= info.capacityGiB)) {
+        this.resourceError = "目标容量须为大于当前容量的整数。";
+        cx.notify();
+        return;
+      }
     }
-    if (allocation && size === info[allocation.key]) return this.close();
     this.resourceBusy = "apply";
     this.resourceError = "";
     cx.notify();
     cx.spawn(async cx => {
       try {
         let result;
-        if (allocation) {
+        if (this.resourceInputs) {
           const vmTabs = new Set(spaces().filter(s => s.ubuntu).flatMap(s => s.tabs.map(t => t.id)));
           // Guest-only tabs omit location; mixed tabs explicitly mark their Mac panes.
           const guestPanes = Object.fromEntries(panes().filter(p => vmTabs.has(p.tab) && p.location !== "local" && p.terminal)
@@ -1311,7 +1366,7 @@ export default class Settings extends View {
         } else {
           result = await this.vmCommand("resize-disk", target);
         }
-        notify({ title: allocation ? `${allocation.title}已调整为 ${result[allocation.key]} ${allocation.unit}` : `扩容完成，当前容量 ${result.capacityGiB} GiB` });
+        notify({ title: this.resourceInputs ? `虚拟机已配置 ${allocationSummary(result)}` : `扩容完成，当前容量 ${result.capacityGiB} GiB` });
         this.close();
       } catch (e) {
         this.resourceError = e.message;
@@ -1376,27 +1431,36 @@ export default class Settings extends View {
 
   capacityDialog(t) {
     const info = this.resources;
-    const allocation = VM_ALLOCATIONS[this.resizeAction];
+    const allocation = this.resizeAction === "resize-resources";
     const pending = !allocation && info?.pendingGiB;
     const applying = this.resourceBusy === "apply";
     const panel = v_flex().id("st-vm-dialog").track_focus(this.handle)
       .w_full().p(20).gap(12).rounded(10).overflow_hidden().bg(t.popover).text_color(t.foreground)
       .when(applying, el => el.on_action("overlay.close", (_e, cx) => cx.stop_propagation()))
-      .child(div().text_size(16).font_semibold().child(allocation ? "调整" + allocation.title : "虚拟磁盘扩容"));
+      .child(div().text_size(16).font_semibold().child(allocation ? "调整 CPU 和内存" : "虚拟磁盘扩容"));
     if (info) {
       panel.child(div().text_size(12.5).text_color(t.muted).child(allocation
-        ? `当前分配 ${info[allocation.key]} ${allocation.unit}，可选 1 至 ${info[allocation.max]} ${allocation.unit}`
+        ? `当前分配 ${allocationSummary(info)}`
         : diskSummary(info)));
       if (!applying) {
-        const label = allocation ? allocation.label : pending ? `目标总容量 ${pending} GiB` : "目标总容量（GiB）";
-        panel.child(v_flex().gap(6).child(div().text_size(13).child(label))
-          .when(!pending, el => el.child(Input.new(this.sizeInput).w_full().h(36).px(10).rounded(7)
-            .border_1().border_color(t.input).bg(t.background).text_size(13).text_color(t.foreground))));
+        const input = state => Input.new(state).w_full().h(36).px(10).rounded(7)
+          .border_1().border_color(t.input).bg(t.background).text_size(13).text_color(t.foreground);
+        if (allocation) {
+          panel.child(h_flex().w_full().gap(12).children(VM_ALLOCATIONS.map(({ key, label, max, unit }) =>
+            v_flex().flex_1().min_w(0).gap(6)
+              .child(div().text_size(13).child(label))
+              .child(input(this.resourceInputs[key]))
+              .child(div().text_size(12).text_color(t.muted).child(`1 至 ${info[max]} ${unit}`)))));
+        } else {
+          const label = pending ? `目标总容量 ${pending} GiB` : "目标总容量（GiB）";
+          panel.child(v_flex().gap(6).child(div().text_size(13).child(label))
+            .when(!pending, el => el.child(input(this.sizeInput))));
+        }
       }
       const hint = applying
-        ? (allocation ? "正在应用" + allocation.title + "设置…" : "正在扩容并验证 Ubuntu 根分区…")
+        ? (allocation ? "正在应用 CPU 和内存设置…" : "正在扩容并验证 Ubuntu 根分区…")
         : allocation && info.vmStatus === "Stopped" ? "下次启动虚拟机时生效。"
-        : allocation ? "工作区和分屏会保留。虚拟机重启时，终端任务会中断，桌面应用会关闭。请先保存工作。"
+        : allocation ? "虚拟机将重启一次，工作区和分屏会保留。终端任务会中断，桌面应用会关闭。请先保存工作。"
         : "虚拟机会重启，正在运行的终端任务会中断。请先保存工作。";
       panel.child(div().text_size(12.5).line_height("18px").text_color(t.muted).child(hint));
     } else if (this.resourceBusy) {
@@ -1476,24 +1540,19 @@ export default class Settings extends View {
     const openForm = dialog => openOverlay({ mod: "frame-settings", kind: "dialog",
       modal: true, width: dialog === "directory-mappings" ? 540 : 390, props: { dialog } });
     const imageBusy = ["running", "configuring"].includes(this.imageJob?.status) || (this.imageJob?.status === "available" && !this.imageLater);
-    const busy = this.resourceBusy || imageBusy || this.desktop?.status === "installing";
+    const busy = this.resourceBusy || imageBusy || this.desktopInstalling();
     const reading = this.resourceBusy === "read" ? "正在读取配置…" : null;
     const canAdjust = !busy && !info?.pendingGiB && ["Running", "Stopped"].includes(info?.vmStatus);
-    const allocationRow = (dialog, id) => {
-      const { title, key, max, unit } = VM_ALLOCATIONS[dialog];
-      const detail = info?.[key] != null ? `当前分配 ${info[key]} ${unit}` : reading;
-      const action = canAdjust && info[key] && info[max]
-        ? this.button(t, id, "调整", () => openForm(dialog)) : div();
-      return this.row(t, title, detail, action);
-    };
+    const allocationAction = canAdjust && VM_ALLOCATIONS.every(({ key, max }) => info[key] && info[max])
+      ? this.button(t, "st-vm-resources", "调整", () => openForm("resize-resources")) : div();
     const diskAction = busy ? div() : info
       ? this.button(t, "st-vm-grow", info.pendingGiB ? "继续扩容" : "扩容", () => openForm("resize-disk"))
       : this.button(t, "st-vm-refresh", "重试", (_e, cx) => this.readResources(cx));
     const resources = this.group(t, "虚拟机资源", [
-      allocationRow("resize-cpus", "st-vm-cpus"),
-      allocationRow("resize-memory", "st-vm-memory"),
+      this.row(t, "CPU 和内存", info?.cpus && info.memoryGiB ? `当前分配 ${allocationSummary(info)}` : reading, allocationAction),
       this.row(t, "虚拟磁盘", info ? diskSummary(info) : reading, diskAction),
       this.desktopRow(t, busy),
+      this.cindyRow(t, busy),
       this.row(t, "目录映射", "在虚拟环境中读写选定的 Mac 文件夹。",
         this.button(t, "st-vm-mappings", "管理", (_e, cx) => {
           cx.stop_propagation();
@@ -1531,7 +1590,7 @@ export default class Settings extends View {
   render(cx) {
     const t = theme();
     if (this.mappingRows) return this.directoryMappingsDialog(t);
-    if (this.sizeInput) return this.capacityDialog(t);
+    if (this.resizeAction) return this.capacityDialog(t);
     const u = updates();
     const waiting = Boolean(u.app.ready || (u.app.available && !(u.mode === "auto" && u.app.downloading)) || (u.core.ready && !u.core.managed));
     const viewport = globalThis.window.viewport_size();

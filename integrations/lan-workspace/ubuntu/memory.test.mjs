@@ -3,13 +3,14 @@ import assert from 'node:assert/strict'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { cpus, tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { resizeCpus, resizeMemory, withMemoryRestart } from './memory.mjs'
+import { resizeCpus, resizeMemory, resizeResources, withMemoryRestart } from './memory.mjs'
 
 const GiB = 1024 ** 3
 
 function fixture(status = 'Running', failStart = false) {
   const state = { cpus: 2, memory: 2 * GiB, status }
   const actions = []
+  const edits = []
   const vm = {
     instance: 'ubuntu',
     async ctl(command, ...args) {
@@ -19,12 +20,15 @@ function fixture(status = 'Running', failStart = false) {
       else {
         assert.equal(command, 'edit')
         assert.equal(args[0], '--tty=false')
-        assert.equal(args[3], 'ubuntu')
+        assert.equal(args.at(-1), 'ubuntu')
         assert.equal(state.status, 'Stopped')
-        if (args[1] === '--cpus') state.cpus = Number(args[2])
-        else {
-          assert.equal(args[1], '--memory')
-          state.memory = Number(args[2]) * GiB
+        edits.push(args.slice(1, -1))
+        for (let i = 1; i < args.length - 1; i += 2) {
+          if (args[i] === '--cpus') state.cpus = Number(args[i + 1])
+          else {
+            assert.equal(args[i], '--memory')
+            state.memory = Number(args[i + 1]) * GiB
+          }
         }
       }
     },
@@ -35,8 +39,55 @@ function fixture(status = 'Running', failStart = false) {
     },
     async restoreGuest() { actions.push('restore') },
   }
-  return { state, vm, actions }
+  return { state, vm, actions, edits }
 }
+
+test('CPU and memory are applied in one edit, reboot and guest restore', async () => {
+  for (const status of ['Running', 'Stopped']) {
+    const { vm, actions, edits, state } = fixture(status)
+    const info = await resizeResources(vm, { cpus: 1, memoryGiB: 1 }, status)
+    assert.equal(info.cpus, 1)
+    assert.equal(info.memoryGiB, 1)
+    assert.deepEqual(state, { cpus: 1, memory: GiB, status })
+    assert.deepEqual(edits, [['--cpus', '1', '--memory', '1']])
+    assert.deepEqual(actions, status === 'Running' ? ['stop', 'edit', 'start', 'restore'] : ['edit'])
+  }
+})
+
+test('validate the whole request before stopping and skip unchanged fields', async () => {
+  const { vm, actions, edits, state } = fixture()
+  state.cpus = 1
+  for (const targets of [{ cpus: 1, memoryGiB: -1 }, { cpus: 0, memoryGiB: 1 },
+    { cpus: 1, disk: 20 }, null, {}, [], { cpus: [1] }]) {
+    await assert.rejects(resizeResources(vm, targets, 'Running'))
+  }
+  await assert.rejects(resizeResources(vm, { cpus: 1, memoryGiB: 1 }, 'Stopped'), /状态已变化/)
+  await resizeResources(vm, { cpus: 1, memoryGiB: 2 }, 'Running')
+  assert.deepEqual(actions, [])
+  await resizeResources(vm, { cpus: 1, memoryGiB: 1 }, 'Running')
+  assert.deepEqual(edits, [['--memory', '1']])
+})
+
+test('a failed combined boot restores both old values together', async () => {
+  const { vm, state, actions, edits } = fixture('Running', true)
+  await assert.rejects(resizeResources(vm, { cpus: 1, memoryGiB: 1 }, 'Running'), /已恢复原配置/)
+  assert.deepEqual(state, { cpus: 2, memory: 2 * GiB, status: 'Running' })
+  assert.deepEqual(edits, [['--cpus', '1', '--memory', '1'], ['--cpus', '2', '--memory', '2']])
+  assert.deepEqual(actions, ['stop', 'edit', 'start', 'edit', 'start', 'restore'])
+})
+
+test('a partially applied edit is detected and rolled back even when stopped', async () => {
+  const { vm, state, actions } = fixture('Stopped')
+  const ctl = vm.ctl
+  vm.ctl = async (...args) => {
+    const result = await ctl(...args)
+    if (args[0] === 'edit') state.memory = 2 * GiB
+    return result
+  }
+  await assert.rejects(resizeResources(vm, { cpus: 1, memoryGiB: 1 }, 'Stopped'), /已恢复原配置/)
+  assert.deepEqual(state, { cpus: 2, memory: 2 * GiB, status: 'Stopped' })
+  assert.deepEqual(actions, ['edit', 'edit'])
+})
 
 test('running guests reboot and restore services; stopped guests only save the new size', async () => {
   for (const status of ['Running', 'Stopped']) {

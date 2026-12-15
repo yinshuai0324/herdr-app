@@ -23,6 +23,100 @@ def prepare(password=b""):
         return guest.prepare_keyring()
 
 
+class CindyTests(unittest.TestCase):
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        for key in ("INSTALL_LOCK", "PROGRESS", "CINDY_PROGRESS", "CINDY_RECEIPT"):
+            stack.enter_context(mock.patch.object(guest, key, self.root / key))
+        self.active = stack.enter_context(mock.patch.object(guest, "active", return_value=False))
+        self.connection = stack.enter_context(mock.patch.object(guest.http.client, "HTTPSConnection")).return_value
+        self.response = self.connection.getresponse.return_value.__enter__.return_value
+        self.response.status = 200
+        self.response.length = 4
+        self.response.read.side_effect = [b"data", b""]
+        self.response.getheader.return_value = "jXd/OF09/siBXSD3SWAm3A=="
+        self.run = stack.enter_context(mock.patch.object(guest, "run"))
+        self.inspect = stack.enter_context(mock.patch.object(guest.sp, "check_output"))
+        self.package = stack.enter_context(mock.patch.object(guest, "package_version", return_value=None))
+        stack.enter_context(mock.patch.dict(os.environ))
+
+    def test_desktop_required_and_repeated_request_joins_running_install(self):
+        with mock.patch.object(guest, "installed", return_value=False):
+            with self.assertRaisesRegex(RuntimeError, "桌面环境"):
+                guest.begin_cindy("global")
+        self.inspect.return_value = "arm64"
+        with mock.patch.object(guest, "installed", return_value=True), mock.patch.object(guest, "service") as service:
+            job = guest.begin_cindy("global")
+            self.active.side_effect = lambda unit: unit == guest.CINDY_INSTALL
+            self.assertEqual(guest.begin_cindy("cn"), job)
+            service.assert_called_once_with(guest.CINDY_INSTALL, "cindy-worker-global")
+        self.connection.request.assert_not_called()
+
+    def test_install_verifies_deb_and_removes_the_temporary_download(self):
+        self.inspect.side_effect = ["cindy", "0.1.180", "arm64"]
+        self.package.return_value = "0.1.180"
+        self.assertEqual(guest.cindy_status()["message"], "已安装 0.1.180")
+        guest.install_cindy("cn")
+        self.connection.request.assert_called_once_with("GET", "/c/other/cindy-cn-arm64.deb",
+                                                        headers={"Cache-Control": "no-cache"})
+        args = self.run.call_args.args
+        self.assertEqual(args[0], "apt-get")
+        self.assertIn("--no-remove", args)
+        self.assertIn("--reinstall", args)
+        self.assertNotIn("--allow-downgrades", args)
+        self.assertEqual(args[-2], "install")
+        self.assertTrue(Path(args[-1]).is_absolute())
+        self.assertFalse(Path(args[-1]).exists())
+        self.assertEqual(guest.cindy_status()["message"], "已安装大陆版 0.1.180")
+        self.package.return_value = None
+        self.assertEqual(guest.cindy_status()["status"], "missing")
+
+    def test_switching_editions_permits_only_a_requested_older_version(self):
+        for edition, old, new, result in [("cn", "0.1.181", "0.1.180", 0), ("global", "0.1.180", "0.1.181", 1)]:
+            with self.subTest(edition=edition), mock.patch.object(guest.sp, "run") as compare:
+                self.inspect.side_effect = ["cindy", new, "arm64"]
+                self.package.side_effect = [old, new]
+                self.response.read.side_effect = [b"data", b""]
+                compare.return_value.returncode = result
+                guest.install_cindy(edition)
+                self.assertEqual(compare.call_args.args[0], ["dpkg", "--compare-versions", old, "gt", new])
+                self.assertEqual("--allow-downgrades" in self.run.call_args.args, result == 0)
+                self.assertIn("--no-remove", self.run.call_args.args)
+
+    def test_download_errors_never_invoke_apt(self):
+        for status, size, digest in [(404, 4, None), (302, 4, None), (200, 9, None), (200, 4, "wrong")]:
+            with self.subTest(status=status, size=size, digest=digest):
+                self.response.status = status
+                self.response.length = size
+                self.response.read.side_effect = [b"data", b""]
+                self.response.getheader.return_value = digest
+                with self.assertRaises(RuntimeError):
+                    guest.install_cindy("global")
+                self.assertEqual(guest.cindy_status()["status"], "error")
+                self.assertEqual(self.connection.request.call_args.args[1], "/c/other/cindy-global-arm64.deb")
+                self.run.assert_not_called()
+                self.inspect.assert_not_called()
+
+    def test_wrong_package_or_architecture_never_installed(self):
+        for name, arch in [("other-app", "arm64"), ("cindy", "amd64")]:
+            self.inspect.side_effect = [name, "1.0", arch]
+            self.response.read.side_effect = [b"data", b""]
+            with self.assertRaisesRegex(RuntimeError, "不匹配"):
+                guest.install_cindy("cn")
+            self.run.assert_not_called()
+
+    def test_failed_apt_does_not_claim_success(self):
+        self.inspect.side_effect = ["cindy", "1.0", "arm64"]
+        self.run.side_effect = guest.sp.CalledProcessError(100, ["apt-get"])
+        with self.assertRaises(guest.sp.CalledProcessError):
+            guest.install_cindy("cn")
+        self.assertEqual(guest.cindy_status()["status"], "error")
+        self.assertFalse(guest.CINDY_RECEIPT.exists())
+        self.assertFalse(Path(self.run.call_args.args[-1]).exists())
+
+
 class DesktopTests(unittest.TestCase):
     def test_reopen_keeps_the_active_desktop_and_never_stops_it(self):
         with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
