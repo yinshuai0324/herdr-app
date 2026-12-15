@@ -28,6 +28,12 @@ const APPEARANCES = [
 const DEFAULT_FONT = "JetBrains Mono";
 const DEFAULT_UI_FONT = "Geist";
 
+// CPU and memory changes share one confirmation and guest-pane recovery flow.
+const VM_ALLOCATIONS = {
+  "resize-cpus": { title: "虚拟机 CPU 核数", key: "cpus", max: "maxCpus", unit: "核", label: "CPU 核数", placeholder: "输入 CPU 核数" },
+  "resize-memory": { title: "虚拟机内存", key: "memoryGiB", max: "maxMemoryGiB", unit: "GiB", label: "内存大小（GiB）", placeholder: "输入内存大小" },
+};
+
 export default class Settings extends View {
   init(_props, cx) {
     const dialog = props()?.dialog;
@@ -38,11 +44,11 @@ export default class Settings extends View {
       this.manageMappings(cx, "list-mappings");
       return;
     }
-    if (dialog === "resize-disk" || dialog === "resize-memory") {
+    if (dialog === "resize-disk" || Object.hasOwn(VM_ALLOCATIONS, dialog)) {
       this.resizeAction = dialog;
       this.handle = cx.focus_handle();
       this.handle.focus();
-      this.sizeInput = InputState.new({ placeholder: dialog === "resize-memory" ? "输入内存大小" : "输入目标容量" });
+      this.sizeInput = InputState.new({ placeholder: VM_ALLOCATIONS[dialog]?.placeholder ?? "输入目标容量" });
       this.sizeInput.on("change", (_e, cx) => { this.resourceError = ""; cx.notify(); });
       this.sizeInput.on("submit", (_e, cx) => this.applySize(cx));
       this.readResources(cx);
@@ -1265,32 +1271,36 @@ export default class Settings extends View {
   applySize(cx) {
     const info = this.resources;
     if (this.resourceBusy || !this.sizeInput || !info) return;
-    const memory = this.resizeAction === "resize-memory";
-    const target = String((!memory && info.pendingGiB) || this.sizeInput.value()).trim();
+    const allocation = VM_ALLOCATIONS[this.resizeAction];
+    const target = String((!allocation && info.pendingGiB) || this.sizeInput.value()).trim();
     const size = Number(target);
-    const valid = /^[1-9][0-9]*$/.test(target) && Number.isSafeInteger(size * 1024 ** 3);
-    if (!valid || (memory ? size > info.maxMemoryGiB : !info.pendingGiB && size <= info.capacityGiB)) {
-      this.resourceError = memory ? `内存须为 1 至 ${info.maxMemoryGiB} GiB 的整数。` : "目标容量须为大于当前容量的整数。";
+    const valid = /^[1-9][0-9]*$/.test(target) && Number.isSafeInteger(size);
+    const inRange = allocation ? size <= info[allocation.max]
+      : Number.isSafeInteger(size * 1024 ** 3) && (info.pendingGiB || size > info.capacityGiB);
+    if (!valid || !inRange) {
+      this.resourceError = allocation
+        ? `请输入整数，范围为 1 至 ${info[allocation.max]} ${allocation.unit}。`
+        : "目标容量须为大于当前容量的整数。";
       cx.notify();
       return;
     }
-    if (memory && size === info.memoryGiB) return this.close();
+    if (allocation && size === info[allocation.key]) return this.close();
     this.resourceBusy = "apply";
     this.resourceError = "";
     cx.notify();
     cx.spawn(async cx => {
       try {
         let result;
-        if (memory) {
+        if (allocation) {
           const vmTabs = new Set(spaces().filter(s => s.ubuntu).flatMap(s => s.tabs.map(t => t.id)));
           // Guest-only tabs omit location; mixed tabs explicitly mark their Mac panes.
           const guestPanes = Object.fromEntries(panes().filter(p => vmTabs.has(p.tab) && p.location !== "local" && p.terminal)
             .map(p => [p.pane, p.terminal]));
-          result = await this.vmCommand("resize-memory", target, info.vmStatus, JSON.stringify(guestPanes));
+          result = await this.vmCommand(this.resizeAction, target, info.vmStatus, JSON.stringify(guestPanes));
         } else {
           result = await this.vmCommand("resize-disk", target);
         }
-        notify({ title: memory ? `虚拟机内存已调整为 ${result.memoryGiB} GiB` : `扩容完成，当前容量 ${result.capacityGiB} GiB` });
+        notify({ title: allocation ? `${allocation.title}已调整为 ${result[allocation.key]} ${allocation.unit}` : `扩容完成，当前容量 ${result.capacityGiB} GiB` });
         this.close();
       } catch (e) {
         this.resourceError = e.message;
@@ -1355,31 +1365,34 @@ export default class Settings extends View {
 
   capacityDialog(t) {
     const info = this.resources;
-    const memory = this.resizeAction === "resize-memory";
-    const pending = !memory && info?.pendingGiB;
+    const allocation = VM_ALLOCATIONS[this.resizeAction];
+    const pending = !allocation && info?.pendingGiB;
     const applying = this.resourceBusy === "apply";
     const panel = v_flex().id("st-vm-dialog").track_focus(this.handle)
       .w_full().p(20).gap(12).rounded(10).overflow_hidden().bg(t.popover).text_color(t.foreground)
       .when(applying, el => el.on_action("overlay.close", (_e, cx) => cx.stop_propagation()))
-      .child(div().text_size(16).font_semibold().child(memory ? "调整虚拟机内存" : "虚拟磁盘扩容"));
+      .child(div().text_size(16).font_semibold().child(allocation ? "调整" + allocation.title : "虚拟磁盘扩容"));
     if (info) {
-      panel.child(div().text_size(12.5).text_color(t.muted).child(memory
-        ? `当前分配 ${info.memoryGiB} GiB` : `当前容量 ${info.capacityGiB} GiB`));
+      panel.child(div().text_size(12.5).text_color(t.muted).child(allocation
+        ? `当前分配 ${info[allocation.key]} ${allocation.unit}，可选 1 至 ${info[allocation.max]} ${allocation.unit}`
+        : `当前容量 ${info.capacityGiB} GiB`));
       if (!applying) {
-        const label = memory ? "内存大小（GiB）" : pending ? `目标总容量 ${pending} GiB` : "目标总容量（GiB）";
+        const label = allocation ? allocation.label : pending ? `目标总容量 ${pending} GiB` : "目标总容量（GiB）";
         panel.child(v_flex().gap(6).child(div().text_size(13).child(label))
           .when(!pending, el => el.child(Input.new(this.sizeInput).w_full().h(36).px(10).rounded(7)
             .border_1().border_color(t.input).bg(t.background).text_size(13).text_color(t.foreground))));
       }
       const hint = applying
-        ? (memory ? "正在应用内存设置…" : "正在扩容并验证 Ubuntu 根分区…")
-        : memory && info.vmStatus === "Stopped" ? "下次启动虚拟机时生效。" : memory ? "工作区和分屏会保留。虚拟机会重启，正在运行的终端任务会中断。" : "虚拟机会重启，正在运行的终端任务会中断。请先保存工作。";
+        ? (allocation ? "正在应用" + allocation.title + "设置…" : "正在扩容并验证 Ubuntu 根分区…")
+        : allocation && info.vmStatus === "Stopped" ? "下次启动虚拟机时生效。"
+        : allocation ? "工作区和分屏会保留。虚拟机重启时，终端任务会中断，桌面应用会关闭。请先保存工作。"
+        : "虚拟机会重启，正在运行的终端任务会中断。请先保存工作。";
       panel.child(div().text_size(12.5).line_height("18px").text_color(t.muted).child(hint));
     } else if (this.resourceBusy) {
-      panel.child(div().text_size(13).text_color(t.muted).child("正在读取容量…"));
+      panel.child(div().text_size(13).text_color(t.muted).child("正在读取配置…"));
     }
     if (this.resourceError) panel.child(div().text_size(12.5).text_color(t.blocked).child(this.resourceError));
-    const confirm = memory ? (info?.vmStatus === "Stopped" ? "保存" : "重启并应用") : pending ? "继续扩容" : "重启并扩容";
+    const confirm = allocation ? (info?.vmStatus === "Stopped" ? "保存" : "重启并应用") : pending ? "继续扩容" : "重启并扩容";
     if (!applying) panel.child(h_flex().pt(4).gap(8).justify_end()
       .child(this.button(t, "st-vm-cancel", "取消", () => this.close()))
       .when(!this.resourceBusy, el => el.child(info
@@ -1453,14 +1466,21 @@ export default class Settings extends View {
       modal: true, width: dialog === "directory-mappings" ? 540 : 390, props: { dialog } });
     const imageBusy = ["running", "configuring"].includes(this.imageJob?.status) || (this.imageJob?.status === "available" && !this.imageLater);
     const busy = this.resourceBusy || imageBusy || this.desktop?.status === "installing";
-    const reading = this.resourceBusy === "read" ? "正在读取容量…" : null;
-    const memoryAction = !busy && !info?.pendingGiB && ["Running", "Stopped"].includes(info?.vmStatus)
-      ? this.button(t, "st-vm-memory", "调整", () => openForm("resize-memory")) : div();
+    const reading = this.resourceBusy === "read" ? "正在读取配置…" : null;
+    const canAdjust = !busy && !info?.pendingGiB && ["Running", "Stopped"].includes(info?.vmStatus);
+    const allocationRow = (dialog, id) => {
+      const { title, key, max, unit } = VM_ALLOCATIONS[dialog];
+      const detail = info?.[key] != null ? `当前分配 ${info[key]} ${unit}` : reading;
+      const action = canAdjust && info[key] && info[max]
+        ? this.button(t, id, "调整", () => openForm(dialog)) : div();
+      return this.row(t, title, detail, action);
+    };
     const diskAction = busy ? div() : info
       ? this.button(t, "st-vm-grow", info.pendingGiB ? "继续扩容" : "扩容", () => openForm("resize-disk"))
       : this.button(t, "st-vm-refresh", "重试", (_e, cx) => this.readResources(cx));
     const resources = this.group(t, "虚拟机资源", [
-      this.row(t, "虚拟机内存", info ? `当前分配 ${info.memoryGiB} GiB` : reading, memoryAction),
+      allocationRow("resize-cpus", "st-vm-cpus"),
+      allocationRow("resize-memory", "st-vm-memory"),
       this.row(t, "虚拟磁盘", info ? `当前容量 ${info.capacityGiB} GiB` : reading, diskAction),
       this.desktopRow(t, busy),
       this.row(t, "目录映射", "在虚拟环境中读写选定的 Mac 文件夹。",

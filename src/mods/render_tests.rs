@@ -256,7 +256,7 @@ fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostMod
                 "exec" if first == "/fixture/node" && strings(a.get(1)) == ["/fixture/vm.mjs", "/fixture/app", "desktop", "status"] =>
                     Some(json!({"code":0, "stdout":r#"{"status":"installed"}"#, "stderr":""})),
                 "exec" if first == "/fixture/node" && strings(a.get(1)) == ["/fixture/vm.mjs", "/fixture/app", "disk-info"] =>
-                    Some(json!({"code":0, "stdout":r#"{"capacityGiB":20,"pendingGiB":null,"memoryGiB":2,"maxMemoryGiB":16,"vmStatus":"Running","sshPort":51007,"sshAgent":{"enabled":true,"status":"loaded"},"sshTarget":"alice@127.0.0.1","sshCommand":"ssh -p 51007 -i ~/.duodian-vm/0123456789abcdef/_config/user alice@127.0.0.1"}"#, "stderr":""})),
+                    Some(json!({"code":0, "stdout":r#"{"capacityGiB":20,"pendingGiB":null,"cpus":2,"maxCpus":8,"memoryGiB":2,"maxMemoryGiB":16,"vmStatus":"Running","sshPort":51007,"sshAgent":{"enabled":true,"status":"loaded"},"sshTarget":"alice@127.0.0.1","sshCommand":"ssh -p 51007 -i ~/.duodian-vm/0123456789abcdef/_config/user alice@127.0.0.1"}"#, "stderr":""})),
                 "readTextFile" if first == "/fixture/app/settings.json" || first == "/fixture/.ssh/config" => Some(Value::Null),
                 "writeTextFile" if first == "/fixture/app/settings.json" => Some(Value::Null),
                 "readTextFile" => first
@@ -1629,9 +1629,10 @@ fn settings_vm_shows_current_disk_and_requires_confirmation(cx: &mut TestAppCont
     calls.borrow_mut().shared.insert("duodian.ubuntu".into(), json!(true));
     for (dialog, status, expected) in [
         (Some("directory-mappings"), "idle", vec!["目录映射", "/Users/me/a/b", "~/a/b", "移除", "添加目录"]),
+        (Some("resize-cpus"), "idle", vec!["调整虚拟机 CPU 核数", "当前分配 2 核，可选 1 至 8 核", "重启并应用", "终端任务会中断", "桌面应用会关闭"]),
         (Some("resize-memory"), "idle", vec!["调整虚拟机内存", "当前分配 2 GiB", "内存大小", "重启并应用", "终端任务会中断"]),
         (Some("resize-disk"), "idle", vec!["st-vm-dialog", "虚拟磁盘扩容", "当前容量 20 GiB", "目标总容量", "终端任务会中断", "重启并扩容", "st-vm-cancel"]),
-        (None, "idle", vec!["st-vm-memory", "当前分配 2 GiB", "st-vm-grow", "系统镜像", "st-image-update", "更新镜像", "网络代理", "st-vm-reconnect-proxy", "重连代理",
+        (None, "idle", vec!["st-vm-cpus", "虚拟机 CPU 核数", "当前分配 2 核", "st-vm-memory", "当前分配 2 GiB", "st-vm-grow", "系统镜像", "st-image-update", "更新镜像", "网络代理", "st-vm-reconnect-proxy", "重连代理",
             "桌面环境", "st-vm-desktop-view", "查看桌面", "st-vm-mappings", "目录映射", "SSH 连接", "alice@127.0.0.1:51007", "st-vm-agent", "自动加载 SSH 密钥", "已加载到 Mac 的 SSH Agent", "启用别名", "ssh -p 51007 -i ~/.duodian-vm/0123456789abcdef/_config/user alice@127.0.0.1", "st-vm-ssh-copy"]),
         (None, "available", vec!["新镜像已下载并通过校验", "用户主目录和项目挂载", "st-image-later", "重建并迁移"]),
     ] {
@@ -1650,7 +1651,7 @@ fn settings_vm_shows_current_disk_and_requires_confirmation(cx: &mut TestAppCont
         window.update(cx, |_, window, cx| {
             let tree = session.describe(window, cx).unwrap();
             for text in expected { assert!(tree.contains(text), "missing {text}: {tree}"); }
-            assert_eq!(tree.contains("st-vm-dialog"), matches!(dialog, Some("resize-memory" | "resize-disk")));
+            assert_eq!(tree.contains("st-vm-dialog"), matches!(dialog, Some("resize-cpus" | "resize-memory" | "resize-disk")));
             assert_eq!(tree.contains("系统镜像"), dialog.is_none());
             assert!(!tree.contains("扩容…"));
             window.remove_window();

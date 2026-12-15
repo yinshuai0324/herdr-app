@@ -1,12 +1,16 @@
 import { readFile } from 'node:fs/promises'
 import { save } from './account-store.mjs'
-import { totalmem } from 'node:os'
+import { cpus, totalmem } from 'node:os'
 
 const GiB = 1024 ** 3
 
-export function memoryInfo(instance) {
+export function resourceInfo(instance) {
   if (!Number.isSafeInteger(instance.memory) || instance.memory <= 0) throw Error('无法读取虚拟机内存。')
-  return { memoryGiB: instance.memory / GiB, maxMemoryGiB: Math.floor(totalmem() / GiB), vmStatus: instance.status }
+  if (!Number.isSafeInteger(instance.cpus) || instance.cpus <= 0) throw Error('无法读取虚拟机 CPU 核数。')
+  return {
+    memoryGiB: instance.memory / GiB, maxMemoryGiB: Math.floor(totalmem() / GiB),
+    cpus: instance.cpus, maxCpus: cpus().length, vmStatus: instance.status,
+  }
 }
 
 // Record pane identities before Lima closes SSH. The Mac client can then
@@ -33,46 +37,60 @@ export async function withMemoryRestart(file, panes, operation) {
   }
 }
 
-// The caller holds the account's VM lock. Lima persists this setting in lima.yaml.
-export async function resizeMemory({ ctl, instance, start, restoreGuest }, target, expectedStatus) {
+export function resizeMemory(vm, target, expectedStatus) {
+  return resizeResource(vm, target, expectedStatus, {
+    flag: '--memory', key: 'memoryGiB', max: 'maxMemoryGiB', label: '内存', unit: 'GiB',
+  })
+}
+
+export function resizeCpus(vm, target, expectedStatus) {
+  return resizeResource(vm, target, expectedStatus, {
+    flag: '--cpus', key: 'cpus', max: 'maxCpus', label: 'CPU 核数', unit: '核',
+  })
+}
+
+// The caller holds the account's VM lock. Only edit the requested field in lima.yaml.
+async function resizeResource({ ctl, instance, start, restoreGuest }, target, expectedStatus, { flag, key, max, label, unit }) {
   const inspect = async () => JSON.parse(await ctl('list', '--json', instance))
-  const edit = gib => ctl('edit', '--tty=false', '--memory', String(gib), instance)
-  const before = memoryInfo(await inspect())
+  const edit = value => ctl('edit', '--tty=false', flag, String(value), instance)
+  const before = resourceInfo(await inspect())
   const size = Number(target)
-  if (!/^[1-9]\d*$/.test(target) || !Number.isSafeInteger(size) || size > before.maxMemoryGiB) {
-    throw Error(`内存须为 1 至 ${before.maxMemoryGiB} GiB 的整数。`)
+  if (!/^[1-9]\d*$/.test(target) || !Number.isSafeInteger(size) || size > before[max]) {
+    throw Error(`${label}须为整数，范围为 1 至 ${before[max]} ${unit}。`)
   }
   if (before.vmStatus !== expectedStatus || !['Running', 'Stopped'].includes(before.vmStatus)) {
     throw Error('虚拟机状态已变化，请核对后重试。')
   }
-  if (before.memoryGiB === size) return before
+  if (before[key] === size) return before
 
   const running = before.vmStatus === 'Running'
   try {
     if (running) await ctl('stop', instance)
     await edit(size)
     if (running) await start()
-    const after = memoryInfo(await inspect())
-    if (after.memoryGiB !== size || after.vmStatus !== before.vmStatus) throw Error('内存设置未生效。')
+    const after = resourceInfo(await inspect())
+    if (after[key] !== size || after.vmStatus !== before.vmStatus) throw Error(`${label}设置未生效。`)
   } catch {
     try {
-      const current = memoryInfo(await inspect())
-      if (current.memoryGiB !== before.memoryGiB) {
+      const current = resourceInfo(await inspect())
+      if (current[key] !== before[key]) {
         if (current.vmStatus !== 'Stopped') await ctl('stop', instance)
-        await edit(before.memoryGiB)
+        await edit(before[key])
       }
       if (running) {
         await start()
         await restoreGuest()
       }
+      const restored = resourceInfo(await inspect())
+      if (restored[key] !== before[key] || restored.vmStatus !== before.vmStatus) throw Error('回滚验证失败。')
     } catch {
-      throw Error('内存调整失败，原虚拟机状态尚未恢复。请检查虚拟机后重试。')
+      throw Error(`${label}调整失败，原虚拟机状态尚未恢复。请检查虚拟机后重试。`)
     }
-    throw Error('内存调整失败，已恢复原配置。')
+    throw Error(`${label}调整失败，已恢复原配置。`)
   }
   if (running) {
     try { await restoreGuest() }
-    catch (error) { throw Error(`内存已调整为 ${size} GiB，恢复虚拟环境失败：${error.message}`) }
+    catch (error) { throw Error(`${label}已调整为 ${size} ${unit}，恢复虚拟环境失败：${error.message}`) }
   }
-  return { ...before, memoryGiB: size }
+  return { ...before, [key]: size }
 }

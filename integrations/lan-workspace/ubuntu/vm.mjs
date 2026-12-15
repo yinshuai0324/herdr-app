@@ -13,7 +13,7 @@ import { accountStore, baseFor, save, vmHomeFor } from './account-store.mjs'
 import { ensureProject } from './live-share.mjs'
 import { checkOverlap, directoryMapping, mappingTarget, mountDirectory } from './directory-mappings.mjs'
 import { startCallbackForwards } from './callback-forwards.mjs'
-import { resizeMemory, withMemoryRestart } from './memory.mjs'
+import { resizeCpus, resizeMemory, withMemoryRestart } from './memory.mjs'
 import { manageDisk } from './disk.mjs'
 import { prepareImage, matchesDigest } from './image-cache.mjs'
 import { imageUpdate } from './image-update.mjs'
@@ -340,7 +340,7 @@ async function main() {
     await ctl('start', '--tty=false', '--timeout=5m', instance)
     startCallbackForwards(dirname(config))
   }
-  const lockTimeout = { 'ssh-agent': '2', 'enable-ssh-alias': '2', 'begin-image': '2', 'add-mapping': '20', 'remove-mapping': '20', 'disconnect-proxy': '20', 'account-proxy': '20', 'claude-token': '20', 'resize-disk': '20', 'resize-memory': '20' }
+  const lockTimeout = { 'ssh-agent': '2', 'enable-ssh-alias': '2', 'begin-image': '2', 'add-mapping': '20', 'remove-mapping': '20', 'disconnect-proxy': '20', 'account-proxy': '20', 'claude-token': '20', 'resize-disk': '20', 'resize-memory': '20', 'resize-cpus': '20' }
   const lockArgs = (operation, ...params) => [
     '-k', '-t', lockTimeout[operation] ?? '540', join(cache, 'vm.lock'), process.execPath, fileURLToPath(import.meta.url),
     profile, 'locked-' + operation, ...params,
@@ -351,7 +351,7 @@ async function main() {
     process.exitCode = await boundedSetup('/usr/bin/lockf', lockArgs(action), env)
     return
   }
-  if (['download', 'select-account', 'logout', 'boot', 'mount', 'ensure', 'resize-disk', 'resize-memory', 'begin-image', 'add-mapping', 'remove-mapping', 'enable-ssh-alias', 'ssh-agent'].includes(action)) {
+  if (['download', 'select-account', 'logout', 'boot', 'mount', 'ensure', 'resize-disk', 'resize-memory', 'resize-cpus', 'begin-image', 'add-mapping', 'remove-mapping', 'enable-ssh-alias', 'ssh-agent'].includes(action)) {
     const p = locked(action, ...args)
     if (p.error) throw p.error
     process.exitCode = p.status ?? 1
@@ -521,7 +521,7 @@ exec /usr/bin/python3 "$file" read`
     } catch (e) { await save(jobFile, { status: 'error', message: e.message }) }
     return
   }
-  if (['locked-boot', 'locked-account-proxy', 'locked-claude-token', 'locked-mount', 'locked-ensure', 'locked-resize-disk', 'locked-resize-memory', 'locked-add-mapping', 'locked-remove-mapping'].includes(action)) await update.recover()
+  if (['locked-boot', 'locked-account-proxy', 'locked-claude-token', 'locked-mount', 'locked-ensure', 'locked-resize-disk', 'locked-resize-memory', 'locked-resize-cpus', 'locked-add-mapping', 'locked-remove-mapping'].includes(action)) await update.recover()
   if (action === 'locked-download' || action === 'locked-boot') {
     if (action === 'locked-download') {
       await access(lima, 1)
@@ -672,15 +672,17 @@ trap - EXIT`
     }
     return
   }
-  if (action === 'locked-resize-memory') {
+  if (action === 'locked-resize-memory' || action === 'locked-resize-cpus') {
+    const resize = action === 'locked-resize-cpus' ? resizeCpus : resizeMemory
     if ((state.profileId ?? state.guestUsername) !== owner) throw new Error('虚拟环境用户不匹配。')
-    if (args.length < 2 || args.length > 3) throw new Error('请指定目标内存并确认虚拟机状态。')
+    if (args.length < 2 || args.length > 3) throw new Error('请指定目标值并确认虚拟机状态。')
     if (state.imageConfigPending || await exists(join(data, 'disk-resize.json'))) throw new Error('请先完成镜像更新或磁盘扩容。')
     const panes = JSON.parse(args[2] ?? '{}')
-    const memoryCtl = (command, ...params) => command === 'stop'
+    // Both operations use the same recovery journal the window reads when SSH exits.
+    const resizeCtl = (command, ...params) => command === 'stop'
       ? withMemoryRestart(join(data, 'memory-panes.json'), panes, () => ctl(command, ...params))
       : ctl(command, ...params)
-    const info = await resizeMemory({ ctl: memoryCtl, instance, start, restoreGuest: async () => {
+    const info = await resize({ ctl: resizeCtl, instance, start, restoreGuest: async () => {
       await ensureFirewall()
       await restoreProjects()
     } }, args[0], args[1])

@@ -101,6 +101,7 @@ const values: Record<string, any> = {
   h_flex: makeElement,
   v_flex: makeElement,
   svg: makeElement,
+  Input: { new: makeElement },
   Popup: { new: makeElement },
   window: () => ({ platform }),
   spaces: () => [{ ubuntu: true, tabs: [{ id: "mixed" }, { id: "guest" }] },
@@ -488,12 +489,12 @@ test("desktop status failures can be checked again without starting an installat
   } finally { record = false; }
 });
 
-test("memory and disk settings open confirmation dialogs before changing the VM", () => {
+test("CPU, memory and disk settings open confirmation dialogs before changing the VM", () => {
   record = true;
   openedOverlays.length = 0;
   try {
     const view = new Settings();
-    view.resources = { capacityGiB: 20, pendingGiB: null, memoryGiB: 2, maxMemoryGiB: 16, vmStatus: "Running" };
+    view.resources = { capacityGiB: 20, pendingGiB: null, cpus: 2, maxCpus: 8, memoryGiB: 2, maxMemoryGiB: 16, vmStatus: "Running" };
     const settings = view.virtualMachine({});
     const [resources, connections, image] = settings.items;
     expect(settings.items).toHaveLength(3);
@@ -504,6 +505,12 @@ test("memory and disk settings open confirmation dialogs before changing the VM"
     control(resources, "st-vm-mappings-row")!.click!(null, {});
     expect(openedOverlays.pop()).toEqual({ mod: "frame-settings", kind: "dialog", modal: true,
       width: 540, props: { dialog: "directory-mappings" } });
+    expect(Array.from(renderedItems(resources))).toContain("当前分配 2 核");
+    const cpu = control(resources, "st-vm-cpus");
+    expect(cpu?.items).toContain("调整");
+    cpu!.click!(null, {});
+    expect(openedOverlays.pop()).toEqual({ mod: "frame-settings", kind: "dialog", modal: true,
+      width: 390, props: { dialog: "resize-cpus" } });
     const memory = control(resources, "st-vm-memory");
     expect(memory?.items).toContain("调整");
     memory!.click!(null, {});
@@ -601,28 +608,52 @@ test("SSH Agent switch loads immediately, retries a failed load, and works with 
   } finally { record = false; }
 });
 
-test("memory confirmation validates the size and sends the displayed VM state", async () => {
-  const view = new Settings();
-  view.resizeAction = "resize-memory";
-  view.resources = { memoryGiB: 2, maxMemoryGiB: 8, vmStatus: "Running" };
-  let value = "9", closes = 0;
-  const calls: string[][] = [];
-  view.sizeInput = { value: () => value };
-  view.close = () => { closes++; };
-  view.vmCommand = async (...args: string[]) => { calls.push(args); return { memoryGiB: 4 }; };
-  let job: Promise<void> | undefined;
-  const context = { notify() {}, spawn(task: (cx: unknown) => Promise<void>) { job = task(context); } };
-  view.applySize(context);
-  expect(view.resourceError).toContain("1 至 8 GiB");
-  expect(calls).toEqual([]);
-  value = "2";
-  view.applySize(context);
-  expect(closes).toBe(1);
-  expect(calls).toEqual([]);
-  value = "4";
-  view.applySize(context);
-  view.applySize(context);
-  await job;
-  expect(calls).toEqual([["resize-memory", "4", "Running", JSON.stringify({ p1: "t1", p3: "t3" })]]);
-  expect(closes).toBe(2);
+test("CPU adjustments wait for other VM operations and a stopped guest only needs Save", () => {
+  record = true;
+  try {
+    const view = new Settings();
+    view.resizeAction = "resize-cpus";
+    view.resources = { cpus: 2, maxCpus: 8, vmStatus: "Stopped" };
+    expect(control(view.virtualMachine({}), "st-vm-cpus")).toBeDefined();
+    const dialog = view.capacityDialog({});
+    expect(control(dialog, "st-vm-confirm")?.items).toContain("保存");
+    expect(Array.from(renderedItems(dialog))).toContain("下次启动虚拟机时生效。");
+    view.resources.pendingGiB = 30;
+    expect(control(view.virtualMachine({}), "st-vm-cpus")).toBeUndefined();
+    view.resources.pendingGiB = null;
+    view.desktop = { status: "installing" };
+    expect(control(view.virtualMachine({}), "st-vm-cpus")).toBeUndefined();
+    view.desktop = null;
+    view.imageJob = { status: "running" };
+    expect(control(view.virtualMachine({}), "st-vm-cpus")).toBeUndefined();
+  } finally { record = false; }
 });
+
+for (const [action, unit] of [["resize-memory", "GiB"], ["resize-cpus", "核"]]) {
+  test(`${action} validates the size and sends only guest panes and the displayed VM state`, async () => {
+    const view = new Settings();
+    view.resizeAction = action;
+    view.resources = { cpus: 2, maxCpus: 8, memoryGiB: 2, maxMemoryGiB: 8, vmStatus: "Running" };
+    let value = "9", closes = 0;
+    const calls: string[][] = [];
+    view.sizeInput = { value: () => value };
+    view.close = () => { closes++; };
+    view.vmCommand = async (...args: string[]) => { calls.push(args); return { cpus: 4, memoryGiB: 4 }; };
+    let job: Promise<void> | undefined;
+    const context = { notify() {}, spawn(task: (cx: unknown) => Promise<void>) { job = task(context); } };
+    view.applySize(context);
+    expect(view.resourceError).toContain(`1 至 8 ${unit}`);
+    expect(calls).toEqual([]);
+    value = "2";
+    view.applySize(context);
+    expect(closes).toBe(1);
+    expect(calls).toEqual([]);
+    value = "4";
+    view.applySize(context);
+    view.applySize(context);
+    await job;
+    expect(calls).toEqual([[action, "4", "Running", JSON.stringify({ p1: "t1", p3: "t3" })]]);
+    expect(disk.toasts.at(-1).title).toContain(`已调整为 4 ${unit}`);
+    expect(closes).toBe(2);
+  });
+}
