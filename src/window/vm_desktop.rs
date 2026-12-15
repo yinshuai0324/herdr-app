@@ -20,8 +20,8 @@ pub(super) fn show(parent: &Window, cx: &mut App) -> anyhow::Result<()> {
         .find_map(|w| w.downcast::<Desktop>())
     {
         viewer.update(cx, |view, window, cx| {
-            if matches!(view.phase, Phase::Closed | Phase::Failed(_)) {
-                view.open("open", cx);
+            if matches!(view.phase, Phase::Failed(_)) {
+                view.open(cx);
             }
             window.activate_window();
             view.focus.focus(window, cx);
@@ -42,7 +42,11 @@ pub(super) fn show(parent: &Window, cx: &mut App) -> anyhow::Result<()> {
             ..Default::default()
         },
         |window, cx| {
-            let view = cx.new(Desktop::new);
+            let view = cx.new(|cx| {
+                let mut desktop = Desktop::new(cx);
+                desktop.open(cx);
+                desktop
+            });
             view.read(cx).focus.clone().focus(window, cx);
             view
         },
@@ -52,9 +56,8 @@ pub(super) fn show(parent: &Window, cx: &mut App) -> anyhow::Result<()> {
 }
 
 enum Phase {
-    Busy(&'static str, Instant),
+    Connecting(Instant),
     Live,
-    Closed,
     Failed(String),
 }
 
@@ -70,7 +73,6 @@ pub(super) struct Desktop {
     dimensions: (u16, u16),
     buttons: u8,
     scroll: f32,
-    confirm: bool,
     marked: String,
     cursor: Point<Pixels>,
 }
@@ -82,10 +84,10 @@ impl Focusable for Desktop {
 }
 
 impl Desktop {
-    pub(super) fn new(cx: &mut Context<Self>) -> Self {
-        let mut view = Self {
+    fn new(cx: &mut Context<Self>) -> Self {
+        let view = Self {
             focus: cx.focus_handle(),
-            phase: Phase::Closed,
+            phase: Phase::Connecting(Instant::now()),
             connection: None,
             clipboard: clipboard::State::default(),
             job: None,
@@ -95,7 +97,6 @@ impl Desktop {
             dimensions: (0, 0),
             buttons: 0,
             scroll: 0.,
-            confirm: false,
             marked: String::new(),
             cursor: Point::default(),
         };
@@ -105,23 +106,15 @@ impl Desktop {
             }
         })
         .detach();
-        view.open("open", cx);
         view
     }
 
-    fn open(&mut self, op: &'static str, cx: &mut Context<Self>) {
+    fn open(&mut self, cx: &mut Context<Self>) {
         self.connection = None;
         self.clipboard = clipboard::State::default();
-        self.confirm = false;
         self.buttons = 0;
         self.marked.clear();
-        self.phase = Phase::Busy(
-            match op {
-                "stop" => "正在结束桌面会话",
-                _ => "正在连接虚拟机桌面",
-            },
-            Instant::now(),
-        );
+        self.phase = Phase::Connecting(Instant::now());
         if let Some(old) = self.image.take() {
             cx.drop_image(old, None);
         }
@@ -132,7 +125,7 @@ impl Desktop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 if this
                     .update(cx, |view, cx| {
-                        let Phase::Busy(_, since) = view.phase else {
+                        let Phase::Connecting(since) = view.phase else {
                             return false;
                         };
                         if since.elapsed().as_secs() > 45 && view.connection.is_some() {
@@ -153,7 +146,7 @@ impl Desktop {
         self.job = Some(cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { crate::lan_workspace::vm_desktop(op) })
+                .spawn(async move { crate::lan_workspace::vm_desktop("open") })
                 .await;
             let reply = match result {
                 Ok(reply) => reply,
@@ -162,13 +155,6 @@ impl Desktop {
                     return;
                 }
             };
-            if op == "stop" {
-                let _ = this.update(cx, |view, cx| {
-                    view.phase = Phase::Closed;
-                    cx.notify();
-                });
-                return;
-            }
             let config = reply["sshConfig"].as_str().unwrap_or_default().to_owned();
             let transport = cx
                 .background_executor()
@@ -449,52 +435,29 @@ impl Render for Desktop {
                         .text_color(c("muted"))
                         .child("Ubuntu · Xfce")
                         .child(div().flex_1().min_w_0().truncate().child(
-                            if !self.marked.is_empty() || self.confirm {
+                            if !self.marked.is_empty() {
                                 self.marked.clone()
                             } else {
                                 self.clipboard.notice.to_owned()
                             },
                         ))
-                        .when(self.confirm, |d| {
-                            d.child("桌面程序将退出，请先保存工作。").child(
-                                button("取消", false).on_click(cx.listener(|this, _, _, cx| {
-                                    this.confirm = false;
-                                    cx.notify();
-                                })),
-                            )
-                        })
+                        // Match the Mac close button. Dropping this viewer closes
+                        // its SSH channels without stopping the guest user service.
                         .child(
-                            button(
-                                if self.confirm {
-                                    "确认结束"
-                                } else {
-                                    "结束桌面会话"
-                                },
-                                false,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if this.confirm {
-                                    this.open("stop", cx);
-                                } else {
-                                    this.confirm = true;
-                                    cx.notify();
-                                }
-                            })),
+                            button("断开连接", false)
+                                .debug_selector(|| "desktop-disconnect".into())
+                                .on_click(|_, window, _| window.remove_window()),
                         ),
                 )
                 .child(self.screen(window, cx)),
-            Phase::Busy(label, since) => {
-                root.child(format!("{label} · {} 秒", since.elapsed().as_secs()))
-            }
-            Phase::Closed => root.child("桌面会话已结束").child(
-                button("重新打开", true)
-                    .on_click(cx.listener(|this, _, _, cx| this.open("open", cx))),
-            ),
+            Phase::Connecting(since) => root.child(format!(
+                "正在连接虚拟机桌面 · {} 秒",
+                since.elapsed().as_secs()
+            )),
             Phase::Failed(error) => root
                 .child(div().text_color(c("blocked")).child(error.clone()))
                 .child(
-                    button("重新连接", true)
-                        .on_click(cx.listener(|this, _, _, cx| this.open("open", cx))),
+                    button("重新连接", true).on_click(cx.listener(|this, _, _, cx| this.open(cx))),
                 ),
         }
     }
@@ -577,6 +540,24 @@ impl EntityInputHandler for Desktop {
 mod tests {
     use super::coordinates;
     use gpui::{Bounds, point, px, size};
+
+    #[gpui::test]
+    fn disconnect_only_closes_the_viewer(cx: &mut gpui::TestAppContext) {
+        let parent = cx.add_empty_window();
+        let (viewer, context) = parent.cx.add_window_view(|_, cx| {
+            let mut view = super::Desktop::new(cx);
+            view.phase = super::Phase::Live;
+            view
+        });
+        assert_eq!(context.windows().len(), 2);
+        context.update(|w, cx| w.draw(cx).clear(cx));
+        let button = context.debug_bounds("desktop-disconnect").unwrap();
+        context.simulate_click(button.center(), gpui::Modifiers::default());
+        parent.run_until_parked();
+        assert_eq!(parent.windows().len(), 1);
+        assert!(viewer.read_with(parent, |v, _| v.job.is_none()));
+    }
+
     #[gpui::test]
     #[ignore]
     fn isolated_gpui_view(cx: &mut gpui::TestAppContext) {

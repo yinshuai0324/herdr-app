@@ -24,6 +24,27 @@ def prepare(password=b""):
 
 
 class DesktopTests(unittest.TestCase):
+    def test_reopen_keeps_the_active_desktop_and_never_stops_it(self):
+        with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
+            root = Path(temp)
+            stack.enter_context(mock.patch.object(guest, "ROOT", root))
+            stack.enter_context(mock.patch.object(guest, "RFB", mock.Mock(is_socket=lambda: True)))
+            stack.enter_context(mock.patch.object(guest.os, "getuid", return_value=1000))
+            stack.enter_context(mock.patch.object(guest.os, "umask"))
+            stack.enter_context(mock.patch.object(guest, "desktop_bus"))
+            stack.enter_context(mock.patch.object(guest, "status", return_value={"status": "installed"}))
+            stack.enter_context(mock.patch.object(guest, "active", return_value=True))
+            service = stack.enter_context(mock.patch.object(guest, "service"))
+            command = stack.enter_context(mock.patch.object(guest, "run"))
+            output = stack.enter_context(mock.patch.object(sys, "stdout", io.StringIO()))
+            guest.main("open")
+            with self.assertRaisesRegex(RuntimeError, "未知的桌面操作"):
+                guest.main("stop")
+            guest.main("open")
+            self.assertEqual(output.getvalue().splitlines(), ["ready", "ready"])
+            service.assert_not_called()
+            command.assert_not_called()
+
     def test_existing_keyrings_are_not_modified(self):
         with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, HOME=home), \
              mock.patch.object(guest, "default_collection") as default, \

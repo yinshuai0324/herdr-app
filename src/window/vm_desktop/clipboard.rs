@@ -55,7 +55,6 @@ impl Desktop {
             return;
         };
         if !matches!(self.phase, Phase::Live)
-            || self.confirm
             || !self.marked.is_empty()
             || self.clipboard.job.is_some()
             || !window.is_window_active()
@@ -95,7 +94,6 @@ impl Desktop {
                 let terminal = ready?;
                 if !window.is_window_active()
                     || !view.focus.is_focused(window)
-                    || view.confirm
                     || !view.marked.is_empty()
                 {
                     return Err("剪贴板操作已取消");

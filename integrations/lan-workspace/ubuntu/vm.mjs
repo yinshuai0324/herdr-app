@@ -68,7 +68,9 @@ export async function vmDesktop(operation, { owner, state, sshConfig, control, o
   if (!owner || (state.profileId ?? state.guestUsername) !== owner || !state.ready) {
     throw Error('当前账号的虚拟环境尚未就绪。')
   }
-  if (!['status', 'install', 'open', 'stop'].includes(operation)) throw Error('未知的桌面操作。')
+  // A legacy viewer may still request "stop". Disconnecting is local only.
+  if (operation === 'stop') return { status: 'done' }
+  if (!['status', 'install', 'open'].includes(operation)) throw Error('未知的桌面操作。')
   if (operation === 'install' && !(await online())) throw Error('请先重连虚拟机代理，再安装桌面环境。')
   const prefix = operation === 'install' ? ['sudo', '-n'] : []
   const args = [...prefix, '/usr/bin/python3', '-I', '-c', script, operation]
@@ -79,7 +81,6 @@ export async function vmDesktop(operation, { owner, state, sshConfig, control, o
     try { reply = await control(args, key, signal) }
     finally { key.fill(0) }
   }
-  if (operation === 'stop') return { status: 'done' }
   if (operation === 'install' || operation === 'status') {
     const job = JSON.parse(reply)
     if (!['installed', 'installing', 'missing', 'error'].includes(job?.status)) throw Error('无法读取桌面环境状态。')

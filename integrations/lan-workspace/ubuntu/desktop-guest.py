@@ -245,10 +245,6 @@ def main(action):
     ROOT.mkdir(mode=0o700, exist_ok=True)
     with (ROOT / "lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if action == "stop":
-            if active(UNIT):
-                run("systemctl", "--user", "stop", UNIT, timeout=35)
-            return
         if action != "open":
             raise RuntimeError("未知的桌面操作。")
         if status()["status"] != "installed":

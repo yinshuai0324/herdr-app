@@ -166,7 +166,7 @@ test('desktop status and viewing never invoke the privileged installer', async (
     control: async args => {
       calls.push(args)
       return { status: '{"status":"missing"}', install: '{"status":"installing","message":"下载中"}',
-        open: 'ready', stop: '' }[args.at(-1)]
+        open: 'ready' }[args.at(-1)]
     },
   }
   await assert.rejects(vmDesktop('open', { ...options, owner: 'b' }), /当前账号/)
@@ -176,14 +176,26 @@ test('desktop status and viewing never invoke the privileged installer', async (
   assert.deepEqual(calls, [])
   assert.deepEqual(await vmDesktop('status', options), { status: 'missing' })
   assert.deepEqual(await vmDesktop('open', options), { status: 'ready', sshConfig: 'local-config' })
-  await vmDesktop('stop', options)
+  assert.deepEqual(await vmDesktop('stop', options), { status: 'done' })
   assert.deepEqual(await vmDesktop('install', { ...options, online: async () => true }),
     { status: 'installing', message: '下载中' })
   assert.deepEqual(calls.map(args => [args[0], args.at(-1)]), [
-    ['/usr/bin/python3', 'status'], ['/usr/bin/python3', 'open'], ['/usr/bin/python3', 'stop'], ['sudo', 'install'],
+    ['/usr/bin/python3', 'status'], ['/usr/bin/python3', 'open'], ['sudo', 'install'],
   ])
   await assert.rejects(vmDesktop('open', { ...options, control: async () => 'missing' }), /未能打开/)
   await assert.rejects(vmDesktop('status', { ...options, control: async () => '{}' }), /无法读取/)
+})
+
+test('disconnecting a legacy viewer never sends a guest command and reopening reuses the desktop', async () => {
+  const operations = []
+  const options = {
+    owner: 'alice', state: { ready: true, profileId: 'alice' }, script: 'code', sshConfig: 'config',
+    control: async args => { operations.push(args.at(-1)); return 'ready' },
+  }
+  const original = await vmDesktop('open', options)
+  await vmDesktop('stop', options)
+  assert.deepEqual(await vmDesktop('open', options), original)
+  assert.deepEqual(operations, ['open', 'open'])
 })
 
 test('desktop keys are scoped to the account and never replaced on a failed lookup', () => {
