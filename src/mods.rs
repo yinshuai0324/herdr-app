@@ -551,6 +551,7 @@ fn scan_dir(root: &Path, prefix: &str, previous: &BTreeMap<String, Found>) -> BT
 pub enum Request {
     Run { name: String, args: Value },
     OpenOverlay { id: String, spec: Value },
+    OpenVmDesktop,
     CloseOverlay { id: String },
     /// The OS window's title; `None` restores the default.
     SetWindowTitle(Option<String>),
@@ -1351,7 +1352,7 @@ fn exec_future(command: String, args: Vec<String>, cwd: Option<String>, on: Opti
 }
 
 fn settings_frame_declarations() -> String {
-    format!("{DECLARATIONS}\nexport function unavailableLayoutOptions(): unknown;")
+    format!("{DECLARATIONS}\nexport function unavailableLayoutOptions(): unknown;\nexport function openVmDesktop(): void;")
 }
 
 fn module(inst: Instance, copy: u64) -> HostModule {
@@ -1670,6 +1671,12 @@ fn module(inst: Instance, copy: u64) -> HostModule {
         });
     if settings_frame {
         module
+            .function("openVmDesktop", |_| {
+                if cfg!(target_os = "macos") && !checking() {
+                    request(Request::OpenVmDesktop);
+                }
+                Ok(HostValue::Null)
+            })
             .function("unavailableLayoutOptions", reader(reads, "unavailableLayoutOptions", |s| &s.unavailable_layout_options))
             .declarations(settings_frame_declarations())
     } else {

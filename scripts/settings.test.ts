@@ -112,6 +112,7 @@ const values: Record<string, any> = {
     { tab: "guest", pane: "p4", terminal: null },
     { tab: "ssh", pane: "p5", terminal: "server/t1", location: "remote" },
   ],
+  openVmDesktop: () => commands.push("openVmDesktop"),
   openOverlay: (spec: unknown) => { openedOverlays.push(spec); return "test-dialog"; },
   updates: () => ({ core: { version: "0.1.22" } }),
   hc: async () => ({ code: 0, stdout: '{"machines":[]}', stderr: "" }),
@@ -422,6 +423,69 @@ test("Settings saves Windows as no distro", async () => {
   await settled((cx) => view.selectWsl(null, cx));
   expect(view.person).toEqual({ font: "Geist" });
   expect(JSON.parse(disk.raw!)).toEqual({ font: "Geist" });
+});
+
+test("desktop install is opt-in and the separate viewer opens only on request", async () => {
+  record = true;
+  const before = commands.length;
+  try {
+    const view = new Settings();
+    const calls: string[][] = [];
+    let result = { status: "missing" };
+    view.resources = { vmStatus: "Running" };
+    view.vmCommand = async (...args: string[]) => { calls.push(args); return result; };
+    let job: Promise<void> | undefined;
+    const cx = { notify() {}, spawn(task: (cx: unknown) => Promise<void>) { job = task(cx); } };
+    const button = (id: string) => control(view.virtualMachine({}), "st-vm-desktop-" + id);
+    view.refreshDesktop(cx);
+    await job;
+    expect(calls).toEqual([["desktop", "status"]]);
+    expect(button("view")).toBeUndefined();
+    result = { status: "installing" };
+    const install = button("install")!;
+    install.click!(null, cx);
+    install.click!(null, cx);
+    await job;
+    expect(calls.filter(c => c[1] === "install")).toHaveLength(1);
+    expect(button("install")).toBeUndefined();
+    expect(control(view.virtualMachine({}), "st-vm-grow")).toBeUndefined();
+    expect(control(view.virtualMachine({}), "st-image-update")).toBeUndefined();
+    result = { status: "installed" };
+    view.refreshDesktop(cx);
+    await job;
+    expect(commands.length).toBe(before);
+    expect(button("install")).toBeUndefined();
+    button("view")!.click!(null, cx);
+    expect(commands.slice(before)).toEqual(["openVmDesktop"]);
+    expect(calls.map(c => c[1])).toEqual(["status", "install", "status"]);
+    view.resources.vmStatus = "Stopped";
+    expect(button("view")).toBeUndefined();
+    expect(button("install")).toBeUndefined();
+    const menu = await readFile(new URL("../defaults/mods/new-menu/main.js", import.meta.url), "utf8");
+    expect(menu).not.toMatch(/Cindy|openVmDesktop|桌面版/);
+  } finally { record = false; commands.splice(before); }
+});
+
+test("desktop status failures can be checked again without starting an installation", async () => {
+  record = true;
+  try {
+    const view = new Settings();
+    view.resources = { vmStatus: "Running" };
+    let job: Promise<void> | undefined;
+    const cx = { notify() {}, spawn(task: (cx: unknown) => Promise<void>) { job = task(cx); } };
+    view.vmCommand = async () => { throw Error("读取失败"); };
+    view.refreshDesktop(cx);
+    await job;
+    expect(control(view.virtualMachine({}), "st-vm-desktop-install")).toBeUndefined();
+    view.vmCommand = async (action: string, operation: string) => {
+      expect([action, operation]).toEqual(["desktop", "status"]);
+      return { status: "error", message: "下载失败" };
+    };
+    control(view.virtualMachine({}), "st-vm-desktop-refresh")!.click!(null, cx);
+    await job;
+    expect(Array.from(renderedItems(view.virtualMachine({})))).toContain("下载失败");
+    expect(control(view.virtualMachine({}), "st-vm-desktop-install")!.items).toContain("重试安装");
+  } finally { record = false; }
 });
 
 test("memory and disk settings open confirmation dialogs before changing the VM", () => {

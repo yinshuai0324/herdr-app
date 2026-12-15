@@ -2,7 +2,7 @@
 
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, InputState, Input, Popup } from "gpui-base";
-import { hc, run, exec, panes, spaces, theme, themes, fonts, updates, settings, layout, layoutOptions, unavailableLayoutOptions, layouts, shared, setShared, appHome, pickFolder, readTextFile, writeTextFile, playSound, props, closeOverlay, openOverlay, notify, window, machineSshPasswordsAvailable, setMachineSshPassword } from "herdr";
+import { hc, run, exec, openVmDesktop, panes, spaces, theme, themes, fonts, updates, settings, layout, layoutOptions, unavailableLayoutOptions, layouts, shared, setShared, appHome, pickFolder, readTextFile, writeTextFile, playSound, props, closeOverlay, openOverlay, notify, window, machineSshPasswordsAvailable, setMachineSshPassword } from "herdr";
 
 const I = (name) => `frame/settings/${name}.svg`;
 const SSH_PASSWORDS = "ssh-machine.passwords";
@@ -104,6 +104,7 @@ export default class Settings extends View {
       if (["running", "configuring"].includes(this.imageJob?.status)) this.refreshImage(cx);
     });
     cx.timer.every(3000, (cx) => {
+      if (this.section === "vm" && this.desktop?.status === "installing") this.refreshDesktop(cx);
       if (this.section !== "machines") return;
       cx.spawn(async (cx) => {
         await this.loadMachines();
@@ -1160,6 +1161,46 @@ export default class Settings extends View {
     this.refreshImage(cx);
   }
 
+  // Only an explicit install click starts apt. The VM owns the job, so reopening
+  // Settings after closing the window resumes its progress without restarting it.
+  refreshDesktop(cx, install = false) {
+    if (this.desktopRequest || this.resources?.vmStatus !== "Running") return;
+    if (install && (this.resourceBusy || !["missing", "error"].includes(this.desktop?.status))) return;
+    this.desktopRequest = true;
+    if (install) this.desktop = { status: "installing", message: "正在准备安装…" };
+    cx.notify();
+    cx.spawn(async cx => {
+      try {
+        this.desktop = await this.vmCommand("desktop", install ? "install" : "status");
+      } catch (e) {
+        this.desktop = { status: install ? "error" : "unavailable", message: e.message };
+      } finally {
+        this.desktopRequest = false;
+        cx.notify();
+      }
+    });
+  }
+
+  desktopRow(t, busy) {
+    const row = (detail, action = div()) => this.row(t, "桌面环境", detail, action);
+    if (this.resources?.vmStatus !== "Running") return row(this.resources ? "启动虚拟机后可安装和查看桌面。" : null);
+    const { status, message } = this.desktop ?? {};
+    if (status === "installed") {
+      return row("Xfce 已安装", busy ? div() :
+        this.button(t, "st-vm-desktop-view", "查看桌面", () => openVmDesktop()));
+    }
+    if (status === "installing") {
+      return row(message || "正在安装桌面组件…", div().text_size(13).text_color(t.dim).child("安装中"));
+    }
+    if (!status || this.desktopRequest) return row("正在检查桌面环境…");
+    if (status === "unavailable") {
+      return row(message, this.button(t, "st-vm-desktop-refresh", "重新检查", (_e, cx) => this.refreshDesktop(cx)));
+    }
+    return row(message || "安装轻量级 Xfce 桌面，需预留 2 GiB 空间。", busy ? div() :
+      this.button(t, "st-vm-desktop-install", status === "error" ? "重试安装" : "安装",
+        (_e, cx) => this.refreshDesktop(cx, true)));
+  }
+
   refreshImage(cx, operation) {
     if (this.imageRequest) return;
     this.imageRequest = true;
@@ -1178,8 +1219,8 @@ export default class Settings extends View {
 
   imageSettings(t) {
     const job = this.imageJob ?? {};
-    const busy = this.imageRequest || job.status === "running" || this.resourceBusy === "apply";
-    const confirm = job.status === "available" && !this.imageLater;
+    const busy = this.imageRequest || job.status === "running" || this.resourceBusy === "apply" || this.desktop?.status === "installing";
+    const confirm = job.status === "available" && !this.imageLater && this.desktop?.status !== "installing";
     const description = {
       running: job.message || "正在准备更新…",
       available: "新镜像已下载并通过校验。",
@@ -1213,6 +1254,8 @@ export default class Settings extends View {
       try {
         this.resources = await this.vmCommand("disk-info");
         if (this.sizeInput && !this.resources.pendingGiB) this.sizeInput.focus();
+        if (!this.sizeInput && this.resources.vmStatus === "Running") this.refreshDesktop(cx);
+        else this.desktop = null;
       }
       catch (e) { this.resources = null; this.resourceError = e.message; }
       finally { this.resourceBusy = null; cx.notify(); }
@@ -1409,7 +1452,7 @@ export default class Settings extends View {
     const openForm = dialog => openOverlay({ mod: "frame-settings", kind: "dialog",
       modal: true, width: dialog === "directory-mappings" ? 540 : 390, props: { dialog } });
     const imageBusy = ["running", "configuring"].includes(this.imageJob?.status) || (this.imageJob?.status === "available" && !this.imageLater);
-    const busy = this.resourceBusy || imageBusy;
+    const busy = this.resourceBusy || imageBusy || this.desktop?.status === "installing";
     const reading = this.resourceBusy === "read" ? "正在读取容量…" : null;
     const memoryAction = !busy && !info?.pendingGiB && ["Running", "Stopped"].includes(info?.vmStatus)
       ? this.button(t, "st-vm-memory", "调整", () => openForm("resize-memory")) : div();
@@ -1419,6 +1462,7 @@ export default class Settings extends View {
     const resources = this.group(t, "虚拟机资源", [
       this.row(t, "虚拟机内存", info ? `当前分配 ${info.memoryGiB} GiB` : reading, memoryAction),
       this.row(t, "虚拟磁盘", info ? `当前容量 ${info.capacityGiB} GiB` : reading, diskAction),
+      this.desktopRow(t, busy),
       this.row(t, "目录映射", "在虚拟环境中读写选定的 Mac 文件夹。",
         this.button(t, "st-vm-mappings", "管理", (_e, cx) => {
           cx.stop_propagation();

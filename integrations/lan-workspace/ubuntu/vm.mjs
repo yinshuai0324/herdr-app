@@ -49,6 +49,25 @@ export function proxyStatus(snapshot) {
   return { connected, ip: ip || null, ...(!connected && error ? { error: error.trim() } : {}) }
 }
 
+export async function vmDesktop(operation, { owner, state, sshConfig, control, online, script }) {
+  if (!owner || (state.profileId ?? state.guestUsername) !== owner || !state.ready) {
+    throw Error('当前账号的虚拟环境尚未就绪。')
+  }
+  if (!['status', 'install', 'open', 'stop'].includes(operation)) throw Error('未知的桌面操作。')
+  if (operation === 'install' && !(await online())) throw Error('请先重连虚拟机代理，再安装桌面环境。')
+  const prefix = operation === 'install' ? ['sudo', '-n'] : []
+  const args = [...prefix, '/usr/bin/python3', '-I', '-c', script, operation]
+  const reply = await control(args, undefined, AbortSignal.timeout(operation === 'status' ? 12000 : 45000))
+  if (operation === 'stop') return { status: 'done' }
+  if (operation === 'install' || operation === 'status') {
+    const job = JSON.parse(reply)
+    if (!['installed', 'installing', 'missing', 'error'].includes(job?.status)) throw Error('无法读取桌面环境状态。')
+    return { status: job.status, ...(typeof job.message === 'string' ? { message: job.message.slice(0, 160) } : {}) }
+  }
+  if (reply.trim() !== 'ready') throw Error('未能打开虚拟机桌面。')
+  return { status: 'ready', sshConfig }
+}
+
 export function projectMount(folder) {
   const key = createHash('sha256').update(folder).digest('hex').slice(0, 16)
   return { location: folder, mountPoint: '/workspace/' + key + '/' + basename(folder), writable: true }
@@ -392,11 +411,22 @@ exec /usr/bin/python3 "$file" read`
     console.log(JSON.stringify([claude, codex].filter(Boolean)))
     return
   }
-  if (action === 'proxy-status') {
+  async function currentProxy() {
     const snapshot = await guestControl(['sudo', '-n', 'sh', '-ec',
       'cat /etc/duodian-mihomo/expected-ip; echo; /usr/local/lib/duodian-egress/nft -j list set inet duodian online; printf "\\036"; if test -f /etc/duodian-mihomo/config-error; then cat /etc/duodian-mihomo/config-error; fi'],
       undefined, AbortSignal.timeout(4500))
-    console.log(JSON.stringify(proxyStatus(snapshot)))
+    return proxyStatus(snapshot)
+  }
+  if (action === 'desktop') {
+    if (args.length !== 1) throw Error('缺少桌面操作。')
+    const reply = await vmDesktop(args[0], { owner, state, sshConfig, control: guestControl,
+      online: async () => (await currentProxy()).connected,
+      script: await readFile(join(here, 'desktop-guest.py'), 'utf8') })
+    console.log(JSON.stringify(reply))
+    return
+  }
+  if (action === 'proxy-status') {
+    console.log(JSON.stringify(await currentProxy()))
     return
   }
   const bootName = action === 'locked-boot' ? loginName(args[1] ?? state.pendingGuestUsername ?? state.guestUsername ?? args[0]) : null

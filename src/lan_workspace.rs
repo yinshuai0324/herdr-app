@@ -200,6 +200,12 @@ fn run_ubuntu_setup(action: &str, args: &[&str], private_input: Option<&[u8]>,
     Err(message.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or("环境准备失败，请重试。").chars().take(240).collect())
 }
 
+/// Only the signed runtime decides which account's SSH configuration to use.
+pub(crate) fn vm_desktop(operation: &str) -> Result<Value, String> {
+    let reply = run_ubuntu_setup("desktop", &[operation], None, None)?;
+    serde_json::from_slice(&reply).map_err(|_| "无法读取虚拟机桌面状态。".to_owned())
+}
+
 pub(crate) fn image_needs_account() -> bool {
     std::fs::read(crate::mods::app_dir().join("ubuntu/state.json")).ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())

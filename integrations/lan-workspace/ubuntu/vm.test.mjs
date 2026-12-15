@@ -157,3 +157,32 @@ test('directory mappings use the guest login home, keep external volumes distinc
   assert.equal(splitDirectory([], 'guest', a.mountPoint + '/src', 'host', [a]).cwd, '/Users/mac/a/b/src')
   assert.equal(splitDirectory([], 'host', a.location + '/src', 'guest', [a]).cwd, '/home/guest/a/b/src')
 })
+
+test('desktop status and viewing never invoke the privileged installer', async () => {
+  const { vmDesktop } = await import('./vm.mjs')
+  const calls = []
+  const options = {
+    state: { profileId: 'a', ready: true }, owner: 'a', script: 'code', sshConfig: 'local-config',
+    online: async () => false,
+    control: async args => {
+      calls.push(args)
+      return { status: '{"status":"missing"}', install: '{"status":"installing","message":"下载中"}',
+        open: 'ready', stop: '' }[args.at(-1)]
+    },
+  }
+  await assert.rejects(vmDesktop('open', { ...options, owner: 'b' }), /当前账号/)
+  await assert.rejects(vmDesktop('open', { ...options, state: { profileId: 'a' } }), /未就绪/)
+  await assert.rejects(vmDesktop('install', options), /代理/)
+  await assert.rejects(vmDesktop('install-worker', options), /未知/)
+  assert.deepEqual(calls, [])
+  assert.deepEqual(await vmDesktop('status', options), { status: 'missing' })
+  assert.deepEqual(await vmDesktop('open', options), { status: 'ready', sshConfig: 'local-config' })
+  await vmDesktop('stop', options)
+  assert.deepEqual(await vmDesktop('install', { ...options, online: async () => true }),
+    { status: 'installing', message: '下载中' })
+  assert.deepEqual(calls.map(args => [args[0], args.at(-1)]), [
+    ['/usr/bin/python3', 'status'], ['/usr/bin/python3', 'open'], ['/usr/bin/python3', 'stop'], ['sudo', 'install'],
+  ])
+  await assert.rejects(vmDesktop('open', { ...options, control: async () => 'missing' }), /未能打开/)
+  await assert.rejects(vmDesktop('status', { ...options, control: async () => '{}' }), /无法读取/)
+})
