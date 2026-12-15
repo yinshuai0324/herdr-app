@@ -1,6 +1,6 @@
 //! A deliberately small RFB 3.8 client. We only request true-colour raw
 //! rectangles from the private Unix socket, through the VM's own SSH config.
-//! No TCP listener, browser, clipboard sync, or third-party desktop viewer.
+//! Clipboard requests use a separate on-demand channel, never RFB CutText.
 use anyhow::{Context, Result, bail, ensure};
 use std::io::{BufReader, Read, Write};
 use std::process::{Child, Stdio};
@@ -9,6 +9,7 @@ use std::sync::mpsc::{SyncSender, sync_channel};
 pub struct Session {
     ssh: Child,
     input: SyncSender<Vec<u8>>,
+    pub(super) config: String,
 }
 
 impl Drop for Session {
@@ -25,40 +26,48 @@ pub struct Frame {
     pub bgra: Vec<u8>,
 }
 
+pub(super) fn ssh(config: &str, command: &str) -> std::io::Result<Child> {
+    crate::spawn::detached_command("/usr/bin/ssh")
+        .args([
+            "-T",
+            "-F",
+            config,
+            "-o",
+            "ControlPath=none",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ForwardAgent=no",
+            "-o",
+            "ClearAllForwardings=yes",
+            "-o",
+            "ConnectTimeout=6",
+            "-o",
+            "ServerAliveInterval=4",
+            "-o",
+            "ServerAliveCountMax=2",
+            "lima-ubuntu",
+            command,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+}
+
 impl Session {
     pub fn connect(config: &str) -> Result<(Self, async_channel::Receiver<Frame>)> {
-        let mut ssh = crate::spawn::detached_command("/usr/bin/ssh")
-            .args([
-                "-T",
-                "-F",
-                config,
-                "-o",
-                "ControlPath=none",
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "ForwardAgent=no",
-                "-o",
-                "ClearAllForwardings=yes",
-                "-o",
-                "ConnectTimeout=6",
-                "-o",
-                "ServerAliveInterval=4",
-                "-o",
-                "ServerAliveCountMax=2",
-                "lima-ubuntu",
-                "exec socat STDIO UNIX-CONNECT:/run/user/$(id -u)/duodian-desktop/rfb.sock",
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
+        let mut ssh = ssh(
+            config,
+            "exec socat STDIO UNIX-CONNECT:/run/user/$(id -u)/duodian-desktop/rfb.sock",
+        )?;
         let mut output = ssh.stdin.take().unwrap();
         let mut input = BufReader::new(ssh.stdout.take().unwrap());
         let (tx, rx) = sync_channel::<Vec<u8>>(256);
         let (frames, view) = async_channel::bounded(1);
         let session = Self {
             ssh,
+            config: config.to_owned(),
             input: tx.clone(),
         };
         std::thread::Builder::new()
@@ -145,7 +154,7 @@ fn stream(
                 3 => {
                     read::<3>(input)?;
                     skip_string(input)?;
-                } // never import guest clipboard
+                } // ignore unsolicited guest clipboard updates
                 _ => bail!("unexpected RFB message"),
             }
         }

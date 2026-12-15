@@ -1,5 +1,6 @@
 //! A separate Mac window holds only the viewer. Closing it disconnects
 //! the SSH display without logging out of the guest desktop.
+mod clipboard;
 mod rfb;
 use super::c;
 use gpui::prelude::FluentBuilder as _;
@@ -61,6 +62,7 @@ pub(super) struct Desktop {
     focus: FocusHandle,
     phase: Phase,
     connection: Option<rfb::Session>,
+    clipboard: clipboard::State,
     job: Option<Task<()>>,
     ticker: Option<Task<()>>,
     image: Option<Arc<RenderImage>>,
@@ -85,6 +87,7 @@ impl Desktop {
             focus: cx.focus_handle(),
             phase: Phase::Closed,
             connection: None,
+            clipboard: clipboard::State::default(),
             job: None,
             ticker: None,
             image: None,
@@ -108,6 +111,7 @@ impl Desktop {
 
     fn open(&mut self, op: &'static str, cx: &mut Context<Self>) {
         self.connection = None;
+        self.clipboard = clipboard::State::default();
         self.confirm = false;
         self.buttons = 0;
         self.marked.clear();
@@ -215,6 +219,7 @@ impl Desktop {
 
     fn failed(&mut self, message: String, cx: &mut Context<Self>) {
         self.connection = None;
+        self.clipboard = clipboard::State::default();
         if let Some(image) = self.image.take() {
             cx.drop_image(image, None);
         }
@@ -235,12 +240,19 @@ impl Desktop {
         }
     }
 
-    fn key(&mut self, ev: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.connection.is_none() || !self.marked.is_empty() {
             return;
         }
         let k = &ev.keystroke;
         let m = k.modifiers;
+        if m.platform && !m.alt && !m.control && matches!(k.key.as_str(), "c" | "v") {
+            if !ev.is_held {
+                self.transfer(k.key == "c", m.shift, window, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
         if m.platform && !matches!(k.key.as_str(), "a" | "c" | "v" | "x" | "z" | "f") {
             return;
         }
@@ -412,6 +424,13 @@ impl Render for Desktop {
             .gap(px(12.))
             .text_size(px(13.))
             .track_focus(&self.focus)
+            .on_action(cx.listener(
+                |this, action: &herdr_shell::action::ShellAction, window, cx| match action.id() {
+                    "terminal.copy" => this.transfer(true, false, window, cx),
+                    "terminal.paste" => this.transfer(false, false, window, cx),
+                    _ => cx.propagate(),
+                },
+            ))
             .on_key_down(cx.listener(Self::key));
         match &self.phase {
             Phase::Live => root
@@ -429,7 +448,13 @@ impl Render for Desktop {
                         .border_color(c("border"))
                         .text_color(c("muted"))
                         .child("Ubuntu · Xfce")
-                        .child(div().flex_1().child(self.marked.clone()))
+                        .child(div().flex_1().min_w_0().truncate().child(
+                            if !self.marked.is_empty() || self.confirm {
+                                self.marked.clone()
+                            } else {
+                                self.clipboard.notice.to_owned()
+                            },
+                        ))
                         .when(self.confirm, |d| {
                             d.child("桌面程序将退出，请先保存工作。").child(
                                 button("取消", false).on_click(cx.listener(|this, _, _, cx| {
