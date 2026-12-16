@@ -6,6 +6,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import secrets
 import shutil
@@ -21,12 +22,18 @@ UNIT = "duodian-desktop.service"
 INSTALL = "duodian-desktop-install.service"
 INSTALL_LOCK = Path("/run/duodian-desktop-install.lock")
 PROGRESS = Path("/run/duodian-desktop-install.json")
+AUTH_INSTALL = "duodian-desktop-auth.service"
+AUTH_READY = Path("/run/duodian-desktop-auth.ready")
+AUTH_RETRY = Path("/run/duodian-desktop-auth.retry")
+AUTH_AGENT = "/usr/lib/policykit-1-gnome/polkit-gnome-authentication-agent-1"
+AUTH_PACKAGES = ("pkexec", "polkitd", "policykit-1-gnome")
 CINDY_INSTALL = "duodian-cindy-install.service"
 CINDY_PROGRESS = Path("/run/duodian-cindy-install.json")
 CINDY_RECEIPT = Path("/var/lib/duodian-cindy.json")
 CINDY_BUILD_INFO = Path("/usr/lib/cindy/resources/linux-build-info")
 CINDY_PACKAGE = re.compile(r"cindy(?:[-.][a-z0-9][a-z0-9.+-]*)?")
 CINDY_HOST = "app-build-apk.oss-cn-shenzhen.aliyuncs.com"
+CINDY_UPDATES = {"global": "hotfix.cindy.app", "cn": "hotfix.cindy.com.cn"}
 CINDY_EDITIONS = {"global": "国际版", "cn": "大陆版"}
 RUNTIME = Path("/run/user") / str(os.getuid())
 ROOT = RUNTIME / "duodian-desktop"
@@ -44,6 +51,7 @@ PACKAGES = (
     "xdg-user-dirs", "xdg-utils", "adwaita-icon-theme", "fonts-noto-cjk",
     "fonts-dejavu-core", "tigervnc-standalone-server", "xauth", "x11-utils",
     "socat", "epiphany-browser", "dbus-user-session", "gnome-keyring", "libsecret-1-0",
+    *AUTH_PACKAGES,
 )
 QUIET = dict(stdout=sp.DEVNULL, stderr=sp.DEVNULL, stdin=sp.DEVNULL)
 
@@ -112,6 +120,49 @@ def apt_command():
     os.environ.update(DEBIAN_FRONTEND="noninteractive", NEEDRESTART_MODE="l")
     return ["apt-get", "-o", "Acquire::Retries=2", "-o", "Acquire::Languages=none",
             "-o", "Acquire::http::Timeout=30", "-o", "DPkg::Lock::Timeout=60"]
+
+
+def begin_auth_repair():
+    # Never turn a headless machine into a desktop or block existing viewers.
+    with INSTALL_LOCK.open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if AUTH_READY.exists() or any(map(active, (INSTALL, CINDY_INSTALL, AUTH_INSTALL))):
+            return
+        if AUTH_RETRY.exists() and time.time() - AUTH_RETRY.stat().st_mtime < 300:
+            return
+        uid = int(os.environ["SUDO_UID"])
+        if uid > 0:
+            AUTH_RETRY.touch()
+            if installed():
+                service(AUTH_INSTALL, "auth-worker-" + str(uid))
+
+
+def repair_auth(uid):
+    # Add only the Ubuntu authorization packages. Never grant blanket access to
+    # pkexec, change the user's password or restart a running desktop.
+    if not all(map(package_version, AUTH_PACKAGES)):
+        apt = apt_command()
+        args = [*apt, "-y", "--no-remove", "--no-upgrade", "--no-install-recommends",
+                "install", *AUTH_PACKAGES]
+        try:
+            run(*args, "--download-only", timeout=300)
+        except sp.CalledProcessError:
+            run(*apt, "update", timeout=600)
+        run(*args, timeout=None)
+    if not all(os.access(path, os.X_OK) for path in ("/usr/bin/pkexec", AUTH_AGENT)):
+        raise RuntimeError("桌面授权组件未就绪。")
+    run("systemctl", "start", "polkit.service")
+    # Xfce autostarts the agent on future logins. Join an existing desktop
+    # through its own systemd user manager, never as root.
+    runtime = Path("/run/user") / str(uid)
+    if (runtime / "duodian-desktop/rfb.sock").is_socket() and sp.run(
+            ["pgrep", "-u", str(uid), "-f", "^" + AUTH_AGENT], timeout=5, **QUIET).returncode != 0:
+        run("runuser", "-u", pwd.getpwuid(uid).pw_name, "--", "env", "XDG_RUNTIME_DIR=" + str(runtime),
+            "systemd-run", "--user", "--collect", "--quiet", "--unit=duodian-polkit-agent",
+            "--property=PartOf=" + UNIT, "--setenv=DISPLAY=" + DISPLAY,
+            "--setenv=XAUTHORITY=" + str(runtime / "duodian-desktop/Xauthority"), AUTH_AGENT)
+    AUTH_READY.touch()
+    AUTH_RETRY.unlink(missing_ok=True)
 
 
 def install():
@@ -183,6 +234,8 @@ def cindy_status():
     message = f"已安装{CINDY_EDITIONS.get(edition, '')} {version}"
     if job.get("status") == "error":
         message += " · " + job["message"]
+    elif job.get("status") == "current" and job.get("message") == version:
+        message += " · 已是最新版"
     return dict(status="installed", edition=edition, message=message)
 
 
@@ -193,6 +246,8 @@ def begin_cindy(edition):
             raise RuntimeError("请先完成桌面环境安装。")
         if active(CINDY_INSTALL):
             return cindy_status()
+        if active(AUTH_INSTALL):
+            raise RuntimeError("正在补齐桌面授权组件，请稍后重试。")
         if edition == "uninstall":
             _, version, _ = cindy_package()
             if not version:
@@ -203,6 +258,14 @@ def begin_cindy(edition):
             return dict(status="uninstalling", message=message)
         if sp.check_output(["dpkg", "--print-architecture"], text=True, timeout=5).strip() != "arm64":
             raise RuntimeError("Cindy 安装包仅支持 ARM64 虚拟机。")
+        if edition == "update":
+            _, version, installed_edition = cindy_package()
+            if not version or not installed_edition:
+                raise RuntimeError("无法识别已安装的 Cindy 版本。")
+            message = "正在检查 Cindy 更新…"
+            progress("installing", message, CINDY_PROGRESS)
+            service(CINDY_INSTALL, f"cindy-update-{installed_edition}-{int(os.environ['SUDO_UID'])}")
+            return dict(status="installing", message=message)
         message = f"正在准备安装{CINDY_EDITIONS[edition]}…"
         progress("installing", message, CINDY_PROGRESS)
         service(CINDY_INSTALL, "cindy-worker-" + edition)
@@ -224,23 +287,74 @@ def uninstall_cindy():
         raise
 
 
-def download_cindy(edition, dest):
-    # The privileged worker only contacts the built-in OSS host. Never follow
-    # redirects or use a URL supplied by a mod, shell or clipboard.
-    connection = http.client.HTTPSConnection(CINDY_HOST, timeout=45)
+def cindy_release(edition):
+    # Pin both the manifest and the artifact to this edition's official host.
+    connection = http.client.HTTPSConnection(CINDY_UPDATES[edition], timeout=30)
     try:
-        connection.request("GET", f"/c/other/cindy-{edition}-arm64.deb", headers={"Cache-Control": "no-cache"})
+        connection.request("GET", "/cindy/manifest-linux-arm64.json", headers={"Cache-Control": "no-cache"})
         with connection.getresponse() as response:
-            if response.status == 404:
+            if response.status != 200:
+                raise RuntimeError("无法获取 Cindy 版本信息，请稍后重试。")
+            data = response.read(65537)
+        if len(data) > 65536:
+            raise ValueError()
+        app = json.loads(data)["app"]
+        version, item = app["version"], app["installer"]
+        if (not re.fullmatch(r"[0-9]{1,8}(?:\.[0-9]{1,8}){2}", version)
+                or item["file"] != f"app/linux-arm64/cindy-{version}-arm64.deb"
+                or not re.fullmatch("[a-f0-9]{64}", item["sha256"])
+                or type(item["size"]) is not int or not 0 < item["size"] <= 1024**3):
+            raise ValueError()
+        return version, item
+    except (TypeError, KeyError, ValueError) as error:
+        raise RuntimeError("Cindy 更新信息无效。") from error
+    finally:
+        connection.close()
+
+
+def cached_cindy(uid, dest, release):
+    # Read as the desktop user, not root. Only use a bounded private copy
+    # authenticated against the current official manifest, never a live path.
+    if not uid:
+        return False
+    account = pwd.getpwuid(uid)
+    src = Path(account.pw_dir) / ".config/Cindy/updates" / Path(release["file"]).name
+    with dest.open("xb") as output:
+        try:
+            result = sp.run(["/usr/bin/head", "-c", str(release["size"] + 1), "--", src],
+                            user=uid, group=account.pw_gid, extra_groups=[], stdin=sp.DEVNULL,
+                            stdout=output, stderr=sp.DEVNULL, timeout=30)
+        except sp.TimeoutExpired:
+            result = None
+    if result and not result.returncode and dest.stat().st_size == release["size"]:
+        digest = hashlib.sha256()
+        with dest.open("rb") as source:
+            while chunk := source.read(512 * 1024):
+                digest.update(chunk)
+        if digest.hexdigest() == release["sha256"]:
+            return True
+    dest.unlink()
+    return False
+
+
+def download_cindy(edition, dest, release=None):
+    # Never follow redirects or accept an address from a mod or clipboard.
+    host = CINDY_UPDATES[edition] if release else CINDY_HOST
+    path = "/cindy/" + release["file"] if release else f"/c/other/cindy-{edition}-arm64.deb"
+    connection = http.client.HTTPSConnection(host, timeout=45)
+    try:
+        connection.request("GET", path, headers={"Cache-Control": "no-cache"})
+        with connection.getresponse() as response:
+            if response.status == 404 and not release:
                 raise RuntimeError(f"{CINDY_EDITIONS[edition]}安装包尚未上传。")
             if response.status != 200:
                 raise RuntimeError(f"下载安装包失败（HTTP {response.status}），请稍后重试。")
             total = response.length
-            if not total:
-                raise RuntimeError("无法确认安装包大小，请检查 OSS 文件。")
+            if not total or (release and total != release["size"]):
+                raise RuntimeError("安装包大小校验失败，请重试。")
             if total >= shutil.disk_usage(dest.parent).free:
                 raise RuntimeError("虚拟磁盘剩余空间不足。")
-            checksum = hashlib.md5(usedforsecurity=False)
+            checksum = hashlib.sha256() if release else hashlib.md5(usedforsecurity=False)
             received, last = 0, 0
             with dest.open("xb") as output:
                 while chunk := response.read(512 * 1024):
@@ -251,25 +365,46 @@ def download_cindy(edition, dest):
                         progress("installing", f"正在下载{CINDY_EDITIONS[edition]} · {received * 100 // total}%", CINDY_PROGRESS)
                         last = time.monotonic()
             md5 = response.getheader("Content-MD5")
-            if received != total or (md5 and md5 != base64.b64encode(checksum.digest()).decode()):
+            if release and checksum.hexdigest() != release["sha256"]:
+                raise RuntimeError("Cindy 更新包 SHA-256 校验失败。")
+            if received != total or (not release and md5 and md5 != base64.b64encode(checksum.digest()).decode()):
                 raise RuntimeError("安装包下载不完整，请重试。")
     finally:
         connection.close()
 
 
-def install_cindy(edition):
+def install_cindy(edition, update=False, uid=None):
     name = CINDY_EDITIONS[edition]
-    stage = "下载" + name
+    stage = "检查 Cindy 更新"
     try:
+        release = None
+        if update:
+            previous = cindy_package()
+            if previous[2] != edition:
+                raise RuntimeError("Cindy 版本已变化，请重新检查。")
+            target, release = cindy_release(edition)
+            if previous[1] == target:
+                progress("current", target, CINDY_PROGRESS)
+                return
+            try:
+                run("dpkg", "--compare-versions", target, "gt", previous[1])
+            except sp.CalledProcessError as error:
+                raise RuntimeError("官方版本低于已安装版本，已保留当前版本。") from error
+        stage = "下载" + name
         with tempfile.TemporaryDirectory(prefix="duodian-cindy-", dir="/var/tmp") as folder:
             deb = Path(folder) / "cindy.deb"
-            progress("installing", f"正在{stage}…", CINDY_PROGRESS)
-            download_cindy(edition, deb)
+            if release:
+                progress("installing", "正在校验已下载的更新包…", CINDY_PROGRESS)
+            if not release or not cached_cindy(uid, deb, release):
+                progress("installing", f"正在{stage}…", CINDY_PROGRESS)
+                download_cindy(edition, deb, release)
             stage = "校验" + name + "安装包"
             progress("installing", f"正在{stage}…", CINDY_PROGRESS)
             def field(key):
                 return sp.check_output(["dpkg-deb", "-f", deb, key], text=True, timeout=20).strip()
             package, version = field("Package"), field("Version")
+            if update and (version != target or package != previous[0] or cindy_package() != previous):
+                raise RuntimeError("Cindy 安装版本已改变或更新包不匹配，请重新检查。")
             if not CINDY_PACKAGE.fullmatch(package) or not version or field("Architecture") != "arm64":
                 raise RuntimeError("安装包不匹配，请上传 Cindy 的 ARM64 版 .deb 文件。")
             # Give _apt read-only access to this one package. Both the file
@@ -282,7 +417,7 @@ def install_cindy(edition):
             # APT refuses -y when the selected edition has a lower version.
             apt = [*apt_command(), "-y", "--no-remove", "--reinstall"]
             current = package_version(package)
-            if current and current != version and sp.run(
+            if not update and current and current != version and sp.run(
                     ["dpkg", "--compare-versions", current, "gt", version], timeout=5, **QUIET).returncode == 0:
                 apt.append("--allow-downgrades")
             run(*apt, "install", str(deb), timeout=None)
@@ -411,19 +546,28 @@ def session():
 def main(action):
     os.umask(0o077)
     if os.getuid() == 0:
+        if action == "repair-auth":
+            begin_auth_repair()
+            return
+        if re.fullmatch(r"auth-worker-[1-9][0-9]*", action):
+            repair_auth(int(action.split("-")[-1]))
+            return
         if action == "install":
             print(json.dumps(begin_install()))
             return
         if action == "install-worker":
             install()
             return
-        if action == "uninstall-cindy":
-            print(json.dumps(dict(status="installed", cindy=begin_cindy("uninstall"))))
+        if action in ("uninstall-cindy", "update-cindy"):
+            print(json.dumps(dict(status="installed", cindy=begin_cindy(action.split("-")[0]))))
             return
         if action == "cindy-remove-worker":
             uninstall_cindy()
             return
         for edition in CINDY_EDITIONS:
+            if re.fullmatch(f"cindy-update-{edition}-[1-9][0-9]*", action):
+                install_cindy(edition, update=True, uid=int(action.split("-")[-1]))
+                return
             if action == "install-cindy-" + edition:
                 print(json.dumps(dict(status="installed", cindy=begin_cindy(edition))))
                 return

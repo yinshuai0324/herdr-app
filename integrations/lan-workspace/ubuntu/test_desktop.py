@@ -1,7 +1,9 @@
 """Desktop login tests. The Linux smoke test uses a private bus and disposable home."""
 from contextlib import contextmanager, ExitStack
 import importlib.util
+import hashlib
 import io
+import json
 import os
 from pathlib import Path
 import secrets
@@ -28,7 +30,8 @@ class CindyTests(unittest.TestCase):
         stack = ExitStack()
         self.addCleanup(stack.close)
         self.root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
-        for key in ("INSTALL_LOCK", "PROGRESS", "CINDY_PROGRESS", "CINDY_RECEIPT", "CINDY_BUILD_INFO"):
+        for key in ("INSTALL_LOCK", "PROGRESS", "CINDY_PROGRESS", "CINDY_RECEIPT", "CINDY_BUILD_INFO",
+                    "AUTH_READY", "AUTH_RETRY"):
             stack.enter_context(mock.patch.object(guest, key, self.root / key))
         self.active = stack.enter_context(mock.patch.object(guest, "active", return_value=False))
         self.connection = stack.enter_context(mock.patch.object(guest.http.client, "HTTPSConnection")).return_value
@@ -41,6 +44,100 @@ class CindyTests(unittest.TestCase):
         self.inspect = stack.enter_context(mock.patch.object(guest.sp, "check_output"))
         self.package = stack.enter_context(mock.patch.object(guest, "package_version", return_value=None))
         stack.enter_context(mock.patch.dict(os.environ))
+
+    def test_auth_repair_only_joins_existing_idle_desktops_once(self):
+        self.assertTrue(set(guest.AUTH_PACKAGES).issubset(guest.PACKAGES))
+        os.environ["SUDO_UID"] = "501"
+        with mock.patch.object(guest, "installed", return_value=False) as installed, \
+                mock.patch.object(guest, "service") as service:
+            guest.begin_auth_repair()
+            guest.AUTH_RETRY.unlink()
+            installed.return_value = True
+            self.active.side_effect = lambda unit: unit == guest.CINDY_INSTALL
+            guest.begin_auth_repair()
+            service.assert_not_called()
+            self.active.side_effect = None
+            guest.begin_auth_repair()
+            guest.begin_auth_repair()
+            guest.AUTH_RETRY.unlink()
+            guest.AUTH_READY.touch()
+            guest.begin_auth_repair()
+            service.assert_called_once_with(guest.AUTH_INSTALL, "auth-worker-501")
+
+    def test_auth_repair_does_not_upgrade_cindy_or_restart_desktop(self):
+        with mock.patch.object(guest.os, "access", return_value=True), \
+                mock.patch.object(Path, "is_socket", return_value=False):
+            guest.repair_auth(501)
+        commands = [call.args for call in self.run.call_args_list]
+        self.assertEqual(commands[-1], ("systemctl", "start", "polkit.service"))
+        self.assertIn("--no-upgrade", commands[1])
+        self.assertEqual(commands[1][-3:], guest.AUTH_PACKAGES)
+        self.assertTrue(guest.AUTH_READY.exists())
+        self.assertFalse(guest.PROGRESS.exists())
+
+    def test_update_uses_installed_edition_and_checks_hash_before_installing(self):
+        for edition in ("cn", "global"):
+            self.inspect.side_effect = ["cindy", "1.2.3", "arm64"]
+            self.package.side_effect = ["1.0", "1.0", "1.0", "1.2.3"]
+            guest.CINDY_BUILD_INFO.write_text("cindy-linux-v1\n1.0\narm64\n" + edition)
+            item = dict(file="app/linux-arm64/cindy-1.2.3-arm64.deb", size=4, sha256=hashlib.sha256(b"data").hexdigest())
+            self.response.read.side_effect = [json.dumps(dict(app=dict(version="1.2.3", installer=item))), b"data", b""]
+            guest.install_cindy(edition, update=True)
+            self.assertEqual(self.connection.request.call_args.args[1], "/cindy/" + item["file"])
+            self.assertNotIn("--allow-downgrades", self.run.call_args.args)
+            self.assertIn("install", self.run.call_args.args)
+
+    def test_update_rejects_bad_manifest_and_corrupt_packages(self):
+        self.package.return_value = "1.0"
+        guest.CINDY_BUILD_INFO.write_text("cindy-linux-v1\n1.0\narm64\ncn")
+        for path in ("https://example.com/pkg.deb", "app/linux-arm64/cindy-1.2.3-arm64.deb"):
+            item = dict(file=path, size=4, sha256="a" * 64)
+            self.response.read.side_effect = [json.dumps(dict(app=dict(version="1.2.3", installer=item))), b"data", b""]
+            with self.assertRaises(RuntimeError):
+                guest.install_cindy("cn", update=True)
+        self.inspect.assert_not_called()
+        self.assertFalse(any(cmd.args[0] == "apt-get" for cmd in self.run.call_args_list))
+
+    def test_update_never_allows_a_downgrade(self):
+        self.package.return_value = "1.2.3"
+        guest.CINDY_BUILD_INFO.write_text("cindy-linux-v1\n1.2.3\narm64\ncn")
+        self.run.side_effect = sp.CalledProcessError(1, "dpkg")
+        with mock.patch.object(guest, "cindy_release", return_value=("1.1.1", {})):
+            with self.assertRaisesRegex(RuntimeError, "保留当前版本"):
+                guest.install_cindy("cn", update=True)
+        self.run.assert_called_once_with("dpkg", "--compare-versions", "1.1.1", "gt", "1.2.3")
+
+    def test_update_current_version_is_a_noop_and_unknown_edition_rejected(self):
+        os.environ["SUDO_UID"] = "501"
+        self.package.return_value = "1.2.3"
+        with mock.patch.object(guest, "installed", return_value=True), mock.patch.object(guest, "service") as service:
+            self.inspect.return_value = "arm64"
+            with self.assertRaisesRegex(RuntimeError, "无法识别"):
+                guest.begin_cindy("update")
+            service.assert_not_called()
+            guest.CINDY_BUILD_INFO.write_text("cindy-linux-v1\n1.2.3\narm64\nglobal")
+            guest.begin_cindy("update")
+            service.assert_called_once_with(guest.CINDY_INSTALL, "cindy-update-global-501")
+        with mock.patch.object(guest, "cindy_release", return_value=("1.2.3", {})):
+            guest.install_cindy("global", update=True)
+        self.assertIn("已是最新版", guest.cindy_status()["message"])
+        self.run.assert_not_called()
+
+    def test_cached_update_is_bounded_unprivileged_and_authenticated(self):
+        item = dict(file="app/linux-arm64/cindy-1.2.3-arm64.deb", size=4, sha256=hashlib.sha256(b"data").hexdigest())
+        dest = self.root / "update.deb"
+        for data in (b"evil", b"extra", b"data"):
+            def copy(args, **kwargs):
+                self.assertEqual(kwargs["user"], 501)
+                self.assertEqual(kwargs["extra_groups"], [])
+                self.assertEqual(args[2], "5")
+                self.assertEqual(args[-1], self.root / ".config/Cindy/updates/cindy-1.2.3-arm64.deb")
+                kwargs["stdout"].write(data)
+                return sp.CompletedProcess(args, 0)
+            with mock.patch.object(guest.pwd, "getpwuid", return_value=mock.Mock(pw_dir=self.root, pw_gid=501)), \
+                    mock.patch.object(guest.sp, "run", side_effect=copy):
+                self.assertEqual(guest.cached_cindy(501, dest, item), data == b"data")
+                self.assertEqual(dest.exists(), data == b"data")
 
     def test_desktop_required_and_repeated_request_joins_running_install(self):
         with mock.patch.object(guest, "installed", return_value=False):

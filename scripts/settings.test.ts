@@ -492,9 +492,11 @@ for (const [edition, label] of [["global", "安装国际版"], ["cn", "安装大
       };
       const view = settings();
       const id = "st-vm-install-cindy-" + edition;
+      const update = "st-vm-update-cindy";
       view.desktop = { status: "missing" };
       expect(control(view.virtualMachine({}), id)).toBeUndefined();
       view.desktop = { status: "installed", cindy: { status: "missing" } };
+      expect(control(view.virtualMachine({}), update)).toBeUndefined();
       const button = control(view.virtualMachine({}), id)!;
       expect(button.items).toContain(label);
       expect(calls).toEqual([]);
@@ -519,6 +521,12 @@ for (const [edition, label] of [["global", "安装国际版"], ["cn", "安装大
       const other = "st-vm-install-cindy-" + (edition === "global" ? "cn" : "global");
       expect(control(reopened.virtualMachine({}), id)).toBeUndefined();
       expect(control(reopened.virtualMachine({}), "st-vm-uninstall-cindy")!.items).toContain("卸载");
+      const upgrade = control(reopened.virtualMachine({}), update)!;
+      expect(upgrade.items).toContain("更新");
+      upgrade.click!(null, cx);
+      expect(control(reopened.virtualMachine({}), update)).toBeUndefined();
+      expect(calls.at(-1)).toEqual(["desktop", "update-cindy"]);
+      do { previous = job; await previous; } while (previous !== job);
       reopened.vmCommand = async () => { throw Error("请先重连虚拟机代理，再安装 Cindy。"); };
       control(reopened.virtualMachine({}), other)!.click!(null, cx);
       await job;
@@ -549,6 +557,7 @@ test("Cindy uninstall requires confirmation, supports cancel and retry, and rest
       return { status: "installed", cindy: { status: args[1] === "uninstall-cindy" ? "uninstalling" : "missing" } };
     };
     expect(button("install-cindy-cn")).toBeUndefined();
+    expect(button("update-cindy")).toBeUndefined();
     expect(button("install-cindy-global")).toBeUndefined();
     view.refreshDesktop(cx, "uninstall-cindy");
     click("uninstall-cindy");

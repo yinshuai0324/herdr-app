@@ -1632,7 +1632,7 @@ fn settings_vm_shows_current_disk_and_requires_confirmation(cx: &mut TestAppCont
         (Some("resize-resources"), "idle", vec!["调整 CPU 和内存", "当前分配 2 核 CPU · 2 GiB 内存", "CPU 核数", "1 至 8 核", "内存（GiB）", "1 至 16 GiB", "重启并应用", "重启一次", "终端任务会中断", "桌面应用会关闭"]),
         (Some("resize-disk"), "idle", vec!["st-vm-dialog", "虚拟磁盘扩容", "当前容量 20 GiB · 剩余 7.8 GiB", "目标总容量", "终端任务会中断", "重启并扩容", "st-vm-cancel"]),
         (None, "idle", vec!["st-vm-resources", "CPU 和内存", "当前分配 2 核 CPU · 2 GiB 内存", "st-vm-grow", "当前容量 20 GiB · 剩余 7.8 GiB", "系统镜像", "st-image-update", "更新镜像", "网络代理", "st-vm-reconnect-proxy", "重连代理",
-            "桌面环境", "st-vm-desktop-view", "查看桌面", "Cindy 桌面版", "已安装国际版 1.0.1", "st-vm-uninstall-cindy", "卸载", "安装大陆版",
+            "桌面环境", "st-vm-desktop-view", "查看桌面", "Cindy 桌面版", "已安装国际版 1.0.1", "st-vm-update-cindy", "st-vm-uninstall-cindy", "卸载", "安装大陆版",
             "st-vm-mappings", "目录映射", "SSH 连接", "alice@127.0.0.1:51007", "st-vm-agent", "自动加载 SSH 密钥", "已加载到 Mac 的 SSH Agent", "启用别名", "ssh -p 51007 -i ~/.duodian-vm/0123456789abcdef/_config/user alice@127.0.0.1", "st-vm-ssh-copy"]),
         (None, "available", vec!["新镜像已下载并通过校验", "用户主目录和项目挂载", "st-image-later", "重建并迁移"]),
     ] {

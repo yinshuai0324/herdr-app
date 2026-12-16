@@ -1203,17 +1203,20 @@ export default class Settings extends View {
   refreshDesktop(cx, action = "status") {
     if (this.desktopRequest || this.resources?.vmStatus !== "Running") return;
     const cindy = CINDY_INSTALLS.find(item => item.action === action);
+    const update = action === "update-cindy";
     const remove = action === "uninstall-cindy";
     const previous = this.desktop?.cindy;
     if (action !== "status" && (this.resourceBusy || this.desktopBusy())) return;
     if (action === "install" && !["missing", "error"].includes(this.desktop?.status)) return;
-    if ((cindy || remove) && this.desktop?.status !== "installed") return;
+    if ((cindy || remove || update) && this.desktop?.status !== "installed") return;
+    if (update && (previous?.status !== "installed" || !previous.edition)) return;
     if (cindy && previous?.status === "installed" && (!previous.edition || previous.edition === cindy.edition)) return;
     if (remove && (previous?.status !== "installed" || this.cindyConfirmation !== previous)) return;
     this.cindyConfirmation = null;
     this.desktopRequest = true;
     if (action === "install") this.desktop = { status: "installing", message: "正在准备安装…" };
     if (cindy) this.desktop.cindy = { status: "installing", message: `正在准备${cindy.label}…` };
+    if (update) this.desktop.cindy = { status: "installing", message: "正在检查 Cindy 更新…" };
     if (remove) this.desktop.cindy = { status: "uninstalling", message: "正在卸载 Cindy…" };
     cx.notify();
     cx.spawn(async cx => {
@@ -1222,7 +1225,7 @@ export default class Settings extends View {
         this.desktop = await this.vmCommand("desktop", action);
         if (wasBusy && !this.desktopBusy() && this.desktop.status === "installed") this.readResources(cx);
       } catch (e) {
-        if (cindy || remove) this.desktop.cindy = previous?.status === "installed"
+        if (cindy || remove || update) this.desktop.cindy = previous?.status === "installed"
           ? { ...previous, message: e.message } : { status: "error", message: e.message };
         else this.desktop = { status: action === "install" ? "error" : "unavailable", message: e.message };
       } finally {
@@ -1275,6 +1278,7 @@ export default class Settings extends View {
       cx.notify();
     });
     if (installed && !job.edition) return row(detail, uninstall());
+    if (installed) actions.child(this.button(t, "st-vm-update-cindy", "更新", (_e, cx) => this.refreshDesktop(cx, "update-cindy")));
     return row(detail, actions.children(CINDY_INSTALLS.map(({ edition, action, label }) =>
       installed && job.edition === edition ? uninstall()
         : this.button(t, "st-vm-" + action, label, (_e, cx) => this.refreshDesktop(cx, action)))));

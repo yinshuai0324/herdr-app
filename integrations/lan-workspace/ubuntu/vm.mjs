@@ -64,7 +64,18 @@ export function desktopKey(profile, owner, create, invoke = spawnSync) {
   return key
 }
 
-const cindyActions = ['install-cindy-global', 'install-cindy-cn', 'uninstall-cindy']
+const cindyActions = ['install-cindy-global', 'install-cindy-cn', 'uninstall-cindy', 'update-cindy']
+
+// The regular online check also reaches already-running VMs after a client
+// upgrade. Only enqueue the guest job; apt must not block the status bar.
+export async function maintainDesktop(snapshot, owner, state, enqueue) {
+  const pending = snapshot.startsWith('desktop-auth\n')
+  const status = proxyStatus(pending ? snapshot.slice('desktop-auth\n'.length) : snapshot)
+  if (pending && status.connected && owner && state.ready && (state.profileId ?? state.guestUsername) === owner) {
+    try { await enqueue() } catch { /* Retry on a later verified status poll. */ }
+  }
+  return status
+}
 
 function desktopJob(job, cindy = false) {
   if (!['installed', 'installing', 'missing', 'error'].includes(job?.status) &&
@@ -83,7 +94,8 @@ export async function vmDesktop(operation, { owner, state, sshConfig, control, o
   if (operation === 'stop') return { status: 'done' }
   const modify = operation === 'install' || cindyActions.includes(operation)
   if (!modify && !['status', 'open'].includes(operation)) throw Error('未知的桌面操作。')
-  if (modify && operation !== 'uninstall-cindy' && !(await online())) throw Error('请先重连虚拟机代理，再安装' + (operation === 'install' ? '桌面环境。' : ' Cindy。'))
+  if (modify && operation !== 'uninstall-cindy' && !(await online())) throw Error('请先重连虚拟机代理，再' +
+    (operation === 'install' ? '安装桌面环境。' : operation === 'update-cindy' ? '更新 Cindy。' : '安装 Cindy。'))
   const prefix = modify ? ['sudo', '-n'] : []
   const args = [...prefix, '/usr/bin/python3', '-I', '-c', script, operation]
   const signal = AbortSignal.timeout(operation === 'status' ? 12000 : 45000)
@@ -448,10 +460,20 @@ exec /usr/bin/python3 "$file" read`
     return
   }
   async function currentProxy() {
+    const check = action === 'proxy-status' ? `
+      if test -x /usr/bin/xfce4-session && ! test -f /run/duodian-desktop-auth.ready &&
+         test -z "$(find /run/duodian-desktop-auth.retry -mmin -5 -print 2>/dev/null)"; then
+        echo desktop-auth
+      fi
+    ` : ''
     const snapshot = await guestControl(['sudo', '-n', 'sh', '-ec',
-      'cat /etc/duodian-mihomo/expected-ip; echo; /usr/local/lib/duodian-egress/nft -j list set inet duodian online; printf "\\036"; if test -f /etc/duodian-mihomo/config-error; then cat /etc/duodian-mihomo/config-error; fi'],
+      check + 'cat /etc/duodian-mihomo/expected-ip; echo; /usr/local/lib/duodian-egress/nft -j list set inet duodian online; printf "\\036"; if test -f /etc/duodian-mihomo/config-error; then cat /etc/duodian-mihomo/config-error; fi'],
       undefined, AbortSignal.timeout(4500))
-    return proxyStatus(snapshot)
+    return maintainDesktop(snapshot, owner, state, async () => {
+      const script = await readFile(join(here, 'desktop-guest.py'), 'utf8')
+      await guestControl(['sudo', '-n', '/usr/bin/python3', '-I', '-c', script, 'repair-auth'],
+        undefined, AbortSignal.timeout(3500))
+    })
   }
   if (action === 'desktop' || action === 'locked-desktop') {
     if (args.length !== 1) throw Error('缺少桌面操作。')

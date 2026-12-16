@@ -3,9 +3,9 @@ import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import test from 'node:test'
 import { directoryMapping, checkOverlap } from './directory-mappings.mjs'
-import { boundedSetup, desktopKey, imageFor, mountsFor, projectFor, proxyStatus, splitDirectory, template, vmDesktop, waitForFirewallInstall } from './vm.mjs'
+import { boundedSetup, desktopKey, imageFor, maintainDesktop, mountsFor, projectFor, proxyStatus, splitDirectory, template, vmDesktop, waitForFirewallInstall } from './vm.mjs'
 
-test('status reports verified egress only while the Ubuntu firewall lease is live', () => {
+test('status reports verified egress only while the Ubuntu firewall lease is live', async () => {
   const snapshot = (ip, seconds) => ip + '\n' + JSON.stringify({ nftables: [{ set: {
     family: 'inet', table: 'duodian', name: 'online', type: 'ifname',
     elem: seconds == null ? [] : [{ elem: { val: 'duodian0', expires: seconds } }],
@@ -18,6 +18,17 @@ test('status reports verified egress only while the Ubuntu firewall lease is liv
   assert.deepEqual(proxyStatus(snapshot('', 10)), { connected: false, ip: null })
   assert.throws(() => proxyStatus('192.0.2.5\n{"nftables":[]}'))
   assert.throws(() => proxyStatus(snapshot('invalid', 15)))
+  const state = { ready: true, profileId: 'user' }
+  const pending = 'desktop-auth\n' + snapshot('192.0.2.1', 30)
+  let count = 0
+  const enqueue = async () => { count++; throw Error('guest busy') }
+  await maintainDesktop(snapshot('192.0.2.1', 30), 'user', state, enqueue)
+  await maintainDesktop('desktop-auth\n' + snapshot('192.0.2.1', 0), 'user', state, enqueue)
+  await maintainDesktop(pending, 'other', state, enqueue)
+  await maintainDesktop(pending, 'user', { ...state, ready: false }, enqueue)
+  assert.equal(count, 0)
+  assert.equal((await maintainDesktop(pending, 'user', state, enqueue)).connected, true)
+  assert.equal(count, 1)
 })
 
 test('a committed install survives a stuck SSH reply and temporarily unreachable guest', async () => {
@@ -215,21 +226,21 @@ test('Cindy accepts only explicit edition installs with a ready account and a ve
       return JSON.stringify({ status: 'installed', cindy: { status: 'installing', message: '正在下载国际版 · 32%' } })
     },
   }
-  for (const operation of ['install-cindy-global', 'install-cindy-cn']) {
+  for (const operation of ['install-cindy-global', 'install-cindy-cn', 'update-cindy']) {
     await assert.rejects(vmDesktop(operation, options), /代理/)
     await assert.rejects(vmDesktop(operation, { ...options, owner: 'bob' }), /当前账号/)
   }
-  for (const operation of ['install-cindy-unknown', 'cindy-worker-cn', 'https://example.org/a.deb']) {
+  for (const operation of ['install-cindy-unknown', 'cindy-worker-cn', 'repair-auth', 'cindy-update-cn', 'https://example.org/a.deb']) {
     await assert.rejects(vmDesktop(operation, options), /未知/)
   }
   assert.deepEqual(calls, [])
   const online = { ...options, online: async () => true }
-  for (const operation of ['install-cindy-global', 'install-cindy-cn', 'status']) {
+  for (const operation of ['install-cindy-global', 'install-cindy-cn', 'update-cindy', 'status']) {
     const result = await vmDesktop(operation, online)
     assert.equal(result.status, 'installed')
     assert.equal(result.cindy.message, '正在下载国际版 · 32%')
   }
-  assert.deepEqual(calls, [['sudo', 'install-cindy-global'], ['sudo', 'install-cindy-cn'], ['/usr/bin/python3', 'status']])
+  assert.deepEqual(calls, [['sudo', 'install-cindy-global'], ['sudo', 'install-cindy-cn'], ['sudo', 'update-cindy'], ['/usr/bin/python3', 'status']])
   await assert.rejects(vmDesktop('install-cindy-cn', { ...online, control: async () => '{"status":"installed"}' }), /状态/)
 })
 
