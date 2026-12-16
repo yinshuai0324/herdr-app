@@ -498,6 +498,16 @@ export const vmPage = {
     return v_flex().w_full().gap(26)
       .child(resources)
       .child(this.group(t, "网络与连接", [
+        this.row(t, "手机接回终端", "允许同账号的 iPhone 查看和操作当前虚拟环境中已打开的终端。",
+          info ? this.button(t, "st-mobile-access", info.mobileAccess ? "关闭" : "开启", (_e, cx) => {
+            if (this.resourceBusy) return;
+            this.resourceBusy = "mobile";
+            cx.spawn(async cx => {
+              try { info.mobileAccess = await this.vmCommand("mobile-access", info.mobileAccess ? "disable" : "enable"); }
+              catch (e) { this.resourceError = e.message; }
+              finally { this.resourceBusy = null; cx.notify(); }
+            });
+          }) : div()),
         this.row(t, "网络代理", proxy?.error ?? proxy?.label, reconnect),
         ...this.sshRows(t, info, busy),
       ]))

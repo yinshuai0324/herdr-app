@@ -26,6 +26,28 @@ impl Runtime {
     }
 }
 
+pub(crate) fn mobile_relay(email: &str, base: &str) -> Option<std::process::Child> {
+    let runtime = Runtime::load().ok()?;
+    let vm = runtime.ubuntu?;
+    let profile = crate::mods::app_dir();
+    let socket = crate::account_profile::socket_dir(&profile).join("core.sock");
+    // Never send a company access token to a program selected by editable mod settings.
+    let bundle = crate::update::bundled_ubuntu()?;
+    let keychain = bundle.parent()?.join("keychain");
+    let node = bundle.join("node-runtime/bin/node");
+    let script = bundle.join("mobile-relay.mjs");
+    let runtime_root = crate::account_profile::base().join("runtime");
+    let installed = Path::new(&vm).parent()?.parent()?;
+    if installed.parent()? != runtime_root || installed.join("ubuntu/vm.mjs") != Path::new(&vm)
+        || installed.join("ubuntu/node-runtime/bin/node") != Path::new(&runtime.node) {
+        return None
+    }
+    let device_key = format!("{:x}", Sha256::digest(format!("duodian-mobile-v1\0{}\0{email}", profile.display())));
+    crate::spawn::detached_command(&node).arg(script)
+        .arg(profile).arg(&vm).arg(&runtime.node).arg(socket).arg(keychain).arg(device_key).arg(base)
+        .env_remove("NODE_OPTIONS").stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().ok()
+}
+
 pub fn feedback_keychain(action: &str, secret: Option<&str>) -> Result<Option<Vec<u8>>, String> {
     profile_keychain(&Runtime::load()?.keychain, b"feishu-feedback:", action, secret)
 }

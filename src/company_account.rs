@@ -164,6 +164,7 @@ impl Network {
     // The authenticated workbench starts one watcher. Only the digest lives between checks.
     pub(crate) fn watch_claude_token(&self, cx: &gpui::App) {
         let (email, owner) = (self.email.clone(), self.username.clone());
+        watch_mobile_access(email.clone(), owner.clone(), cx);
         let mut applied = self.claude_digest();
         let executor = cx.background_executor().clone();
         cx.background_executor().spawn(async move {
@@ -182,6 +183,49 @@ impl Network {
             }
         }).detach();
     }
+}
+
+// Only the signed-in workbench may lease its own guest terminals to the relay.
+fn watch_mobile_access(email: String, owner: String, cx: &gpui::App) {
+    let executor = cx.background_executor().clone();
+    cx.background_executor().spawn(async move {
+        let dir = crate::mods::app_dir().join("ubuntu");
+        let mut worker: Option<std::process::Child> = None;
+        let mut lock = None;
+        let mut next_check = std::time::Instant::now();
+        loop {
+            executor.timer(std::time::Duration::from_secs(2)).await;
+            let enabled = std::fs::read(dir.join("mobile-access")).ok()
+                .and_then(|b| serde_json::from_slice::<String>(&b).ok()).as_ref() == Some(&owner);
+            if !enabled {
+                if let Some(mut p) = worker.take() { drop(p.stdin.take()); let _ = p.wait(); }
+                lock = None;
+                next_check = std::time::Instant::now();
+                continue
+            }
+            if std::time::Instant::now() < next_check { continue }
+            next_check = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            if lock.is_none() {
+                lock = std::fs::File::options().write(true).create(true).truncate(false)
+                    .open(dir.join("mobile-relay.lock")).ok().filter(|f| f.try_lock().is_ok());
+            }
+            if lock.is_none() { continue }
+            let session = Keychain.load().ok().flatten()
+                .filter(|s| s.user.email().ok().as_ref() == Some(&email));
+            let Some(session) = session else {
+                if let Some(mut p) = worker.take() { drop(p.stdin.take()); let _ = p.wait(); }
+                lock = None;
+                continue
+            };
+            if worker.as_mut().is_some_and(|p| p.try_wait().ok().flatten().is_some()) { worker = None }
+            if worker.is_none() { worker = crate::lan_workspace::mobile_relay(&email, BASE); }
+            if let Some(pipe) = worker.as_mut().and_then(|p| p.stdin.as_mut()) {
+                if writeln!(pipe, "{}", session.access_token).is_err() {
+                    if let Some(mut p) = worker.take() { drop(p.stdin.take()); let _ = p.wait(); }
+                }
+            }
+        }
+    }).detach();
 }
 
 fn refresh_claude_token(email: &str, owner: &str, applied: &mut Option<[u8; 32]>, configure_image: bool) -> Result<bool, Error> {
@@ -230,6 +274,11 @@ impl Store for Keychain {
     }
 
     fn forget(&self) -> Result<(), Error> {
+        let preference = crate::mods::app_dir().join("ubuntu/mobile-access");
+        match std::fs::remove_file(preference) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(Error::Storage),
+            _ => {}
+        }
         crate::lan_workspace::ubuntu_setup("logout", None).map_err(|_| Error::GuestLogout)?;
         crate::lan_workspace::company_keychain("forget", None).map(|_| ()).map_err(|_| Error::Storage)
     }

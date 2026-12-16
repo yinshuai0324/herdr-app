@@ -414,6 +414,14 @@ async function main() {
   if (action === 'locked-logout') { await store.logout(profile); return }
   const owner = store.active(profile)
   if (action !== 'locked-download' && !owner) throw new Error('此虚拟环境未登录。')
+  if (action === 'mobile-access') {
+    if (args.length !== 1 || !['enable', 'disable'].includes(args[0]) || (state.profileId ?? state.guestUsername) !== owner) throw Error('虚拟环境账号已改变。')
+    const preference = join(data, 'mobile-access')
+    if (args[0] === 'enable') await save(preference, owner)
+    else await rm(preference, { force: true })
+    console.log(JSON.stringify(args[0] === 'enable'))
+    return
+  }
   if (action === 'locked-disconnect-proxy') {
     if ((state.profileId ?? state.guestUsername) !== owner) throw new Error('虚拟环境账号已改变。')
     await guestNetwork('quiesce')
@@ -765,6 +773,7 @@ trap - EXIT`
       disk.sshAlias = await aliasFor(disk.sshPort).enabled().catch(() => false)
       Object.assign(disk, ipSSHConnection({ vmHome, username: state.guestUsername, port: disk.sshPort }))
     }
+    disk.mobileAccess = await exists(join(data, 'mobile-access')) && await json(join(data, 'mobile-access')) === owner
     console.log(JSON.stringify(disk))
     return
   }
