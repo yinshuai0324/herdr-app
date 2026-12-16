@@ -1,9 +1,67 @@
 import { loginName } from './identity.mjs'
 import assert from 'node:assert/strict'
-import { readFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { createServer } from 'node:net'
+import { once } from 'node:events'
 import test from 'node:test'
 import { directoryMapping, checkOverlap } from './directory-mappings.mjs'
-import { boundedSetup, desktopKey, imageFor, maintainDesktop, mountsFor, projectFor, proxyStatus, splitDirectory, template, vmDesktop, waitForFirewallInstall } from './vm.mjs'
+import { boundedSetup, desktopKey, imageFor, maintainDesktop, mountsFor, projectFor, proxyStatus, readStatus, splitDirectory, template, vmDesktop, waitForFirewallInstall } from './vm.mjs'
+
+async function statusFixture(t) {
+  const home = await mkdtemp('/tmp/duodian-status-')
+  t.after(() => rm(home, { recursive: true, force: true }))
+  await mkdir(home + '/ubuntu')
+  await writeFile(home + '/ubuntu/ha.pid', '1')
+  await writeFile(home + '/ubuntu/ssh.config', 'Port 50001')
+  return home
+}
+
+test('only status bar probes share SSH, scoped to VM, boot and reconnect', async t => {
+  const home = await statusFixture(t)
+  const other = await statusFixture(t)
+  const key = (dir = home, args = ['display', '0']) => readStatus(dir, args, socket => socket)
+  const first = await key()
+  assert.ok(first.startsWith(home + '/status-'))
+  assert.equal(await key(), first)
+  assert.equal(await key(home, []), undefined)
+  assert.notEqual(await key(other), first)
+  assert.notEqual(await key(home, ['display', '2']), first)
+  await writeFile(home + '/ubuntu/ssh.config', 'Port 50002')
+  const second = await key()
+  assert.notEqual(second, first)
+  await rm(home + '/ubuntu/ha.pid')
+  assert.equal(await key(), undefined)
+  await writeFile(home + '/ubuntu/ha.pid', '2')
+  assert.notEqual(await key(), second)
+  await chmod(home, 0o755)
+  assert.equal(await key(), undefined)
+})
+
+test('a stale display master falls back to fresh SSH without hiding command errors', async t => {
+  const home = await statusFixture(t)
+  const args = ['display', '0']
+  const socket = await readStatus(home, args, s => s)
+  const server = createServer()
+  server.listen(socket)
+  await once(server, 'listening')
+  const calls = []
+  try {
+    const response = await readStatus(home, args, s => {
+      calls.push(s)
+      if (s) throw Object.assign(Error('timeout'), { name: 'AbortError' })
+      return 'offline'
+    })
+    assert.equal(response, 'offline')
+    assert.deepEqual(calls, [socket, undefined])
+    await assert.rejects(readFile(socket), { code: 'ENOENT' })
+  } finally { server.close() }
+  let attempts = 0
+  await assert.rejects(readStatus(home, args, () => { attempts++; throw Error('nft error') }), /nft error/)
+  assert.equal(attempts, 1)
+  await writeFile(socket, 'unrelated file')
+  assert.equal(await readStatus(home, args, s => s), undefined)
+  assert.equal(await readFile(socket, 'utf8'), 'unrelated file')
+})
 
 test('status reports verified egress only while the Ubuntu firewall lease is live', async () => {
   const snapshot = (ip, seconds) => ip + '\n' + JSON.stringify({ nftables: [{ set: {

@@ -73,7 +73,7 @@ impl AppWindow {
     }
 
     /// What mods know about the window: `window()`.
-    pub(super) fn window_json(&self, window: &Window) -> Value {
+    pub(super) fn window_json(&self, window: &Window, cx: &App) -> Value {
         let platform = if cfg!(target_os = "macos") {
             "macos"
         } else if cfg!(windows) {
@@ -89,7 +89,7 @@ impl AppWindow {
         };
         json!({
             "platform": platform,
-            "proxyStatus": self.proxy_status,
+            "proxyStatus": self.proxy.as_ref().map(|monitor| &monitor.read(cx).status),
             "titlebar": if self.titlebar() == Titlebar::Layout { "none" } else { "system" },
             "buttons": buttons,
             "maximized": window.is_maximized(),

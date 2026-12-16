@@ -11,6 +11,7 @@ mod floats;
 mod movable;
 mod pane_drag;
 mod pane_size;
+mod proxy;
 mod titlebar;
 mod vm_desktop;
 
@@ -635,7 +636,7 @@ pub struct AppWindow {
     tab_shown: bool,
     pane_history: Vec<String>,
     window_active: bool,
-    proxy_status: Option<Value>,
+    proxy: Option<Entity<proxy::Monitor>>,
     /// The system's appearance; a layout with a light and a dark theme follows it.
     system_dark: bool,
     /// The OS tells us when files change (`files.rs`); else the disk is polled.
@@ -761,7 +762,7 @@ impl AppWindow {
             tab_shown: true,
             pane_history: Vec::new(),
             window_active: true,
-            proxy_status: None,
+            proxy: None,
             system_dark: is_dark(window.appearance()),
             file_events,
             polls: 0,
@@ -786,7 +787,7 @@ impl AppWindow {
         // A hidden window draws no frames, so publish here rather than in render:
         // a mod's timer can see it and stop work nobody can see.
         w._visibility = Some(cx.observe_window_visibility(window, |this, _, window, cx| {
-            if mods::publish_window(this.window_json(window)) {
+            if mods::publish_window(this.window_json(window, cx)) {
                 this.refresh_snapshot_mods(cx);
             }
         }));
@@ -1020,55 +1021,10 @@ impl AppWindow {
         }
         if crate::lan_workspace::ubuntu_available() {
             mods::set_shared("duodian.ubuntu".into(), json!(true));
-            use crate::company_account::{ProxyReconnect, SignedInUser};
-            if cx.has_global::<SignedInUser>() {
-                if !cx.has_global::<ProxyReconnect>() { cx.set_global(ProxyReconnect::default()); }
-                cx.observe_global::<ProxyReconnect>(|this, cx| {
-                    let state = cx.global::<ProxyReconnect>();
-                    let user = cx.global::<SignedInUser>();
-                    this.proxy_status = Some(if state.running {
-                        json!({ "connected": false, "reconnecting": true, "label": "正在重连代理…" })
-                    } else if let Some(error) = &state.error {
-                        json!({ "connected": false, "label": "代理重连失败", "error": error })
-                    } else if state.revision == 0 {
-                        json!({ "connected": false, "label": "正在检测代理…" })
-                    } else if let Some(ip) = user.expected_ip {
-                        json!({ "connected": true, "label": format!("虚拟环境当前 IP：{ip}") })
-                    } else {
-                        json!({ "connected": false, "label": "未分配代理 IP" })
-                    });
-                    cx.notify();
-                }).detach();
-                w.proxy_status = Some(if cx.global::<ProxyReconnect>().running {
-                    json!({ "connected": false, "reconnecting": true, "label": "正在重连代理…" })
-                } else {
-                    json!({ "connected": false, "label": "正在检测代理…" })
-                });
-                let upgraded = crate::update_notes::upgraded();
-                cx.spawn(async move |this, cx| {
-                    loop {
-                        let (revision, busy, assigned) = cx.update(|cx| {
-                            let state = cx.global::<ProxyReconnect>();
-                            (state.revision, state.running, cx.global::<SignedInUser>().expected_ip)
-                        });
-                        if !busy {
-                            let mut status = cx.background_executor().spawn(async move { crate::lan_workspace::ubuntu_proxy_status(assigned) }).await;
-                            if this.update(cx, |this, cx| {
-                                let state = cx.global::<ProxyReconnect>();
-                                if state.revision != revision { return }
-                                if upgraded && status["connected"] == true {
-                                    crate::lan_workspace::restore_cindy_once(cx);
-                                }
-                                if let Some(error) = &state.error { status["error"] = json!(error); }
-                                if this.proxy_status.as_ref() != Some(&status) {
-                                    this.proxy_status = Some(status);
-                                    cx.notify();
-                                }
-                            }).is_err() { break }
-                        }
-                        cx.background_executor().timer(std::time::Duration::from_secs(5)).await;
-                    }
-                }).detach();
+            if cx.has_global::<crate::company_account::SignedInUser>() {
+                let monitor = proxy::shared(cx, crate::lan_workspace::ubuntu_proxy_status);
+                cx.observe(&monitor, |_, _, cx| cx.notify()).detach();
+                w.proxy = Some(monitor);
             }
         }
         crate::telemetry::window_open();
@@ -5211,7 +5167,7 @@ impl AppWindow {
             // Tell mods now: render publishes window() too, but a mod it refreshes
             // waits for another frame, which an idle window that just lost focus
             // may not draw for a long time.
-            if mods::publish_window(self.window_json(window)) {
+            if mods::publish_window(self.window_json(window, cx)) {
                 self.refresh_snapshot_mods(cx);
             }
         }
@@ -6821,7 +6777,7 @@ impl Render for AppWindow {
         self.tick_floats(window);
         self.apply_titlebar(window);
         self.apply_blur(window);
-        if mods::publish_window(self.window_json(window)) {
+        if mods::publish_window(self.window_json(window, cx)) {
             self.refresh_snapshot_mods(cx);
         }
         // On these platforms GPUI keeps the last in-window position after pointer exit.

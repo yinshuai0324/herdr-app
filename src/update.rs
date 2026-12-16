@@ -22,6 +22,8 @@ use std::time::{Duration, Instant};
 use crate::settings::UpdateMode;
 
 mod duodian;
+#[cfg(target_os = "macos")]
+mod runtime_storage;
 pub use duodian::{init_duodian_home, prepare_duodian_launch};
 
 const EVERY: Duration = Duration::from_secs(60 * 60);
@@ -447,6 +449,10 @@ pub fn download() -> Result<(), &'static str> {
 
 /// Release builds start the worker even in Off, where it waits for a manual check or a mode change.
 pub fn start() {
+    #[cfg(target_os = "macos")]
+    if bundled_ubuntu().is_some() {
+        runtime_storage::schedule(crate::account_profile::base().join("runtime"), crate::APP_VERSION);
+    }
     if disabled_by_env() {
         return;
     }

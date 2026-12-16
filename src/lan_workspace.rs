@@ -105,15 +105,15 @@ pub fn ubuntu_available() -> bool {
 #[derive(Deserialize)]
 struct ProxyGate { connected: bool, ip: Option<std::net::IpAddr>, error: Option<String> }
 
-fn read_proxy_gate() -> Option<ProxyGate> {
-    run_ubuntu_setup("proxy-status", &[], None, None).ok()
+fn read_proxy_gate(args: &[&str]) -> Option<ProxyGate> {
+    run_ubuntu_setup("proxy-status", args, None, None).ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
 }
 
 pub(crate) fn wait_for_proxy(assigned: std::net::IpAddr) -> Result<(), String> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
-        if let Some(gate) = read_proxy_gate() {
+        if let Some(gate) = read_proxy_gate(&[]) {
             if gate.connected && gate.ip == Some(assigned) { return Ok(()) }
             if let Some(error) = gate.error { return Err(error) }
         }
@@ -123,8 +123,9 @@ pub(crate) fn wait_for_proxy(assigned: std::net::IpAddr) -> Result<(), String> {
     Err(format!("代理出口 IP {assigned} 验证超时。"))
 }
 
-pub(crate) fn ubuntu_proxy_status(assigned: Option<std::net::IpAddr>) -> Value {
-    let gate = read_proxy_gate();
+pub(crate) fn ubuntu_proxy_status(assigned: Option<std::net::IpAddr>, revision: u64) -> Value {
+    // Only the status bar may multiplex. Startup and reconnect gates always use fresh SSH.
+    let gate = read_proxy_gate(&["display", &revision.to_string()]);
     let status = match gate {
         Some(gate) if gate.ip != assigned => "代理配置不一致",
         Some(ProxyGate { connected: true, ip: Some(ip), .. }) =>

@@ -3,7 +3,7 @@ import { lookup } from 'node:dns/promises'
 import { isIP } from 'node:net'
 import { homedir } from 'node:os'
 import { readSync } from 'node:fs'
-import { access, mkdir, open, readFile, realpath, rename, rm, stat } from 'node:fs/promises'
+import { access, lstat, mkdir, open, readFile, realpath, rename, rm, stat } from 'node:fs/promises'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { spawn, spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
@@ -26,6 +26,40 @@ const here = dirname(fileURLToPath(import.meta.url))
 const instance = 'ubuntu'
 const exists = async path => access(path).then(() => true, () => false)
 const json = async path => JSON.parse(await readFile(path, 'utf8'))
+
+// Only the status bar uses this short-lived SSH master. Keep the terminal,
+// setup and network verification transports entirely separate.
+export async function readStatus(vmHome, args, read) {
+  if (args.length !== 2 || args[0] !== 'display' || !/^\d+$/.test(args[1])) return read()
+  let socket, previous
+  try {
+    const dir = await lstat(vmHome)
+    if (!dir.isDirectory() || dir.uid !== process.getuid() || (dir.mode & 0o077) || vmHome.includes('%')) return read()
+    const guest = join(vmHome, instance)
+    const pidFile = join(guest, 'ha.pid')
+    const generation = createHash('sha256').update([process.ppid, args[1],
+      (await stat(pidFile, { bigint: true })).mtimeNs].join(':'))
+      .update(await readFile(pidFile))
+      .update(await readFile(join(guest, 'ssh.config'))).digest('hex').slice(0, 16)
+    socket = join(vmHome, 'status-' + generation)
+    // Darwin also needs room for OpenSSH's temporary socket suffix.
+    if (Buffer.byteLength(socket) > 86) return read()
+    previous = await lstat(socket).catch(error => { if (error.code !== 'ENOENT') throw error })
+    if (previous && (!previous.isSocket() || previous.uid !== dir.uid)) return read()
+  } catch { return read() }
+  try {
+    return await read(socket)
+  } catch (error) {
+    if (error.exitCode !== 255 && error.name !== 'AbortError') throw error
+    // A stale master after sleep must not leave the display stuck. Never
+    // unlink a replacement socket or terminate a user's terminal connection.
+    if (previous && (await lstat(socket).catch(() => null))?.ino === previous.ino) {
+      await rm(socket).catch(() => {})
+    }
+    return read()
+  }
+}
+
 export function imageFor(manifest, arch) {
   const image = manifest[arch]
   if (!image || !/^https:\/\//.test(image.url) || !(image.checksumUrl === image.url + '.sha256' || /^[a-f0-9]{64}$/.test(image.sha256))) {
@@ -312,10 +346,13 @@ async function main() {
   const env = { ...process.env, LIMA_HOME: vmHome }
   // Use independent management connections so a transport stranded by a rule
   // change cannot block verification or disrupt the user's terminal sessions.
-  const guestControl = (args, input, signal, stdinFd) => {
+  const guestControl = (args, input, signal, stdinFd, statusSocket) => {
     const remote = args.map(arg => "'" + arg.replaceAll("'", "'\\''") + "'").join(' ')
+    const transport = statusSocket
+      ? ['-S', statusSocket, '-o', 'ControlMaster=auto', '-o', 'ControlPersist=15s', '-o', 'ClearAllForwardings=yes']
+      : ['-o', 'ControlPath=none', '-o', 'ControlMaster=no']
     return command('/usr/bin/ssh', ['-T', '-F', sshConfig,
-      '-o', 'ControlPath=none', '-o', 'ControlMaster=no', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5',
+      ...transport, '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5',
       '-o', 'ServerAliveInterval=3', '-o', 'ServerAliveCountMax=3', sshHost, remote], env, input, signal, stdinFd)
   }
   const guestNetwork = async (operation, args = [], input, signal) => {
@@ -480,9 +517,9 @@ exec /usr/bin/python3 "$file" read`
         echo desktop-auth
       fi
     ` : ''
-    const snapshot = await guestControl(['sudo', '-n', 'sh', '-ec',
+    const snapshot = await readStatus(vmHome, action === 'proxy-status' ? args : [], socket => guestControl(['sudo', '-n', 'sh', '-ec',
       check + 'cat /etc/duodian-mihomo/expected-ip; echo; /usr/local/lib/duodian-egress/nft -j list set inet duodian online; printf "\\036"; if test -f /etc/duodian-mihomo/config-error; then cat /etc/duodian-mihomo/config-error; fi'],
-      undefined, AbortSignal.timeout(4500))
+      undefined, AbortSignal.timeout(4500), undefined, socket))
     return maintainDesktop(snapshot, owner, state, async () => {
       const script = await readFile(join(here, 'desktop-guest.py'), 'utf8')
       await guestControl(['sudo', '-n', '/usr/bin/python3', '-I', '-c', script, 'repair-auth'],
