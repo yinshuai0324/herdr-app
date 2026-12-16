@@ -93,6 +93,11 @@ impl Launch {
         Self { record, previous, running: running.into(), changed }
     }
 
+    // A missing history can show release notes, but isn't evidence of an upgrade.
+    fn upgraded(&self) -> bool {
+        self.previous.is_some() && self.changed
+    }
+
     fn range(&self, notes: &[Note], target: Option<&str>) -> Vec<Note> {
         let (lower, upper) = match target {
             Some(target) => (Some(self.running.as_str()), target),
@@ -293,6 +298,10 @@ pub fn changed() -> bool {
     LAUNCH.lock().unwrap().as_ref().is_some_and(|l| l.changed)
 }
 
+pub(crate) fn upgraded() -> bool {
+    LAUNCH.lock().unwrap().as_ref().is_some_and(Launch::upgraded)
+}
+
 pub fn presented(versions: &[String]) {
     let known = for_target(crate::update::ready().as_deref());
     if let Some(l) = LAUNCH.lock().unwrap().as_mut() {
@@ -313,6 +322,14 @@ mod tests {
     }
     fn from(version: Option<&str>, running: &str, fresh: bool) -> Launch {
         Launch::new(Record { last_run: version.map(str::to_owned), ..Record::default() }, running, fresh)
+    }
+    #[test]
+    fn only_a_version_increase_triggers_post_upgrade_startup() {
+        assert!(from(Some("0.1.79"), "0.1.80", false).upgraded());
+        assert!(!from(Some("0.1.80"), "0.1.80", false).upgraded());
+        assert!(!from(Some("0.1.81"), "0.1.80", false).upgraded());
+        assert!(!from(None, "0.1.80", true).upgraded());
+        assert!(!from(None, "0.1.80", false).upgraded());
     }
     #[test]
     fn platform_spotlight_is_recognized() {

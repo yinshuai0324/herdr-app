@@ -137,6 +137,19 @@ pub(crate) fn ubuntu_proxy_status(assigned: Option<std::net::IpAddr>) -> Value {
     json!({ "connected": false, "label": label })
 }
 
+/// All windows share this launch. Keep the desktop work off the UI and proxy
+/// polling threads, and never reopen Cindy after the user closes it.
+pub(crate) fn restore_cindy_once(cx: &gpui::App) {
+    static RESTORE: std::sync::Once = std::sync::Once::new();
+    RESTORE.call_once(|| {
+        cx.background_executor().spawn(async {
+            if let Err(error) = run_ubuntu_setup("desktop", &["start-cindy"], None, None) {
+                tracing::warn!("Cindy post-update startup: {error}");
+            }
+        }).detach();
+    });
+}
+
 /// Enterprise login uses the bundled helper; only unpackaged development uses the staged runtime.
 pub(crate) fn ubuntu_setup(action: &str, private_input: Option<&[u8]>) -> Result<(), String> {
     run_ubuntu_setup(action, &[], private_input, None).map(drop)

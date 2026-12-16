@@ -197,6 +197,27 @@ test('desktop status and viewing never invoke the privileged installer', async (
   await assert.rejects(vmDesktop('status', { ...options, control: async () => '{}' }), /无法读取/)
 })
 
+test('post-update Cindy startup requires the active online VM, never an installer or viewer', async () => {
+  const options = {
+    state: { ready: true, profileId: 'alice' }, owner: 'alice', script: 'guest', sshConfig: 'unused',
+    online: async () => true, control: () => assert.fail('unexpected guest command'),
+  }
+  await assert.rejects(vmDesktop('start-cindy', { ...options, owner: 'bob' }), /当前账号/)
+  await assert.rejects(vmDesktop('start-cindy', { ...options, online: async () => false }), /代理/)
+  const key = Buffer.from('a'.repeat(64))
+  const replies = ['skipped', 'unlock-keyring', 'ready']
+  const control = async (args, input) => {
+    assert.deepEqual(args, ['/usr/bin/python3', '-I', '-c', 'guest', 'start-cindy'])
+    assert.equal(input, replies.length === 1 ? key : undefined)
+    return replies.shift()
+  }
+  assert.deepEqual(await vmDesktop('start-cindy', { ...options, control }), { status: 'skipped' })
+  const keyring = create => { assert.equal(create, false); return key }
+  assert.deepEqual(await vmDesktop('start-cindy', { ...options, control, keyring }), { status: 'ready' })
+  assert.equal(replies.length, 0)
+  assert.ok(key.every(byte => byte === 0))
+})
+
 test('Cindy removal uses the current VM offline and reports only known installed editions', async () => {
   const options = {
     owner: 'alice', state: { guestUsername: 'alice', ready: true }, script: 'source',

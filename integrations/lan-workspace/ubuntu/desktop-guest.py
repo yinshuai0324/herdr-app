@@ -28,6 +28,8 @@ AUTH_RETRY = Path("/run/duodian-desktop-auth.retry")
 AUTH_AGENT = "/usr/lib/policykit-1-gnome/polkit-gnome-authentication-agent-1"
 AUTH_PACKAGES = ("pkexec", "polkitd", "policykit-1-gnome")
 CINDY_INSTALL = "duodian-cindy-install.service"
+CINDY_UNIT = "duodian-cindy.service"
+CINDY_BIN = Path("/usr/bin/cindy")
 CINDY_PROGRESS = Path("/run/duodian-cindy-install.json")
 CINDY_RECEIPT = Path("/var/lib/duodian-cindy.json")
 CINDY_BUILD_INFO = Path("/usr/lib/cindy/resources/linux-build-info")
@@ -70,7 +72,7 @@ def service(unit, action):
 
 
 def active(unit):
-    user = ["--user"] if unit == UNIT else []
+    user = ["--user"] if unit in (UNIT, CINDY_UNIT) else []
     return sp.run(["systemctl", *user, "is-active", "--quiet", unit], timeout=5, **QUIET).returncode == 0
 
 
@@ -453,7 +455,15 @@ def default_collection():
 
 
 def locked():
-    return bus("get-property", SECRETS, LOGIN, "org.freedesktop.Secret.Collection", "Locked")
+    # On a cold start the login collection may be listed just before its
+    # D-Bus properties are available. Retry only the read, never the unlock.
+    args = ("get-property", SECRETS, LOGIN, "org.freedesktop.Secret.Collection", "Locked")
+    for delay in (.1, .25, .5):
+        try:
+            return bus(*args)
+        except sp.CalledProcessError:
+            time.sleep(delay)
+    return bus(*args)
 
 
 def unlock_login(password):
@@ -508,10 +518,52 @@ def prepare_keyring():
         raise RuntimeError("无法确认桌面的默认密钥环。")
 
 
+def display_env():
+    return dict(DISPLAY=DISPLAY, XAUTHORITY=str(ROOT / "Xauthority"),
+                XDG_SESSION_TYPE="x11", XDG_CURRENT_DESKTOP="XFCE")
+
+
+def cindy_running():
+    if active(CINDY_UNIT):
+        return True
+    # Include launches from the Xfce menu, even if apt replaced the binary.
+    executable = str(CINDY_BIN.resolve())
+    for process in Path("/proc").iterdir():
+        if not process.name.isdigit():
+            continue
+        try:
+            if process.stat().st_uid == os.getuid() and os.readlink(process / "exe").removesuffix(" (deleted)") == executable:
+                return True
+        except OSError:
+            continue  # Process exited or belongs to a protected session.
+    return False
+
+
+def start_cindy():
+    # The VNC socket is created before Xfce's window manager owns the display.
+    env = display_env()
+    deadline = time.monotonic() + 12
+    while time.monotonic() < deadline:
+        wm = sp.run(["xprop", "-root", "_NET_SUPPORTING_WM_CHECK"], env={**os.environ, **env},
+                    stdout=sp.PIPE, stderr=sp.DEVNULL, timeout=2)
+        if wm.returncode == 0 and b"0x" in wm.stdout:
+            break
+        time.sleep(.2)
+    else:
+        raise RuntimeError("等待 Xfce 桌面就绪超时。")
+    if cindy_running():
+        return
+    run("systemd-run", "--user", "--collect", "--quiet", "--unit=" + CINDY_UNIT,
+        "--property=Type=exec", "--property=PartOf=" + UNIT,
+        "--property=StandardOutput=null", "--property=StandardError=null",
+        "--property=UnsetEnvironment=http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY",
+        "--working-directory=" + str(Path.home()),
+        *("--setenv=" + key + "=" + value for key, value in env.items()), str(CINDY_BIN))
+
+
 def session():
     # Only a private Unix socket is exposed to the SSH viewer, never a TCP port.
-    os.environ.update(DISPLAY=DISPLAY, XAUTHORITY=str(ROOT / "Xauthority"),
-                      XDG_SESSION_TYPE="x11", XDG_CURRENT_DESKTOP="XFCE")
+    os.environ.update(display_env())
     os.chdir(Path.home())
     RFB.unlink(missing_ok=True)
     authority = ROOT / "Xauthority"
@@ -532,7 +584,7 @@ def session():
     # Only publish display settings to activated apps, never the whole SSH environment.
     run("dbus-update-activation-environment", "--systemd", "DISPLAY", "XAUTHORITY",
         "XDG_SESSION_TYPE", "XDG_CURRENT_DESKTOP", "GNOME_KEYRING_CONTROL")
-    # Leave application selection and installation entirely to the user.
+    # Opening the viewer alone never starts additional applications.
     desktop = sp.Popen(["/bin/sh", "-ec", """
       if test -r /etc/profile.d/duodian-network.sh; then . /etc/profile.d/duodian-network.sh; fi
       exec /usr/bin/xfce4-session
@@ -588,8 +640,13 @@ def main(action):
     ROOT.mkdir(mode=0o700, exist_ok=True)
     with (ROOT / "lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if action != "open":
+        if action not in ("open", "start-cindy"):
             raise RuntimeError("未知的桌面操作。")
+        if action == "start-cindy" and (
+                not os.access(CINDY_BIN, os.X_OK) or active(CINDY_INSTALL) or not cindy_package()[1]
+                or not installed() or cindy_running()):
+            print("skipped")
+            return
         if status()["status"] != "installed":
             raise RuntimeError("请先在「设置 → 虚拟机」完成桌面环境安装。")
         if not active(UNIT):
@@ -607,6 +664,8 @@ def main(action):
             if not active(UNIT):
                 raise RuntimeError("桌面已退出，请重新连接。")
             if RFB.is_socket():
+                if action == "start-cindy":
+                    start_cindy()
                 print("ready")
                 return
             time.sleep(.1)

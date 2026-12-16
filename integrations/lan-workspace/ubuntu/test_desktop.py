@@ -253,7 +253,97 @@ class CindyTests(unittest.TestCase):
         self.assertFalse(Path(self.run.call_args.args[-1]).exists())
 
 
+class CindyStartupTests(unittest.TestCase):
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        self.binary = root / "cindy"
+        self.binary.touch(mode=0o700)
+        stack.enter_context(mock.patch.object(guest, "ROOT", root))
+        stack.enter_context(mock.patch.object(guest, "CINDY_BIN", self.binary))
+        stack.enter_context(mock.patch.object(guest, "RFB", mock.Mock(is_socket=lambda: True)))
+        stack.enter_context(mock.patch.object(guest.os, "getuid", return_value=1000))
+        stack.enter_context(mock.patch.object(guest.os, "umask"))
+        stack.enter_context(mock.patch.object(guest, "desktop_bus"))
+        stack.enter_context(mock.patch.object(guest, "status", return_value={"status": "installed"}))
+        self.output = stack.enter_context(mock.patch.object(sys, "stdout", io.StringIO()))
+        self.package = stack.enter_context(mock.patch.object(guest, "cindy_package", return_value=("cindy", "1", "cn")))
+        self.installed = stack.enter_context(mock.patch.object(guest, "installed", return_value=True))
+        self.units = set()
+        stack.enter_context(mock.patch.object(guest, "active", side_effect=self.units.__contains__))
+        self.running = stack.enter_context(mock.patch.object(guest, "cindy_running", return_value=False))
+        self.keyring = stack.enter_context(mock.patch.object(guest, "prepare_keyring", return_value=None))
+        self.service = stack.enter_context(mock.patch.object(guest, "service",
+                                  side_effect=lambda unit, action: self.units.add(unit)))
+        self.run = stack.enter_context(mock.patch.object(guest, "run"))
+        self.wm = stack.enter_context(mock.patch.object(guest.sp, "run",
+                                  return_value=sp.CompletedProcess([], 0, stdout=b"window id # 0x2001")))
+
+    def test_skip_missing_busy_or_running_without_opening_a_desktop(self):
+        self.binary.unlink()
+        guest.main("start-cindy")
+        self.package.assert_not_called()
+        self.binary.touch(mode=0o700)
+        self.units.add(guest.CINDY_INSTALL)
+        guest.main("start-cindy")
+        self.units.clear()
+        self.package.return_value = ("cindy", None, None)
+        guest.main("start-cindy")
+        self.package.return_value = ("cindy", "1", "global")
+        self.installed.return_value = False
+        guest.main("start-cindy")
+        self.installed.return_value = True
+        self.running.return_value = True
+        guest.main("start-cindy")
+        self.assertEqual(self.output.getvalue().splitlines(), ["skipped"] * 5)
+        self.keyring.assert_not_called()
+        self.service.assert_not_called()
+        self.run.assert_not_called()
+
+    def test_unlocks_then_starts_a_user_service_in_the_guest_display(self):
+        self.keyring.side_effect = ["unlock-keyring", None]
+        guest.main("start-cindy")
+        self.service.assert_not_called()
+        guest.main("start-cindy")
+        self.assertEqual(self.output.getvalue().splitlines(), ["unlock-keyring", "ready"])
+        self.service.assert_called_once_with(guest.UNIT, "session")
+        args = self.run.call_args.args
+        self.assertEqual(args[:2], ("systemd-run", "--user"))
+        self.assertIn("--property=PartOf=" + guest.UNIT, args)
+        self.assertIn("--setenv=DISPLAY=" + guest.DISPLAY, args)
+        self.assertIn("--setenv=XAUTHORITY=" + str(guest.ROOT / "Xauthority"), args)
+        self.assertEqual(args[-1], str(self.binary))
+
+    def test_reuses_desktop_and_rechecks_for_xfce_autostart(self):
+        self.package.return_value = ("cindy", "1", "global")
+        self.units.add(guest.UNIT)
+        guest.main("start-cindy")
+        self.running.side_effect = [False, True]
+        guest.main("start-cindy")
+        self.keyring.assert_not_called()
+        self.service.assert_not_called()
+        self.run.assert_called_once()
+
+    def test_no_launch_if_window_manager_never_appears(self):
+        self.units.add(guest.UNIT)
+        self.wm.return_value = sp.CompletedProcess([], 0, stdout=b"no such atom")
+        with mock.patch.object(time, "monotonic", side_effect=[0, 1, 14]), mock.patch.object(time, "sleep"):
+            with self.assertRaisesRegex(RuntimeError, "Xfce"):
+                guest.main("start-cindy")
+        self.run.assert_not_called()
+
+
 class DesktopTests(unittest.TestCase):
+    def test_waits_for_login_collection_properties_but_never_assumes_unlocked(self):
+        unavailable = sp.CalledProcessError(1, ["busctl"])
+        with mock.patch.object(guest, "bus", side_effect=[unavailable, True]) as bus, mock.patch.object(time, "sleep"):
+            self.assertTrue(guest.locked())
+            self.assertEqual(bus.call_count, 2)
+            bus.side_effect = unavailable
+            with self.assertRaises(sp.CalledProcessError):
+                guest.locked()
+
     def test_reopen_keeps_the_active_desktop_and_never_stops_it(self):
         with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
             root = Path(temp)

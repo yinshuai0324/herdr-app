@@ -93,17 +93,23 @@ export async function vmDesktop(operation, { owner, state, sshConfig, control, o
   // A legacy viewer may still request "stop". Disconnecting is local only.
   if (operation === 'stop') return { status: 'done' }
   const modify = operation === 'install' || cindyActions.includes(operation)
-  if (!modify && !['status', 'open'].includes(operation)) throw Error('未知的桌面操作。')
+  const startCindy = operation === 'start-cindy'
+  if (!modify && !startCindy && !['status', 'open'].includes(operation)) throw Error('未知的桌面操作。')
+  if (startCindy && !(await online())) throw Error('请先重连虚拟机代理，再启动 Cindy。')
   if (modify && operation !== 'uninstall-cindy' && !(await online())) throw Error('请先重连虚拟机代理，再' +
     (operation === 'install' ? '安装桌面环境。' : operation === 'update-cindy' ? '更新 Cindy。' : '安装 Cindy。'))
   const prefix = modify ? ['sudo', '-n'] : []
   const args = [...prefix, '/usr/bin/python3', '-I', '-c', script, operation]
   const signal = AbortSignal.timeout(operation === 'status' ? 12000 : 45000)
   let reply = await control(args, undefined, signal)
-  if (operation === 'open' && ['create-keyring', 'unlock-keyring'].includes(reply.trim())) {
+  if ((operation === 'open' || startCindy) && ['create-keyring', 'unlock-keyring'].includes(reply.trim())) {
     const key = keyring(reply.trim() === 'create-keyring')
     try { reply = await control(args, key, signal) }
     finally { key.fill(0) }
+  }
+  if (startCindy) {
+    if (!['ready', 'skipped'].includes(reply.trim())) throw Error('未能启动 Cindy。')
+    return { status: reply.trim() }
   }
   if (modify || operation === 'status') {
     const job = JSON.parse(reply)
@@ -398,7 +404,7 @@ async function main() {
     process.exitCode = await boundedSetup('/usr/bin/lockf', lockArgs(action), env)
     return
   }
-  if ((action === 'desktop' && (args[0] === 'open' || cindyActions.includes(args[0]))) ||
+  if ((action === 'desktop' && (['open', 'start-cindy'].includes(args[0]) || cindyActions.includes(args[0]))) ||
       ['download', 'select-account', 'logout', 'boot', 'mount', 'ensure', 'resize-disk', 'resize-memory', 'resize-cpus', 'resize-resources', 'begin-image', 'add-mapping', 'remove-mapping', 'enable-ssh-alias', 'ssh-agent'].includes(action)) {
     const p = locked(action, ...args)
     if (p.error) throw p.error

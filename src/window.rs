@@ -1044,6 +1044,7 @@ impl AppWindow {
                 } else {
                     json!({ "connected": false, "label": "正在检测代理…" })
                 });
+                let upgraded = crate::update_notes::upgraded();
                 cx.spawn(async move |this, cx| {
                     loop {
                         let (revision, busy, assigned) = cx.update(|cx| {
@@ -1055,6 +1056,9 @@ impl AppWindow {
                             if this.update(cx, |this, cx| {
                                 let state = cx.global::<ProxyReconnect>();
                                 if state.revision != revision { return }
+                                if upgraded && status["connected"] == true {
+                                    crate::lan_workspace::restore_cindy_once(cx);
+                                }
                                 if let Some(error) = &state.error { status["error"] = json!(error); }
                                 if this.proxy_status.as_ref() != Some(&status) {
                                     this.proxy_status = Some(status);
