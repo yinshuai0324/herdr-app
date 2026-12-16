@@ -1,8 +1,7 @@
-import { test, expect } from "bun:test";
 import { readFile } from "node:fs/promises";
+import { test, expect, mock } from "bun:test";
 
 // What a click in the Settings window writes to settings.json, without a window or a core.
-const source = await readFile(new URL("../defaults/frame/settings/main.js", import.meta.url), "utf8");
 // settings.json as the mod sees it through readTextFile / writeTextFile.
 const disk: {
   raw: string | null;
@@ -86,23 +85,29 @@ function activeLayout(tree: Rendered, name: string) {
 
 let record = false;
 let platform = "linux";
+let herdEnabled = true;
+const overlayChanges: unknown[][] = [];
 let wslList: { code: number; stdout: string; stderr: string } | Error;
 const commands: string[] = [];
-const openedOverlays: unknown[] = [];
 let otherLayouts: Record<string, { title?: string }> = {};
 const makeElement = () => record ? recordElement() : element;
 let unavailable: Record<string, unknown> = {};
-
 const sharedValues = new Map();
 let rejectPassword = false;
-const values: Record<string, any> = {
-  View: class {},
-  div: makeElement,
-  h_flex: makeElement,
-  v_flex: makeElement,
-  svg: makeElement,
-  Input: { new: makeElement },
-  Popup: { new: makeElement },
+const openedOverlays: unknown[] = [];
+let herdHc: ((args: string[]) => Promise<{ code: number; stdout: string; stderr: string }>) | undefined;
+mock.module("gpui-kit", () => ({ View: class {}, div: makeElement, svg: makeElement, image: makeElement, PathBuilder: {} }));
+mock.module("gpui-base", () => ({
+  h_flex: makeElement, v_flex: makeElement, TextView: {}, Popup: { new: makeElement },
+  Scrollbar: { new: makeElement, vertical: makeElement },
+  ScrollHandle: { new: () => ({ release() {} }) }, InputState: { new: makeElement }, Input: { new: makeElement },
+}));
+mock.module("herdr", () => ({
+  theme: () => ({ background: "#17191d", foreground: "#eeeeef", border: "#ffffff18", blocked: "#f0705f" }), themes: () => [], fonts: () => [], settings: () => ({ zoom: 1 }),
+  telemetry: () => ({}), playSound: () => {}, props: () => ({ overlay: "settings" }),
+  closeOverlay: (id: string) => overlayChanges.push(["close", id]),
+  openOverlay: (spec: unknown) => { overlayChanges.push(["open", spec]); openedOverlays.push(spec); return "test-dialog"; },
+  nextCommand: () => new Promise(() => {}),
   window: () => ({ platform }),
   spaces: () => [{ ubuntu: true, tabs: [{ id: "mixed" }, { id: "guest" }] },
     { ubuntu: false, tabs: [{ id: "ssh" }] }],
@@ -114,9 +119,9 @@ const values: Record<string, any> = {
     { tab: "ssh", pane: "p5", terminal: "server/t1", location: "remote" },
   ],
   openVmDesktop: () => commands.push("openVmDesktop"),
-  openOverlay: (spec: unknown) => { openedOverlays.push(spec); return "test-dialog"; },
-  updates: () => ({ core: { version: "0.1.22" } }),
-  hc: async () => ({ code: 0, stdout: '{"machines":[]}', stderr: "" }),
+
+  updates: () => ({ app: {}, core: { version: "0.1.22" } }),
+  hc: async (args: string[]) => herdHc ? herdHc(args) : ({ code: 0, stdout: '{"machines":[]}', stderr: "" }),
   exec: async () => {
     if (wslList instanceof Error) throw wslList;
     return wslList;
@@ -129,11 +134,12 @@ const values: Record<string, any> = {
   },
   layoutOptions: () => ({}),
   unavailableLayoutOptions: () => unavailable,
-  appHome: () => "/home",
-  notify: (n: any) => { disk.toasts.push(n); },
-  shared: (key: string) => key === "layout" ? shown.name : sharedValues.get(key),
-  setShared: (key: string, value: unknown) => { sharedValues.set(key, value); },
+  shared: (key: string) => key === "herd.enabled" ? herdEnabled : key === "layout" ? shown.name : sharedValues.get(key),
+  home: () => "/home", appHome: () => "/home", setShared: (key: string, value: unknown) => { sharedValues.set(key, value); },
+  machineSshPasswordsAvailable: () => true,
   setMachineSshPassword: async () => { if (rejectPassword) throw new Error("rejected"); },
+  pickFolder: async () => null,
+  notify: (n: any) => { disk.toasts.push(n); },
   readTextFile: async () => {
     if (disk.readFail) throw new Error(disk.readFail);
     return disk.raw;
@@ -149,10 +155,42 @@ const values: Record<string, any> = {
     if (expected !== disk.raw) throw new Error("changed since read");
     disk.raw = text;
   },
-};
-const names = [...source.matchAll(/^import \{([^}]*)\}/gm)].flatMap(m => m[1].split(",").map(n => n.trim()));
-const args = names.map(name => values[name] ?? (() => undefined));
-const Settings = new Function(...names, source.replace(/^import .*;\n/gm, "").replace("export default class Settings", "return class Settings"))(...args);
+}));
+const { default: Settings } = await import("../defaults/frame/settings/main.js");
+const { palette } = await import("../defaults/frame/settings/ui.js");
+const { surfaces } = await import("../defaults/mods/machine-add/main.js");
+
+function contrastRatio(a: string, b: string) {
+  const luminance = (hex: string) => [0.2126, 0.7152, 0.0722].reduce((sum, weight, i) => {
+    const offset = 1 + i * 2;
+    const channel = parseInt(hex.slice(offset, offset + 2), 16) / 255;
+    return sum + weight * (channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4);
+  }, 0);
+  const [dark, light] = [luminance(a), luminance(b)].sort((x, y) => x - y);
+  return (light + 0.05) / (dark + 0.05);
+}
+
+const win98 = (await Bun.file(new URL("../defaults/themes/win98.json", import.meta.url)).json()).colors;
+test.each([
+  ["Graphite", { background: "#17191d", popover: "#25272b", foreground: "#eeeeef", muted: "#98999b", border: "#ffffff18", blocked: "#f0705f" }],
+  ["Paper", { background: "#ffffff", popover: "#ffffff", foreground: "#1b1b1e", muted: "#69696b", border: "#00000017", blocked: "#c93c2c" }],
+  ["Win98", win98],
+])("%s keeps Settings and Add a machine readable", (name, theme) => {
+  const settingsColors = palette(theme);
+  const addColors = surfaces(theme);
+  for (const colors of [settingsColors, addColors]) {
+    for (const surface of [colors.canvas, colors.card]) {
+      for (const text of [colors.foreground, colors.muted, colors.dim, colors.danger]) {
+        expect(contrastRatio(text, surface)).toBeGreaterThanOrEqual(4.5);
+      }
+    }
+  }
+  expect(settingsColors).toMatchObject(addColors);
+  if (name === "Win98") {
+    expect(settingsColors.card).toBe(theme.popover);
+    expect(settingsColors.canvas).not.toBe(settingsColors.card);
+  }
+});
 
 function settled(invoke: (cx: unknown) => void) {
   return new Promise<void>((done) => {
@@ -178,8 +216,8 @@ test("unavailable positions keep their row, explain why, and cannot be clicked",
     const tree = view.layoutOptionRows({});
     const strings = [...renderedItems(tree)].filter((item) => typeof item === "string");
     expect(strings).toContain("Zebra");
-    expect(strings).toContain("Requires mod: usage.");
-    expect(strings).toContain("Requires mod: panel.");
+    expect(strings).toContain("需要扩展 usage。");
+    expect(strings).toContain("需要扩展 panel。");
     expect(control(tree, "st-opt-zebra-0")).toBeDefined();
     expect(control(tree, "st-opt-zebra-0")?.click).toBeUndefined();
     expect(control(tree, "st-opt-zebra-1")?.click).toBeFunction();
@@ -223,6 +261,7 @@ async function clickFirstOption(raw: string, race?: string, clicks = 1) {
   captureChoice(view, () => view.layoutOptionRows({}));
   expect(labels).toEqual(["Zebra", "Apple", "Sidebar button"]);
   await Promise.all(Array.from({ length: clicks }, () => settled((cx) => actions[0](null, cx))));
+  return view;
 }
 
 function layoutChoice(view: InstanceType<typeof Settings>) {
@@ -255,7 +294,7 @@ test("the Layout card follows a pick and brings its options with it", () => {
     const second = view.layoutPicker({}, cx);
     const active = activeLayout(second, "other-0");
     expect(Array.from(renderedItems(active))).toContain("Other 0");
-    expect(Array.from(renderedItems(active))).toContain("此布局暂无可调整的选项。");
+    expect(Array.from(renderedItems(active))).toContain("此布局没有可配置项。");
     expect(control(second, "st-opt-zebra")).toBeUndefined();
     expect(control(active, "st-l-example")).toBeUndefined();
     expect(Array.from(renderedItems(second))).toContain("11");
@@ -313,10 +352,10 @@ test("two switch clicks before reload flip the latest saved value twice", async 
 
 test("an option click leaves malformed settings maps alone", async () => {
   for (const raw of ['{"layouts":[]}', '{"layouts":{"example":[]}}']) {
-    await clickFirstOption(raw);
+    const view = await clickFirstOption(raw);
     expect(disk.raw).toBe(raw);
     expect(disk.writes).toBe(0);
-    expect(disk.toasts[0].body).toContain("must be an object");
+    expect(view.settingsErrors["layout:example:zebra"]).toContain("必须是对象");
   }
 });
 
@@ -331,7 +370,7 @@ test("a broken settings.json is never written over, and says so", async () => {
 test("a write that keeps failing is reported, not dropped", async () => {
   const { view, toasts } = await change("{}", (q) => { q.wsl = "Ubuntu"; }, "disk full");
   expect(disk.writes).toBe(3);
-  expect(toasts).toEqual([{ title: "未能写入 settings.json。", body: "disk full", level: "error" }]);
+  expect(toasts).toEqual([{ title: "未能保存到 settings.json。", body: "disk full", level: "error" }]);
   expect(view.person?.wsl).toBeUndefined();
 });
 
@@ -345,25 +384,6 @@ test("a settings.json that can't be read, or an edit that throws, says why", asy
   expect(thrown.toasts).toEqual([{ title: "无法读取 settings.json。", body: "no such section", level: "error" }]);
 });
 
-test("a saved SSH password records only the opted-in host identity in shared settings", async () => {
-  const view = new Settings();
-  const machine = { id: "dev-id", name: "dev", target: "dev@host" };
-  const secret = "synthetic-password";
-  await view.writeMachinePassword(machine, secret);
-  const saved = sharedValues.get("ssh-machine.passwords");
-  expect(saved[machine.id]).toEqual({ target: machine.target, revision: expect.any(String) });
-  expect(JSON.stringify(saved)).not.toContain(secret);
-  rejectPassword = true;
-  try {
-    await expect(view.writeMachinePassword(machine, "wrong-password")).rejects.toThrow("rejected");
-    expect(sharedValues.get("ssh-machine.passwords")).toBe(saved);
-  } finally {
-    rejectPassword = false;
-  }
-  await view.writeMachinePassword(machine, null);
-  expect(sharedValues.get("ssh-machine.passwords")).toEqual({});
-});
-
 test("Settings surfaces distro list failures and recovers without losing the selected distro", async () => {
   const view = new Settings();
   view.person = { wsl: "Ubuntu" };
@@ -371,14 +391,14 @@ test("Settings surfaces distro list failures and recovers without losing the sel
   platform = "windows";
   try {
     wslList = new Error("wsl.exe unavailable");
-    await view.loadMachines();
-    expect(view.wslListError).toContain("Couldn't list WSL distros: Error: wsl.exe unavailable");
+    await view.loadWsl();
+    expect(view.wslListError).toContain("无法列出 WSL 发行版，Error: wsl.exe unavailable");
     expect(view.person.wsl).toBe("Ubuntu");
     wslList = { code: 1, stdout: "", stderr: "WSL is starting" };
-    await view.loadMachines();
+    await view.loadWsl();
     expect(view.wslListError).toContain("WSL is starting");
     wslList = { code: 0, stdout: "Ubuntu\r\n日本語\r\nubuntu\r\ndocker-desktop\r\n", stderr: "" };
-    await view.loadMachines();
+    await view.loadWsl();
     expect(view.wslListError).toBeNull();
     expect(view.wslDistros).toEqual(["Ubuntu", "日本語"]);
   } finally {
@@ -424,6 +444,230 @@ test("Settings saves Windows as no distro", async () => {
   await settled((cx) => view.selectWsl(null, cx));
   expect(view.person).toEqual({ font: "Geist" });
   expect(JSON.parse(disk.raw!)).toEqual({ font: "Geist" });
+});
+
+test("Your herd keeps the paused cloud link and gates setup and invites by core state", () => {
+  const view = new Settings();
+  const t = { dim: "#aaa", working: "#aa0", border: "#333", background: "#111" };
+  record = true;
+  try {
+    view.herd = { joined: true, admin: true, relay_state: "cut", sync_state: "connected" };
+    let tree = view.herdStatus(t);
+    expect(Array.from(renderedItems(tree))).toContain("中转服务已暂停");
+    expect(control(tree, "st-herd-cloud")?.click).toBeDefined();
+    expect(control(view.machineHeaderAction(t), "st-herd-invite")?.click).toBeDefined();
+
+    view.herd = { joined: true, admin: false, mode: "hosted", sync_state: "connected" };
+    tree = view.herdStatus(t);
+    expect(control(view.machineHeaderAction(t), "st-herd-invite")?.click).toBeDefined();
+    expect(Array.from(renderedItems(tree))).toContain("访问受限，只有设备组管理员可以邀请设备和管理权限。");
+
+    view.herd.admin = true;
+    expect(control(view.machineHeaderAction(t), "st-herd-invite")?.click).toBeDefined();
+    view.herd = { joined: false };
+    expect(control(view.machineHeaderAction(t), "st-herd-setup")?.click).toBeDefined();
+  } finally { record = false; }
+});
+
+test("limited and last-admin devices cannot change the admin toggle", () => {
+  const view = new Settings();
+  const desktop = { key: "desktop", name: "Desktop", inbound: "everyone", outbound: "everyone", admin: true };
+  const phone = { key: "phone", name: "Phone", inbound: "nobody", outbound: "desktop", expires_at: 4_000_000_000, admin: false };
+  const t = { muted: "#ccc", blocked: "#f00", border: "#333", background: "#111" };
+  view.herd = { admin: true, members: [desktop, phone] };
+  record = true;
+  try {
+    const limited = view.deviceDetail(t, phone);
+    expect(control(limited, "st-device-admin")?.click).toBeUndefined();
+    expect(control(limited, "st-device-scope-desktop")?.click).toBeDefined();
+    expect(control(limited, "st-device-extend")?.click).toBeDefined();
+    expect(control(view.deviceDetail(t, desktop), "st-device-admin")?.click).toBeUndefined();
+
+    phone.outbound = "everyone";
+    phone.expires_at = 0;
+    const calls: string[][] = [];
+    view.herdAction = (args: string[]) => calls.push(args);
+    control(view.deviceDetail(t, phone), "st-device-admin")?.click?.(null, null);
+    expect(calls).toEqual([["machine", "access", "phone", "--admin", "on"]]);
+
+    view.herd.admin = false;
+    const readOnly = view.deviceDetail(t, phone);
+    expect(control(readOnly, "st-device-admin")?.click).toBeUndefined();
+    expect(control(readOnly, "st-herd-danger")).toBeUndefined();
+  } finally { record = false; }
+});
+
+test("Your herd keeps SSH add available when it cannot offer setup or invites", () => {
+  const view = new Settings();
+  view.person = {};
+  view.machineList = [];
+  const tabs: string[] = [];
+  view.openMachineAdd = (tab: string) => tabs.push(tab);
+  const t = { working: "#aa0", border: "#333", background: "#111" };
+  record = true;
+  try {
+    for (const status of [
+      undefined,
+      { error: { kind: "usage" } },
+      { joined: true, admin: false, sync_state: "connected" },
+      { joined: true, admin: true, sync_state: "offline" },
+      { joined: true, admin: true, sync_state: "connected", relay_state: "cut" },
+      { joined: true, admin: true, sync_state: "removed" },
+      { joined: true, admin: true, sync_state: "connected", equivocated: true },
+    ]) {
+      view.herd = status;
+      const tree = view.machines(t);
+      expect(control(tree, "st-herd-setup")).toBeUndefined();
+      expect(control(tree, "st-m-add-ssh")).toBeUndefined();
+      const headerBtn = view.machineHeaderAction(t);
+      expect(headerBtn).toBeDefined();
+      headerBtn!.click!(null, {});
+    }
+    expect(tabs).toEqual(Array(7).fill("ssh"));
+
+    for (const status of [{ joined: false }, { joined: true, admin: true, sync_state: "connected" }]) {
+      view.herd = status;
+      expect(control(view.machines(t), "st-m-add-ssh")).toBeUndefined();
+    }
+  } finally { record = false; }
+});
+
+test("legacy SSH remove stays compatible and switching requires a confirmed herd member", async () => {
+  const view = new Settings();
+  const t = { muted: "#ccc", accent: "#abc", border: "#333", background: "#111" };
+  const machine = { name: "lab", target: "user@lab", state: "connected", shadows_network: "lab-peer" };
+  const member = { name: "lab-peer", key: "peer" };
+  view.machineBusy = {};
+  view.machineResults = {};
+  view.handle = { focus() {} };
+  view.loadMachines = async () => {};
+  let task: Promise<void> | undefined;
+  const cx = { notify() {}, spawn(run: (cx: any) => Promise<void>) { task = run(cx); } };
+  const calls: string[][] = [];
+  herdHc = async (args) => { calls.push(args); return { code: 0, stdout: "{}", stderr: "" }; };
+  record = true;
+  try {
+    view.herd = { joined: false };
+    expect(control(view.machineRow(t, machine), "st-switch-lab")).toBeUndefined();
+    view.machineAction("lab", "rm", cx);
+    await task;
+    expect(calls).toEqual([["machine", "rm", "lab"]]);
+
+    view.herd = { admin: true, joined: true, members: [member] };
+    const shadowed = view.machineRow(t, machine);
+    expect(control(shadowed, "st-m-rm-lab")).toBeUndefined();
+    control(shadowed, "st-switch-lab")?.click?.(null, cx);
+    await task;
+    expect(calls.at(-1)).toEqual(["--json", "machine", "rm", "--ssh", "lab"]);
+  } finally { record = false; herdHc = undefined; }
+});
+
+test("Escape dismisses the picker, confirm strip, and device page before closing Settings", () => {
+  const view = new Settings();
+  const cx = { notify() {} };
+  view.handle = { focus() {} };
+  view.stack = [{ key: "desktop", name: "Desktop" }];
+  view.picking = "wsl";
+  view.herdConfirm = "danger:machine:rm:desktop";
+  overlayChanges.length = 0;
+
+  view.dismiss(cx);
+  expect(view.picking).toBeNull();
+  expect(view.herdConfirm).toBeTruthy();
+  expect(view.stack).toHaveLength(1);
+  view.dismiss(cx);
+  expect(view.herdConfirm).toBeNull();
+  expect(view.stack).toHaveLength(1);
+  view.dismiss(cx);
+  expect(view.stack).toHaveLength(0);
+  expect(overlayChanges).toEqual([]);
+  view.dismiss(cx);
+  expect(overlayChanges).toEqual([["close", "settings"]]);
+});
+
+test("leaving the herd requires a separate confirmation control", () => {
+  const view = new Settings();
+  const cx = { notify() {} };
+  const actions: string[][] = [];
+  const args = ["network", "leave"];
+  view.herdAction = (args: string[]) => actions.push(args);
+  const render = () => view.herdDanger({ blocked: "#f00" }, "退出设备组", "Requires a new invite.", args);
+  record = true;
+  try {
+    const first = render();
+    expect(control(first, "st-herd-confirm-confirm")).toBeUndefined();
+    const trigger = control(first, "st-herd-danger")!.click!;
+    trigger(null, cx);
+    trigger(null, cx);
+    const armed = render();
+    expect(control(armed, "st-herd-danger")).toBeUndefined();
+    expect(actions).toEqual([]);
+    const confirm = control(armed, "st-herd-confirm-confirm")!.click!;
+    control(armed, "st-herd-confirm-cancel")!.click!(null, cx);
+    confirm(null, cx);
+    expect(actions).toEqual([]);
+    trigger(null, cx);
+    control(render(), "st-herd-confirm-confirm")!.click!(null, cx);
+    expect(actions).toEqual([args]);
+  } finally { record = false; }
+});
+
+test("broken settings.json shows a warning with the current section", async () => {
+  const view = new Settings();
+  const previous = globalThis.window;
+  Object.assign(globalThis, { window: { viewport_size: () => ({ width: 1280, height: 820 }) } });
+  view.stack = [];
+  view.section = "alerts";
+  view.handle = { focus() {} };
+  const cx = { notify() {} };
+  record = true;
+  try {
+    resetDisk("{broken");
+    await view.load();
+    expect([...renderedItems(view.render(cx))]).toContain("settings.json 有错误，请先查看 settings.error 并修正。");
+    resetDisk('{"sounds":{"enabled":false}}');
+    await view.load();
+    expect([...renderedItems(view.render(cx))]).not.toContain("settings.json 有错误，请先查看 settings.error 并修正。");
+  } finally {
+    record = false;
+    Object.assign(globalThis, { window: previous });
+  }
+});
+
+test("Add a machine closes Settings before opening the settings hand-off", () => {
+  const view = new Settings();
+  const previous = globalThis.window;
+  Object.assign(globalThis, { window: { viewport_size: () => ({ width: 1280, height: 820 }) } });
+  overlayChanges.length = 0;
+  try {
+    view.openMachineAdd("invite", { name: "lab" });
+    expect(overlayChanges).toEqual([
+      ["close", "settings"],
+      ["open", expect.objectContaining({
+        mod: "machine-add", kind: "dialog",
+        props: { from: "settings", tab: "invite", herdSsh: { name: "lab" } },
+      })],
+    ]);
+  } finally { Object.assign(globalThis, { window: previous }); }
+});
+
+test("a saved SSH password records only the opted-in host identity in shared settings", async () => {
+  const view = new Settings();
+  const machine = { id: "dev-id", name: "dev", target: "dev@host" };
+  const secret = "synthetic-password";
+  await view.writeMachinePassword(machine, secret);
+  const saved = sharedValues.get("ssh-machine.passwords");
+  expect(saved[machine.id]).toEqual({ target: machine.target, revision: expect.any(String) });
+  expect(JSON.stringify(saved)).not.toContain(secret);
+  rejectPassword = true;
+  try {
+    await expect(view.writeMachinePassword(machine, "wrong-password")).rejects.toThrow("rejected");
+    expect(sharedValues.get("ssh-machine.passwords")).toBe(saved);
+  } finally {
+    rejectPassword = false;
+  }
+  await view.writeMachinePassword(machine, null);
+  expect(sharedValues.get("ssh-machine.passwords")).toEqual({});
 });
 
 test("desktop install is opt-in and the separate viewer opens only on request", async () => {
@@ -759,7 +1003,7 @@ for (const changes of [{ cpus: 4, memoryGiB: 8 }, { cpus: 4 }, { memoryGiB: 8 }]
     view.resourceInputs = { cpus, memoryGiB };
     let closes = 0;
     const calls: string[][] = [];
-    view.close = () => { closes++; };
+    view.closeWindow = () => { closes++; };
     view.vmCommand = async (...args: string[]) => {
       if (args[0] === "disk-info") return resources;
       calls.push(args);

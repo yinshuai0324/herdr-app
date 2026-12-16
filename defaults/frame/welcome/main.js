@@ -352,9 +352,12 @@ export default class Welcome extends View {
   }
 
   pageTwo(t) {
+    const herd = Boolean(shared("herd.enabled"));
     return v_flex()
       .gap(18)
-      .child(this.title(t, "添加其他主机", "从 SSH 配置中选择主机。多点终端会连接并按需安装 herdr-core，然后在侧栏显示该主机及其工作区。"))
+      .child(this.title(t, "添加其他主机", herd
+        ? "通过端到端加密配对电脑和手机，或从 SSH 配置中选择主机。"
+        : "从 SSH 配置中选择主机。多点终端会连接并按需安装 herdr-core，然后在侧栏显示该主机及其工作区。"))
       .child(
         v_flex()
           .rounded(12)
@@ -382,7 +385,7 @@ export default class Welcome extends View {
               .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
               .on_click(() => run("mod.open", { name: "machine-add" }))
               .child(svg(W("plus")).size(15))
-              .child("添加主机"),
+              .child(herd ? "配对设备或添加主机" : "添加主机"),
           ),
       )
       .child(this.para(t, "也可以之后在侧栏底部使用「添加主机」。"));
