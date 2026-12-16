@@ -8,7 +8,7 @@ use crate::{
 };
 use anyhow::Result;
 use block2::RcBlock;
-use dispatch2::{DispatchQueue, MainThreadBound};
+use dispatch2::{DispatchQueue, DispatchTime, MainThreadBound};
 use gpui::{
     AnyWindowHandle, BackgroundExecutor, Bounds, Capslock, CursorStyle, ExternalDragPayload,
     ExternalPaths, FileDropEvent, ForegroundExecutor, FrameRequestSource, KeyDownEvent, Keystroke,
@@ -75,7 +75,10 @@ use std::{
     time::Duration,
 };
 
+mod frame_watch;
 mod native_views;
+
+use frame_watch::{FrameWatch, WatchAction};
 
 const WINDOW_STATE_IVAR: &CStr = c"windowState";
 
@@ -653,9 +656,93 @@ unsafe fn apply_simple_fullscreen_plan(
 // HERDR: from zed #67486 (replace CAMetalDisplayLink with CADisplayLink).
 enum FrameSource {
     /// macOS 14+: the view's `CADisplayLink`.
-    View(Rc<DisplayLinkFrames>),
+    View(Rc<ViewFrames>),
     /// Earlier systems: the shared `CVDisplayLink` registry, joined on first start.
     DisplayLink(Option<WindowFrameSource>),
+}
+
+/// Keep the waker independent of the window lock. A display can disappear
+/// without an occlusion notification, leaving GPUI dirty with no more wakes.
+struct ViewFrames {
+    link: DisplayLinkFrames,
+    window: Weak<Mutex<MacWindowState>>,
+    watch: FrameWatch,
+    recoveries: Cell<u64>,
+}
+
+impl ViewFrames {
+    fn wake(self: &Rc<Self>) {
+        let already_pending = self.link.has_pending_wake();
+        self.link.wake();
+        if self.link.is_active() {
+            self.watch_request(already_pending);
+        }
+    }
+
+    fn resume(self: &Rc<Self>) {
+        let was_active = self.link.is_active();
+        self.link.resume();
+        if self.link.has_pending_wake() {
+            self.watch_request(was_active);
+        }
+    }
+
+    fn watch_request(self: &Rc<Self>, already_pending: bool) {
+        if let Some(delay) = self
+            .watch
+            .request(already_pending, std::time::Instant::now())
+        {
+            self.schedule_check(delay);
+        }
+    }
+
+    fn schedule_check(self: &Rc<Self>, delay: Duration) {
+        let marker = MainThreadMarker::new().expect("view frames run on the main thread");
+        let weak = MainThreadBound::new(Rc::downgrade(self), marker);
+        let when = DispatchTime::try_from(delay).expect("short frame timeout");
+        DispatchQueue::main()
+            .after(when, move || {
+                let Some(marker) = MainThreadMarker::new() else {
+                    return;
+                };
+                if let Some(frames) = weak.into_inner(marker).upgrade() {
+                    frames.check_progress();
+                }
+            })
+            .expect("frame timeout fits in dispatch time");
+    }
+
+    fn check_progress(self: &Rc<Self>) {
+        let pending = self.link.is_active() && self.link.has_pending_wake();
+        match self.watch.check(pending, std::time::Instant::now()) {
+            WatchAction::Idle => return,
+            WatchAction::Wait(delay) => return self.schedule_check(delay),
+            WatchAction::Recover => {}
+        }
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        let Some(state) = window.try_lock() else {
+            return self.watch_request(true);
+        };
+        if !state
+            .native_window()
+            .occlusionState()
+            .contains(NSWindowOcclusionState::Visible)
+        {
+            return;
+        }
+        if state.request_frame_callback.is_none() {
+            return self.watch_request(true);
+        }
+        let native_view = state.native_view.cast::<NSView>();
+        drop(state);
+        self.recoveries.set(self.recoveries.get() + 1);
+        log::warn!("No display tick for a pending frame, rebuilding the view display link");
+        rebuild_view_display_link(&self.link, native_view);
+        // Service the outstanding request even if the replacement cannot tick yet.
+        display_link_frame(&window, FrameRequestSource::LocalSchedule);
+    }
 }
 
 struct MacWindowState {
@@ -918,7 +1005,7 @@ impl MacWindowState {
 
     fn stop_display_link(&mut self) {
         match &mut self.frame_source {
-            FrameSource::View(link) => link.stop(),
+            FrameSource::View(frames) => frames.link.stop(),
             FrameSource::DisplayLink(Some(frame_source)) => frame_source.stop(),
             FrameSource::DisplayLink(None) => {}
         }
@@ -1021,7 +1108,7 @@ pub(crate) struct MacWindow(
     MainThreadMarker,
     /// The view link's frame waker, kept outside the lock so waking never
     /// waits on it. `None` when a `CVDisplayLink` paces frames.
-    Option<Rc<DisplayLinkFrames>>,
+    Option<Rc<ViewFrames>>,
 );
 
 impl MacWindow {
@@ -1162,10 +1249,11 @@ impl MacWindow {
                     patchVersion: 0,
                 })
                 .then(|| {
+                    let window = weak_state.clone();
                     let weak_state = weak_state.clone();
                     let native_view = native_view_ptr.cast::<NSView>();
                     let frame_queued = Rc::new(Cell::new(false));
-                    Rc::new(DisplayLinkFrames::new(
+                    let link = DisplayLinkFrames::new(
                         marker,
                         |target, selector| {
                             // `native_view` is a live `GPUIView` (`NSView` subclass), and
@@ -1191,11 +1279,20 @@ impl MacWindow {
                                 let (weak_state, frame_queued) = job.into_inner(marker);
                                 frame_queued.set(false);
                                 if let Some(window_state) = weak_state.upgrade() {
-                                    display_link_frame(&window_state);
+                                    display_link_frame(
+                                        &window_state,
+                                        FrameRequestSource::NativeCallback,
+                                    );
                                 }
                             });
                         },
-                    ))
+                    );
+                    Rc::new(ViewFrames {
+                        link,
+                        window,
+                        watch: FrameWatch::default(),
+                        recoveries: Cell::new(0),
+                    })
                 });
                 let frame_source = match &frames {
                     Some(frames) => FrameSource::View(frames.clone()),
@@ -1509,7 +1606,7 @@ impl Drop for MacWindow {
         let window = this.native_window;
         let sheet_parent = this.sheet_parent.take();
         match &mut this.frame_source {
-            FrameSource::View(link) => link.invalidate(),
+            FrameSource::View(frames) => frames.link.invalidate(),
             FrameSource::DisplayLink(frame_source) => drop(frame_source.take()),
         }
         // HERDR: wake_source context points at native_view, which goes with the window.
@@ -2248,7 +2345,7 @@ impl PlatformWindow for MacWindow {
 
     fn draw(&self, scene: &gpui::Scene) {
         if let Some(view_link) = &self.2 {
-            view_link.did_present();
+            view_link.link.did_present();
         }
         let mut this = self.0.lock();
         let native_view_layout = native_views::plan_layout(&this, scene);
@@ -2352,13 +2449,14 @@ impl PlatformWindow for MacWindow {
             "backing_scale_factor": window.backingScaleFactor(),
             "frame_source": match &state.frame_source {
                 FrameSource::View(frames) => {
-                    let debug = frames.debug_state();
+                    let debug = frames.link.debug_state();
                     serde_json::json!({
                         "kind": "CADisplayLink",
                         "attached": debug.attached,
                         "active": debug.active,
                         "paused": debug.paused,
                         "woken": debug.woken,
+                        "stall_recoveries": frames.recoveries.get(),
                     })
                 }
                 FrameSource::DisplayLink(Some(frame_source)) => frame_source.debug_state(),
@@ -3349,6 +3447,14 @@ extern "C" fn window_did_change_occlusion_state(this: &AnyObject, _: Sel, _: *mu
         .occlusionState()
         .contains(NSWindowOcclusionState::Visible)
     {
+        if let FrameSource::View(frames) = &lock.frame_source {
+            let frames = frames.clone();
+            let native_view = lock.native_view.cast::<NSView>();
+            // AppKit may call back into the view while creating the link.
+            drop(lock);
+            rebuild_view_display_link(&frames.link, native_view);
+            lock = window_state.lock();
+        }
         lock.move_traffic_light();
         lock.start_display_link();
     } else {
@@ -3358,6 +3464,27 @@ extern "C" fn window_did_change_occlusion_state(this: &AnyObject, _: Sel, _: *mu
     // The only visibility source: AppKit posts this for covering, minimizing,
     // hiding, Space switches, and display sleep alike.
     report_visibility(&window_state);
+}
+
+/// HERDR: from zed #67878. Rebind on visibility changes or missed ticks.
+///
+/// Works around a macOS bug: when a display wakes or reconnects and keeps its
+/// `CGDirectDisplayID`, AppKit's view display link can stay bound to the display
+/// object macOS discarded, so it reports itself unpaused but never fires again.
+/// AppKit only rebinds the link when the window's display ID changes, which is
+/// why moving the window to another display revived it. macOS occludes windows
+/// while their display sleeps or reconnects and marks them visible once it is
+/// ready, so a link created then binds to the live display.
+fn rebuild_view_display_link(frames: &DisplayLinkFrames, native_view: NonNull<NSView>) {
+    frames.rebuild(|target, selector| {
+        // The window is visible, so its `GPUIView` is alive, and `DisplayLink`
+        // supplies a target implementing `selector`.
+        unsafe {
+            native_view
+                .as_ref()
+                .displayLinkWithTarget_selector(target, selector)
+        }
+    });
 }
 
 extern "C" fn window_did_resize(this: &AnyObject, _: Sel, _: *mut AnyObject) {
@@ -3747,13 +3874,13 @@ extern "C" fn wake_frames(view: *mut c_void) {
 }
 
 // HERDR: from zed #67486 (CADisplayLink tick + early draw after key input).
-fn display_link_frame(window_state: &Rc<Mutex<MacWindowState>>) {
+fn display_link_frame(window_state: &Rc<Mutex<MacWindowState>>, source: FrameRequestSource) {
     let signal_at = PlatformFrameSignal::capture(scheduler::Instant::now);
     let mut lock = window_state.lock();
     let FrameSource::View(frames) = &lock.frame_source else {
         return;
     };
-    if !frames.is_active() {
+    if !frames.link.is_active() {
         return;
     }
     let frames = frames.clone();
@@ -3761,14 +3888,14 @@ fn display_link_frame(window_state: &Rc<Mutex<MacWindowState>>) {
         return;
     };
     drop(lock);
-    frames.begin_frame();
+    frames.link.begin_frame();
     callback(RequestFrameOptions {
         signal_at,
-        signal_source: FrameRequestSource::NativeCallback,
+        signal_source: source,
         ..Default::default()
     });
     window_state.lock().request_frame_callback = Some(callback);
-    frames.end_frame();
+    frames.link.end_frame();
     native_views::check_pointer_after_frame(window_state);
 }
 
@@ -3782,7 +3909,7 @@ fn draw_after_input(this: &AnyObject) {
     let FrameSource::View(view_link) = &lock.frame_source else {
         return;
     };
-    if !view_link.has_pending_wake() || !view_link.can_draw_early() {
+    if !view_link.link.has_pending_wake() || !view_link.link.can_draw_early() {
         return;
     }
     let view_link = view_link.clone();
@@ -3790,7 +3917,7 @@ fn draw_after_input(this: &AnyObject) {
         return;
     };
     drop(lock);
-    view_link.clear_pending_wake();
+    view_link.link.clear_pending_wake();
     callback(RequestFrameOptions {
         signal_at,
         signal_source: FrameRequestSource::LocalSchedule,

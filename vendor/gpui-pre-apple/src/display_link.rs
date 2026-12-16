@@ -7,7 +7,7 @@ use objc2::{
 };
 use objc2_foundation::{NSObject, NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes};
 pub use objc2_quartz_core::CADisplayLink;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 struct DisplayLinkTargetIvars {
     callback: Box<dyn Fn()>,
@@ -50,8 +50,8 @@ impl DisplayLinkTarget {
 /// acquires drawables from `CAMetalLayer` and presents them immediately instead
 /// of queuing them for a `targetPresentationTimestamp` several refreshes ahead.
 pub struct DisplayLink {
-    link: Retained<CADisplayLink>,
-    _target: Retained<DisplayLinkTarget>,
+    link: RefCell<Retained<CADisplayLink>>,
+    target: Retained<DisplayLinkTarget>,
     invalidated: Cell<bool>,
     _main_thread: MainThreadMarker,
 }
@@ -85,16 +85,35 @@ impl DisplayLink {
     ) -> Self {
         let target = DisplayLinkTarget::new(main_thread, callback);
         let link = create(&target, sel!(displayLinkFired:));
-        link.setPaused(paused);
-        // SAFETY: `MainThreadMarker` confines `Self` to the main thread, and
-        // the main run loop outlives the link.
-        unsafe { link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };
+        Self::attach(&link, paused);
         Self {
-            link,
-            _target: target,
+            link: RefCell::new(link),
+            target,
             invalidated: Cell::new(false),
             _main_thread: main_thread,
         }
+    }
+
+    fn attach(link: &CADisplayLink, paused: bool) {
+        link.setPaused(paused);
+        // SAFETY: The caller holds a main-thread marker and the main run loop
+        // outlives the link.
+        unsafe { link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };
+    }
+
+    // HERDR: adapted from zed #67878. Creating a view link can reenter AppKit.
+    // Don't hold a RefCell borrow across that call or revive a closed window.
+    fn recreate(&self, create: impl FnOnce(&AnyObject, Sel) -> Retained<CADisplayLink>) {
+        if self.is_invalidated() {
+            return;
+        }
+        let replacement = create(&self.target, sel!(displayLinkFired:));
+        if self.is_invalidated() {
+            replacement.invalidate();
+            return;
+        }
+        Self::attach(&replacement, self.is_paused());
+        self.link.replace(replacement).invalidate();
     }
 
     /// Starts delivering vsync ticks for the main display on iOS/iPadOS.
@@ -111,16 +130,16 @@ impl DisplayLink {
     }
 
     pub fn set_paused(&self, paused: bool) {
-        self.link.setPaused(paused);
+        self.link.borrow().setPaused(paused);
     }
 
     pub fn is_paused(&self) -> bool {
-        self.link.isPaused()
+        self.link.borrow().isPaused()
     }
 
     pub fn invalidate(&self) {
         if !self.invalidated.replace(true) {
-            self.link.invalidate();
+            self.link.borrow().invalidate();
         }
     }
 
@@ -182,9 +201,8 @@ impl FrameDemand {
 /// Demand-driven `CADisplayLink` frame state shared with GPUI's frame waker so
 /// that waking a paused link does not need to acquire a platform window lock.
 ///
-/// The link is created once when the window opens and pauses after any tick in
-/// which GPUI neither presented nor asked for another frame, so an idle window
-/// receives no callbacks.
+/// The link pauses after any tick in which GPUI neither presented nor asked for
+/// another frame, so an idle window receives no callbacks.
 pub struct DisplayLinkFrames {
     link: DisplayLink,
     demand: FrameDemand,
@@ -215,6 +233,11 @@ impl DisplayLinkFrames {
     pub fn invalidate(&self) {
         self.demand.stop();
         self.link.invalidate();
+    }
+
+    /// Replace a stale display link while retaining its callback and frame demand.
+    pub fn rebuild(&self, create: impl FnOnce(&AnyObject, Sel) -> Retained<CADisplayLink>) {
+        self.link.recreate(create);
     }
 
     pub fn wake(&self) {
