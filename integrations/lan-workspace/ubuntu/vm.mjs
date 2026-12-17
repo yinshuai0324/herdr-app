@@ -9,6 +9,7 @@ import { spawn, spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { setTimeout as delay } from 'node:timers/promises'
 import { configureAccount, readAccount } from './managed-network.mjs'
+import { accountBrowser, browserHome } from './account-browser.mjs'
 import { accountStore, baseFor, save, vmHomeFor } from './account-store.mjs'
 import { ensureProject } from './live-share.mjs'
 import { checkOverlap, directoryMapping, mappingTarget, mountDirectory } from './directory-mappings.mjs'
@@ -262,11 +263,11 @@ export function template(image, disk, mounts, username, localPort = defaultSSHPo
   }
 }
 
-function command(program, args, env, input, signal, stdinFd) {
+function command(program, args, env, input, signal, stdinFd, stdoutFd) {
   return new Promise((ok, fail) => {
-    const p = spawn(program, args, { env, signal, stdio: [stdinFd ?? 'pipe', 'pipe', 'pipe'] })
+    const p = spawn(program, args, { env, signal, stdio: [stdinFd ?? 'pipe', stdoutFd ?? 'pipe', 'pipe'] })
     let out = '', err = ''
-    p.stdout.on('data', data => { out = (out + data).slice(-65536) })
+    p.stdout?.on('data', data => { out = (out + data).slice(-65536) })
     p.stderr.on('data', data => { err = (err + data).slice(-65536) })
     p.once('error', fail)
     p.on('close', code => code === 0 ? ok(out) : fail(Object.assign(new Error(err.trim().slice(-1400) || '命令未完成。'), { exitCode: code })))
@@ -337,23 +338,27 @@ async function main() {
   const data = join(profile, 'ubuntu')
   await mkdir(data, { recursive: true, mode: 0o700 })
   const base = baseFor(profile)
-  const cache = join(base, 'ubuntu')
+  const receiving = action === 'account-browser' && args[0] === 'receive'
+  if (receiving && !/^received-[a-f0-9]{64}$/.test(basename(base))) throw Error('接收目录不正确。')
+  const cache = join(receiving ? dirname(base) : base, 'ubuntu')
   await mkdir(cache, { recursive: true, mode: 0o700 })
-  const vmHome = vmHomeFor(profile)
+  const browser = action === 'account-browser'
+  if (browser && (base !== profile || profile !== profileArg)) throw Error('开户配置目录不正确。')
+  const vmHome = browser ? browserHome(base) : vmHomeFor(profile)
   const sshConfig = join(vmHome, instance, 'ssh.config')
   const sshHost = 'lima-' + instance
   const lima = join(here, 'lima/bin/limactl')
   const env = { ...process.env, LIMA_HOME: vmHome }
   // Use independent management connections so a transport stranded by a rule
   // change cannot block verification or disrupt the user's terminal sessions.
-  const guestControl = (args, input, signal, stdinFd, statusSocket) => {
+  const guestControl = (args, input, signal, stdinFd, statusSocket, stdoutFd) => {
     const remote = args.map(arg => "'" + arg.replaceAll("'", "'\\''") + "'").join(' ')
     const transport = statusSocket
       ? ['-S', statusSocket, '-o', 'ControlMaster=auto', '-o', 'ControlPersist=15s', '-o', 'ClearAllForwardings=yes']
       : ['-o', 'ControlPath=none', '-o', 'ControlMaster=no']
     return command('/usr/bin/ssh', ['-T', '-F', sshConfig,
       ...transport, '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5',
-      '-o', 'ServerAliveInterval=3', '-o', 'ServerAliveCountMax=3', sshHost, remote], env, input, signal, stdinFd)
+      '-o', 'ServerAliveInterval=3', '-o', 'ServerAliveCountMax=3', sshHost, remote], env, input, signal, stdinFd, stdoutFd)
   }
   const guestNetwork = async (operation, args = [], input, signal) => {
     const script = await readFile(join(here, 'mihomo-guest.py'), 'utf8')
@@ -448,6 +453,57 @@ async function main() {
     process.exitCode = p.status ?? 1
     return
   }
+  let owner
+  if (browser) {
+    const script = await readFile(join(here, 'desktop-guest.py'), 'utf8')
+    const source = imageFor(await json(join(here, 'images.json')), process.arch)
+    const result = await accountBrowser(args[0], {
+      base, ctl, template, sshConfig, source, online: currentProxy,
+      image: async () => {
+        const image = await prepareImage({ source, cache, download: false })
+        if (!await matchesDigest(image.disk, image.sha256)) throw Error('invalid image')
+        return image
+      },
+      protect: async () => {
+        if ((await guestControl(['id', '-un'])).trim() !== 'provisioner') throw Error('invalid guest')
+        await ensureFirewall()
+      },
+      quiesce: () => guestNetwork('quiesce', [], undefined, AbortSignal.timeout(12000)),
+      proxy: async ({ proxyYaml, expectedIp }) => {
+        await guestNetwork('quiesce')
+        const addresses = await resolveNodes(proxyYaml)
+        await applyProxy(Buffer.from(proxyYaml), randomBytes(32).toString('hex'), addresses, expectedIp)
+      },
+      desktop: async (op, layer) => {
+        const command = ['/usr/bin/python3', '-I', '-c', script, op]
+        if (['install', 'capture', 'export-layer', 'restore'].includes(op)) command.unshift('sudo', '-n')
+        if (op === 'export-layer') {
+          const temp = layer + '.' + randomBytes(12).toString('hex')
+          const out = await open(temp, 'wx', 0o600)
+          try {
+            await guestControl(command, undefined, AbortSignal.timeout(300000), undefined, undefined, out.fd)
+            if (!(await out.stat()).size) throw Error('empty layer')
+            await rename(temp, layer)
+          } finally { await out.close(); await rm(temp, { force: true }) }
+          return
+        }
+        if (op === 'restore') {
+          const status = JSON.parse(await guestControl(['/usr/bin/python3', '-I', '-c', script, 'status'],
+            undefined, AbortSignal.timeout(45000)))
+          if (status.status === 'installed' || status.status === 'installing') return status
+          if (!(await lstat(layer)).isFile()) throw Error('invalid desktop layer')
+          const file = await open(layer, 'r')
+          try { return JSON.parse(await guestControl(command, undefined, AbortSignal.timeout(300000), file.fd)) }
+          finally { await file.close() }
+        }
+        const result = await guestControl(command, undefined, AbortSignal.timeout(45000))
+        if (!['browser', 'received'].includes(op)) return JSON.parse(result)
+        if (result.trim() !== 'ready') throw Error('browser failed')
+      },
+    })
+    if (result === false) process.exitCode = 1
+    return
+  }
   const store = await accountStore(base, target => (...params) =>
     command(lima, params, { ...env, LIMA_HOME: vmHomeFor(target) }))
   if (action === 'locked-select-account') {
@@ -455,7 +511,7 @@ async function main() {
     return
   }
   if (action === 'locked-logout') { await store.logout(profile); return }
-  const owner = store.active(profile)
+  owner = store.active(profile)
   if (action !== 'locked-download' && !owner) throw new Error('此虚拟环境未登录。')
   if (action === 'mobile-access') {
     if (args.length !== 1 || !['enable', 'disable'].includes(args[0]) || (state.profileId ?? state.guestUsername) !== owner) throw Error('虚拟环境账号已改变。')

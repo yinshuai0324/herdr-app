@@ -81,6 +81,7 @@ fi
    && -f "$inputs/runtime/ubuntu/agent-usage.mjs" && -f "$inputs/runtime/ubuntu/claude-usage.py"
    && -f "$inputs/runtime/ubuntu/mobile-relay.mjs" && -f "$inputs/runtime/ubuntu/desktop-guest.py" && -f "$inputs/runtime/ubuntu/ssh-agent.mjs" && -f "$inputs/runtime/ubuntu/ssh-access.mjs" && -f "$inputs/runtime/ubuntu/vm.mjs" && -f "$inputs/runtime/ubuntu/identity.mjs" && -f "$inputs/runtime/ubuntu/disk.mjs" && -f "$inputs/runtime/ubuntu/memory.mjs" && -f "$inputs/runtime/ubuntu/image-cache.mjs" && -f "$inputs/runtime/ubuntu/image-update.mjs" && -f "$inputs/runtime/ubuntu/images.json"
    && -f "$inputs/runtime/ubuntu/callback-forwards.mjs" && -f "$inputs/runtime/ubuntu/live-share.mjs" && -f "$inputs/runtime/ubuntu/directory-mappings.mjs" && -f "$inputs/runtime/ubuntu/project-sftp.sb" && -f "$inputs/runtime/ubuntu/sshfs.deb"
+   && -f "$inputs/runtime/ubuntu/account-browser.mjs" && -f "$inputs/runtime/ubuntu/vm-transfer.mjs"
    && -f "$inputs/runtime/ubuntu/account-store.mjs" && -f "$inputs/runtime/ubuntu/managed-network.mjs" && -f "$inputs/runtime/ubuntu/kernels.json"
    && -f "$inputs/runtime/ubuntu/firewall.tar.gz" && -f "$inputs/runtime/ubuntu/mihomo-linux.gz" && -f "$inputs/runtime/ubuntu/mihomo-guest.py" && -f "$inputs/runtime/ubuntu/claude-environment.py" ]]
 app="$work/多点终端.app"

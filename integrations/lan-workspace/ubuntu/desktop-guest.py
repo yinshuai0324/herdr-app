@@ -102,7 +102,7 @@ def status():
     return dict(status="missing")
 
 
-def begin_install():
+def begin_install(mode="install"):
     # A named system service keeps the install alive across window/SSH closure.
     with INSTALL_LOCK.open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -114,7 +114,7 @@ def begin_install():
         if shutil.disk_usage("/").free < 2 * 1024**3:
             raise RuntimeError("虚拟磁盘剩余空间不足，请先预留 2 GiB。")
         progress("installing", "正在准备安装…")
-        service(INSTALL, "install-worker")
+        service(INSTALL, mode + "-worker")
         return dict(status="installing", message="正在准备安装…")
 
 
@@ -167,22 +167,109 @@ def repair_auth(uid):
     AUTH_RETRY.unlink(missing_ok=True)
 
 
-def install():
+# The account browser is the only desktop with a portable software layer.
+# Only a dedicated root-owned apt download cache may leave it, before the
+# first browser starts. The stream has no paths, commands or package names.
+LAYER = Path("/var/lib/duodian-desktop-packages")
+MAX_LAYER = 1536 * 1024 ** 2
+
+
+def write_layer(archives, stream):
+    files = sorted(archives.glob("*.deb"))
+    if not 0 < len(files) <= 2048:
+        raise RuntimeError("无可用桌面安装包")
+    total = 8
+    for path in files:
+        info = path.lstat()
+        total += 8 + info.st_size
+        if not stat.S_ISREG(info.st_mode) or info.st_size == 0 or total > MAX_LAYER:
+            raise RuntimeError("无效的桌面安装包")
+        stream.write(struct.pack(">Q", info.st_size))
+        with path.open("rb") as package:
+            shutil.copyfileobj(package, stream)
+    stream.write(bytes(8))
+
+
+def cache_names(lines):
+    # Resolve filenames locally from authenticated APT indexes. A stale
+    # version or a forged payload never enters APT's archive directory.
+    fields = {}
+    for line in lines:
+        if line.strip():
+            key, _, value = line.partition(": ")
+            if key in ("Package", "Version", "Architecture", "SHA256"):
+                fields[key] = value.strip()
+            continue
+        if len(fields) == 4:
+            name = "{Package}_{Version}_{Architecture}.deb".format(**fields).replace(":", "%3a")
+            if re.fullmatch(r"[a-z0-9][a-z0-9+.-]*_[\w+.%~-]+_(arm64|all)\.deb", name):
+                yield fields["SHA256"], name
+        fields.clear()
+
+
+def read_layer(stream, archives, index):
+    total = 8
+    for count in range(2049):
+        head = stream.read(8)
+        size = int.from_bytes(head, "big")
+        if len(head) != 8 or total + size > MAX_LAYER:
+            break
+        if size == 0:
+            if count and not stream.read(1):
+                return
+            break
+        total += size + 8
+        with tempfile.TemporaryFile(dir=archives) as package:
+            digest = hashlib.sha256()
+            while size:
+                chunk = stream.read(min(size, 1024 ** 2))
+                if not chunk:
+                    raise RuntimeError("安装包下载不完整")
+                size -= len(chunk)
+                package.write(chunk)
+                digest.update(chunk)
+            name = index.get(digest.hexdigest())
+            if name and not (archives / name).exists():
+                package.seek(0)
+                with (archives / name).open("xb") as target:
+                    shutil.copyfileobj(package, target)
+    raise RuntimeError("安装包格式错误")
+
+
+def install(mode="install"):
     apt = apt_command()
     stage = "更新 Ubuntu 软件索引"
     try:
         progress("installing", "正在更新 Ubuntu 软件索引…")
         run(*apt, "-o", "APT::Update::Error-Mode=any", "update", timeout=600)
+        if mode in ("capture", "restore"):
+            LAYER.mkdir(mode=0o700, exist_ok=True)
+            archives = LAYER / "archives"
+            archives.mkdir(mode=0o700, exist_ok=True)
+            apt += ["-o", "Dir::Cache::archives=" + str(archives)]
+            if mode == "restore":
+                with sp.Popen(["apt-cache", "dumpavail"], stdout=sp.PIPE, text=True, errors="replace") as repo:
+                    index = dict(cache_names(repo.stdout))
+                    if repo.wait() or not index:
+                        raise RuntimeError("无法核对桌面组件")
+                with (LAYER / "received").open("rb") as stream:
+                    read_layer(stream, archives, index)
         args = [*apt, "-y", "--no-remove", "--no-install-recommends", "install", *PACKAGES]
         stage = "下载桌面组件"
         progress("installing", "正在下载桌面组件…")
         run(*args, "--download-only", timeout=1800)
+        if mode == "capture":
+            with (LAYER / "pending").open("wb") as stream:
+                write_layer(archives, stream)
+            (LAYER / "pending").replace(LAYER / "ready")
         stage = "安装桌面组件"
         progress("installing", "正在安装桌面组件…")
         # Do not kill dpkg mid-transaction on slow disks.
         run(*args, timeout=None)
         if not installed():
             raise RuntimeError("桌面组件不完整。")
+        if mode == "restore":
+            shutil.rmtree(LAYER)
         PROGRESS.unlink(missing_ok=True)
     except (RuntimeError, sp.SubprocessError, OSError):
         progress("error", stage + "失败，请检查虚拟机网络和磁盘空间后重试。")
@@ -561,7 +648,7 @@ def start_cindy():
         *("--setenv=" + key + "=" + value for key, value in env.items()), str(CINDY_BIN))
 
 
-def session():
+def session(browser=False):
     # Only a private Unix socket is exposed to the SSH viewer, never a TCP port.
     os.environ.update(display_env())
     os.chdir(Path.home())
@@ -581,6 +668,16 @@ def session():
         time.sleep(.1)
     else:
         raise RuntimeError("虚拟显示器启动超时。")
+    if browser:
+        # Never start the workbench desktop or unlock a persistent keyring here.
+        # This display, DBus session and private browser live in the disposable guest.
+        client = sp.Popen(["dbus-run-session", "--", "/bin/sh", "-ec", """
+            xfwm4 --compositor=off &
+            exec /usr/bin/epiphany --private-instance about:blank
+        """])
+        while client.poll() is None and server.poll() is None:
+            time.sleep(.5)
+        return
     # Only publish display settings to activated apps, never the whole SSH environment.
     run("dbus-update-activation-environment", "--systemd", "DISPLAY", "XAUTHORITY",
         "XDG_SESSION_TYPE", "XDG_CURRENT_DESKTOP", "GNOME_KEYRING_CONTROL")
@@ -604,11 +701,21 @@ def main(action):
         if re.fullmatch(r"auth-worker-[1-9][0-9]*", action):
             repair_auth(int(action.split("-")[-1]))
             return
-        if action == "install":
-            print(json.dumps(begin_install()))
+        if action == "export-layer":
+            with (LAYER / "ready").open("rb") as layer:
+                shutil.copyfileobj(layer, sys.stdout.buffer)
             return
-        if action == "install-worker":
-            install()
+        if action == "restore" and status()["status"] not in ("installed", "installing"):
+            LAYER.mkdir(mode=0o700, exist_ok=True)
+            with (LAYER / "received").open("wb") as layer:
+                shutil.copyfileobj(sys.stdin.buffer, layer)
+            if (LAYER / "received").stat().st_size > MAX_LAYER:
+                raise RuntimeError("桌面安装包过大")
+        if action in ("install", "capture", "restore"):
+            print(json.dumps(begin_install(action)))
+            return
+        if action in ("install-worker", "capture-worker", "restore-worker"):
+            install(action.removesuffix("-worker"))
             return
         if action in ("uninstall-cindy", "update-cindy"):
             print(json.dumps(dict(status="installed", cindy=begin_cindy(action.split("-")[0]))))
@@ -634,13 +741,18 @@ def main(action):
         print(json.dumps(desktop))
         return
     desktop_bus()
-    if action == "session":
-        session()
+    if action in ("session", "browser-session"):
+        session(browser=action == "browser-session")
         return
     ROOT.mkdir(mode=0o700, exist_ok=True)
     with (ROOT / "lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if action not in ("open", "start-cindy"):
+        if action == "browser":
+            if active(UNIT) or not installed() or not os.access("/usr/bin/epiphany", os.X_OK):
+                raise RuntimeError("无法启动开户浏览器。")
+            RFB.unlink(missing_ok=True)
+            service(UNIT, "browser-session")
+        if action not in ("open", "start-cindy", "browser", "received"):
             raise RuntimeError("未知的桌面操作。")
         if action == "start-cindy" and (
                 not os.access(CINDY_BIN, os.X_OK) or active(CINDY_INSTALL) or not cindy_package()[1]
@@ -649,7 +761,12 @@ def main(action):
             return
         if status()["status"] != "installed":
             raise RuntimeError("请先在「设置 → 虚拟机」完成桌面环境安装。")
-        if not active(UNIT):
+        # A newly delivered desktop has its own empty home. Let desktop
+        # applications ask its owner to set up their own keyring on demand.
+        if action == "received" and not active(UNIT):
+            RFB.unlink(missing_ok=True)
+            service(UNIT, "session")
+        if action not in ("browser", "received") and not active(UNIT):
             try:
                 run("systemctl", "--user", "start", "gnome-keyring-daemon.service", timeout=6)
                 request = prepare_keyring()
@@ -664,6 +781,10 @@ def main(action):
             if not active(UNIT):
                 raise RuntimeError("桌面已退出，请重新连接。")
             if RFB.is_socket():
+                if action == "browser":
+                    time.sleep(2)
+                    if not active(UNIT):
+                        raise RuntimeError("开户浏览器已退出。")
                 if action == "start-cindy":
                     start_cindy()
                 print("ready")

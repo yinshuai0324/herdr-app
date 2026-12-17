@@ -7,6 +7,9 @@ use std::{io::Write, process::Stdio};
 /// The only part of the authenticated session needed by the workbench.
 pub(crate) struct SignedInUser {
     pub(crate) username: String,
+    pub(crate) can_provision: bool,
+    pub(crate) account_hash: String,
+    pub(crate) delivery_pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub(crate) display_name: Option<String>,
     pub(crate) expected_ip: Option<std::net::IpAddr>,
 }
@@ -95,6 +98,8 @@ impl Session {
 #[serde(rename_all = "camelCase")]
 struct Config {
     config_version: String,
+    #[serde(default)]
+    vm_transfer_pending: bool,
     user: User,
     accounts: Option<Vec<Subscription>>,
     proxies: Option<Vec<Proxy>>,
@@ -125,6 +130,8 @@ struct Proxy { id: String, host: Option<String>, config: Option<String> }
 pub(crate) struct Network {
     #[serde(skip)]
     email: String,
+    #[serde(skip)]
+    pub(crate) delivery_pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub(crate) username: String, // Stable profile key used by the existing account registry.
     pub(crate) guest_username: String,
     #[serde(skip)]
@@ -151,12 +158,41 @@ impl Config {
         let display_name = self.user.real_name.as_deref().map(str::trim).filter(|name| !name.is_empty()).map(str::to_owned);
         let username = store.vm_user(&email, session.legacy_guest.as_deref())?;
         let guest_username = crate::account_profile::guest_login(&email, &username);
-        Ok(Network { email, username, guest_username, display_name, claude_oauth_token, token: format!("{:x}", Sha256::digest(identity)), proxy_yaml: yaml,
+        Ok(Network { email, username, guest_username, display_name, claude_oauth_token,
+            delivery_pending: std::sync::Arc::new(self.vm_transfer_pending.into()),
+            token: format!("{:x}", Sha256::digest(identity)), proxy_yaml: yaml,
             expected_ip: host.and_then(|ip| ip.trim().parse().ok()) })
     }
 }
 
+// The public client API has no immutable user ID. Bind access to the existing
+// verified login email, never a local VM name or a display name alone.
+fn is_operator(email: &str, name: Option<&str>) -> bool {
+    name == Some("尹帅") && format!("{:x}", Sha256::digest(email.as_bytes()))
+        == "9903a3b15ffb5a92ff7f42a15737c3a4d84c3f40605c4ea176c62766ddb5dbf8"
+}
+
+pub(crate) fn may_provision(cx: &gpui::App) -> bool {
+    cfg!(target_os = "macos") && cx.try_global::<SignedInUser>().is_some_and(|u| u.can_provision)
+}
+
+pub(crate) fn received_state(cx: &gpui::App) -> Option<&'static str> {
+    let user = cx.try_global::<SignedInUser>()?;
+    if !cfg!(target_os = "macos") { return None }
+    if crate::account_profile::base().join(format!("received-{}", user.account_hash))
+        .join("imported/receipt.json").is_file() { return Some("local") }
+    user.delivery_pending.load(std::sync::atomic::Ordering::Relaxed).then_some("pending")
+}
+
 impl Network {
+    pub(crate) fn account_hash(&self) -> String {
+        format!("{:x}", Sha256::digest(self.email.as_bytes()))
+    }
+
+    pub(crate) fn can_provision(&self) -> bool {
+        is_operator(&self.email, self.display_name.as_deref())
+    }
+
     fn claude_digest(&self) -> Option<[u8; 32]> {
         self.claude_oauth_token.as_ref().map(|sk| Sha256::digest(sk.as_bytes()).into())
     }
@@ -166,6 +202,7 @@ impl Network {
         let (email, owner) = (self.email.clone(), self.username.clone());
         watch_mobile_access(email.clone(), owner.clone(), cx);
         let mut applied = self.claude_digest();
+        let pending = self.delivery_pending.clone();
         let executor = cx.background_executor().clone();
         cx.background_executor().spawn(async move {
             let interval = std::time::Duration::from_secs(60);
@@ -177,7 +214,7 @@ impl Network {
                 let new_image = needs_account && !configuring;
                 configuring = needs_account;
                 if !new_image && std::time::Instant::now() < next_refresh { continue }
-                if matches!(refresh_claude_token(&email, &owner, &mut applied, needs_account),
+                if matches!(refresh_claude_token(&email, &owner, &mut applied, needs_account, &pending),
                     Ok(false) | Err(Error::Expired | Error::Disabled)) { break }
                 next_refresh = std::time::Instant::now() + interval;
             }
@@ -228,12 +265,15 @@ fn watch_mobile_access(email: String, owner: String, cx: &gpui::App) {
     }).detach();
 }
 
-fn refresh_claude_token(email: &str, owner: &str, applied: &mut Option<[u8; 32]>, configure_image: bool) -> Result<bool, Error> {
+fn refresh_claude_token(email: &str, owner: &str, applied: &mut Option<[u8; 32]>, configure_image: bool,
+    pending: &std::sync::atomic::AtomicBool) -> Result<bool, Error> {
     let _lock = session_lock()?;
     // A different profile may now own the installation's Keychain entry.
     if !Keychain.load()?.is_some_and(|s| s.user.email().ok().as_deref() == Some(email)) { return Ok(false) }
     let Some(config) = (Client { base: BASE }).configuration(&Keychain)? else { return Ok(false) };
     if config.username != owner || config.email != email { return Ok(false) }
+    use std::sync::atomic::Ordering::Relaxed;
+    pending.store(config.delivery_pending.load(Relaxed), Relaxed);
     let digest = config.claude_digest();
     if configure_image {
         let payload = serde_json::to_vec(&config).map_err(|_| Error::Response)?;
@@ -338,17 +378,45 @@ impl Client<'_> {
         }
     }
 
-    fn login(&self, store: &impl Store, email: &str, password: &str) -> Result<(), Error> {
+    fn authenticate(&self, email: &str, password: &str) -> Result<Session, Error> {
         let email = canonical_email(email).ok_or(Error::Invalid)?;
         if !(1..=128).contains(&password.chars().count()) { return Err(Error::Invalid) }
         let mut session: Session = self.request(Request::Login(&email, password))?;
         session.check()?;
         if session.user.email()? != email { return Err(Error::Response) }
         session.legacy_guest = None;
-        store.save(&session)
+        Ok(session)
+    }
+
+    fn login(&self, store: &impl Store, email: &str, password: &str) -> Result<(), Error> {
+        store.save(&self.authenticate(email, password)?)
+    }
+
+    // Deliberately omit subscriptions. The peer never gets a Keychain entry,
+    // a workbench profile, or a credential injected in the guest.
+    fn browser_grant(&self, email: &str, password: &str) -> Result<BrowserGrant, &'static str> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Reply { user: User, config_version: String, proxies: Option<Vec<Proxy>> }
+        let peer = self.authenticate(email, password).map_err(Error::message)?;
+        let reply: Reply = self.request(Request::Config(&peer.access_token)).map_err(Error::message)?;
+        let identity = peer.user.email().map_err(Error::message)?;
+        if reply.user.email().map_err(Error::message)? != identity || reply.config_version.trim().is_empty() {
+            return Err(Error::Response.message());
+        }
+        let proxy = reply.proxies.unwrap_or_default().into_iter()
+            .find(|p| p.config.as_ref().is_some_and(|s| !s.trim().is_empty()))
+            .ok_or("该账号未分配网络代理，请联系管理员。")?;
+        let expected_ip = proxy.host.and_then(|ip| ip.trim().parse().ok()).ok_or("该账号未分配有效的代理 IP。")?;
+        let proxy_yaml = proxy.config.filter(|s| s.len() <= MAX_YAML).ok_or(Error::Response.message())?;
+        Ok(BrowserGrant { owner: format!("{:x}", Sha256::digest(identity.as_bytes())), expected_ip, proxy_yaml })
     }
 
     fn configuration(&self, store: &impl Store) -> Result<Option<Network>, Error> {
+        Ok(self.config_session(store)?.map(|(network, _)| network))
+    }
+
+    fn config_session(&self, store: &impl Store) -> Result<Option<(Network, Session)>, Error> {
         let Some(mut session) = store.load()? else { return Ok(None) };
         session.check()?;
         // Only the username in a previously saved pre-email Keychain entry
@@ -381,8 +449,32 @@ impl Client<'_> {
             session.legacy_guest = legacy;
             store.save(&session)?;
         }
-        config.network(&session, store).map(Some)
+        Ok(Some((config.network(&session, store)?, session)))
     }
+
+    fn transfer(&self, store: &impl Store, actor: &str, receiving: bool) -> Result<serde_json::Value, &'static str> {
+        let (net, session) = self.config_session(store).map_err(Error::message)?.ok_or(Error::Expired.message())?;
+        if net.account_hash() != actor || (!receiving && !net.can_provision()) {
+            return Err("当前账号无权执行该操作。");
+        }
+        // Only the bundled helper gets this in-memory request. No refresh
+        // tokens, subscriptions or operator proxy details travel with it.
+        let mut request = serde_json::json!({
+            "base": self.base, "owner": actor, "accessToken": session.access_token,
+        });
+        if receiving {
+            let ip = net.expected_ip.filter(|_| !net.proxy_yaml.trim().is_empty())
+                .ok_or("当前账号未分配有效的代理 IP，请联系管理员。")?;
+            request["expectedIp"] = serde_json::json!(ip);
+            request["proxyYaml"] = net.proxy_yaml.into();
+        }
+        Ok(request)
+    }
+}
+
+pub(crate) fn transfer_request(actor: &str, receiving: bool) -> Result<serde_json::Value, &'static str> {
+    let _lock = session_lock().map_err(Error::message)?;
+    Client { base: BASE }.transfer(&Keychain, actor, receiving)
 }
 
 // Multiple launches can reach the login window before the workbench owns its
@@ -392,6 +484,34 @@ fn session_lock() -> Result<std::fs::File, Error> {
         .open(crate::account_profile::base().join("company-login.lock")).map_err(|_| Error::Storage)?;
     file.lock().map_err(|_| Error::Storage)?;
     Ok(file)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BrowserGrant {
+    owner: String,
+    pub expected_ip: std::net::IpAddr,
+    proxy_yaml: String,
+}
+
+pub(crate) fn browser_grant(email: &str, password: &str) -> Result<BrowserGrant, &'static str> {
+    let client = Client { base: BASE };
+    // Check the operator again before using the temporary login. No change
+    // to the operator's VM or stored credentials on a failed check.
+    let session = {
+        let _lock = session_lock().map_err(Error::message)?;
+        Keychain.load().map_err(Error::message)?.ok_or(Error::Expired.message())?
+    };
+    session.check().map_err(Error::message)?;
+    #[derive(Deserialize)]
+    struct Operator { user: User }
+    let current: Operator = client.request(Request::Config(&session.access_token)).map_err(Error::message)?;
+    let primary = session.user.email().map_err(Error::message)?;
+    if current.user.email().map_err(Error::message)? != primary
+        || !is_operator(&primary, current.user.real_name.as_deref().map(str::trim)) {
+        return Err("当前账号无权使用开户虚拟机。");
+    }
+    client.browser_grant(email, password)
 }
 
 pub(crate) fn login(email: &str, password: &str) -> Result<(), Error> {

@@ -135,6 +135,8 @@ impl Startup {
         let Some(network) = self.network.take() else { return };
         network.watch_claude_token(cx);
         cx.set_global(SignedInUser {
+            account_hash: network.account_hash(), delivery_pending: network.delivery_pending.clone(),
+            can_provision: network.can_provision(),
             username: network.username.clone(), display_name: network.display_name.clone(), expected_ip: network.expected_ip,
         });
         crate::start_workbench(Some(window), cx);

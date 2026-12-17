@@ -1,6 +1,7 @@
 //! A separate Mac window holds only the viewer. Closing it disconnects
 //! the SSH display without logging out of the guest desktop.
 mod clipboard;
+pub(super) mod provisioning;
 mod rfb;
 use super::c;
 use gpui::prelude::FluentBuilder as _;
@@ -62,6 +63,7 @@ enum Phase {
 }
 
 pub(super) struct Desktop {
+    browser: Option<(String, String)>,
     focus: FocusHandle,
     phase: Phase,
     connection: Option<rfb::Session>,
@@ -86,6 +88,7 @@ impl Focusable for Desktop {
 impl Desktop {
     fn new(cx: &mut Context<Self>) -> Self {
         let view = Self {
+            browser: None,
             focus: cx.focus_handle(),
             phase: Phase::Connecting(Instant::now()),
             connection: None,
@@ -143,10 +146,16 @@ impl Desktop {
                 }
             }
         }));
+        let browser_config = self.browser.as_ref().map(|(config, _)| config.clone());
         self.job = Some(cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { crate::lan_workspace::vm_desktop("open") })
+                .spawn(async move {
+                    match browser_config {
+                        Some(path) => Ok(serde_json::json!({"sshConfig": path})),
+                        None => crate::lan_workspace::vm_desktop("open"),
+                    }
+                })
                 .await;
             let reply = match result {
                 Ok(reply) => reply,
@@ -433,7 +442,7 @@ impl Render for Desktop {
                         .border_b_1()
                         .border_color(c("border"))
                         .text_color(c("muted"))
-                        .child("Ubuntu · Xfce")
+                        .child(self.browser.as_ref().map(|(_, title)| title.clone()).unwrap_or_else(|| "Ubuntu · Xfce".into()))
                         .child(div().flex_1().min_w_0().truncate().child(
                             if !self.marked.is_empty() {
                                 self.marked.clone()
@@ -444,7 +453,7 @@ impl Render for Desktop {
                         // Match the Mac close button. Dropping this viewer closes
                         // its SSH channels without stopping the guest user service.
                         .child(
-                            button("断开连接", false)
+                            button(if self.browser.is_some() { "关闭虚拟机" } else { "断开连接" }, false)
                                 .debug_selector(|| "desktop-disconnect".into())
                                 .on_click(|_, window, _| window.remove_window()),
                         ),
@@ -457,7 +466,10 @@ impl Render for Desktop {
             Phase::Failed(error) => root
                 .child(div().text_color(c("blocked")).child(error.clone()))
                 .child(
-                    button("重新连接", true).on_click(cx.listener(|this, _, _, cx| this.open(cx))),
+                    button(if self.browser.is_some() { "关闭虚拟机" } else { "重新连接" }, true)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if this.browser.is_some() { window.remove_window(); } else { this.open(cx); }
+                        })),
                 ),
         }
     }

@@ -79,6 +79,28 @@ fn refresh(status: u16, code: i64, data: Value) -> Exchange<'static> {
 fn saved() -> Memory { Memory(RefCell::new(Some(tokens("a1","r1").to_string()))) }
 
 #[test]
+fn delivery_requires_the_active_owner_refreshes_and_excludes_subscription_secrets() {
+    let mut data = config("v2");
+    data["vmTransferPending"] = true.into();
+    let (base, handle) = serve(vec![
+        get("a1", 401, 4012, Value::Null), refresh(200, 0, tokens("a2", "r2")),
+        get("a2", 200, 0, data.clone()), get("a2", 200, 0, data.clone()),
+        get("a2", 200, 0, data.clone()), get("a2", 200, 0, data),
+    ]);
+    let client = Client { base: &base };
+    let store = saved();
+    let net = client.configuration(&store).unwrap().unwrap();
+    assert!(net.delivery_pending.load(std::sync::atomic::Ordering::Relaxed));
+    let actor = net.account_hash();
+    assert!(client.transfer(&store, &actor, false).is_err());
+    assert!(client.transfer(&store, "someone-else", true).is_err());
+    let request = client.transfer(&store, &actor, true).unwrap();
+    assert_eq!(request, json!({"base":base, "accessToken":"a2", "owner":actor,
+        "expectedIp":"203.0.113.19", "proxyYaml":"mode: rule"}));
+    handle.join().unwrap();
+}
+
+#[test]
 fn login_rotation_and_config_changes_use_the_documented_http_contract() {
     let (base, server) = serve(vec![
         Exchange("POST", "login", json!({"email":"alice@example.com","password":" p@ss "}), None, 200,0,tokens("a1","r1")),
@@ -277,5 +299,38 @@ fn reconnect_never_fetches_before_disconnect_and_closes_again_after_activation_f
         let result = replace_proxy_while_offline(|| step("disconnect"), || step("fetch"), |()| step("activate"));
         assert_eq!(result.is_ok(), fail.is_empty());
         assert_eq!(steps.into_inner(), expected);
+    }
+}
+
+#[test]
+fn provisioning_never_grants_by_display_name_or_email_prefix() {
+    assert!(!is_operator("other@example.com", Some("尹帅")));
+    assert!(!is_operator("yinshuai@example.com", Some("尹帅")));
+    assert!(!is_operator("yinshuai", None));
+}
+
+#[test]
+fn temporary_login_only_returns_a_validated_network_grant() {
+    for variant in ["ok", "wrong-account", "no-ip", "no-yaml"] {
+        let mut cfg = config("1");
+        cfg["accounts"] = json!([{"serviceType":"Claude","sk":"not-for-the-guest","password":"private"}]);
+        match variant {
+            "wrong-account" => cfg["user"]["email"] = json!("other@example.com"),
+            "no-ip" => cfg["proxies"][1]["host"] = json!("not-an-ip"),
+            "no-yaml" => cfg["proxies"] = json!([]),
+            _ => {}
+        }
+        let (base, server) = serve(vec![
+            Exchange("POST", "login", json!({"email":"alice@example.com","password":"test"}), None, 200, 0, tokens("temporary", "rotation")),
+            Exchange("GET", "config", Value::Null, Some("temporary"), 200, 0, cfg),
+        ]);
+        let result = Client { base: &base }.browser_grant("ALICE@example.com", "test");
+        server.join().unwrap();
+        if variant == "ok" {
+            assert_eq!(serde_json::to_value(result.unwrap()).unwrap(), json!({
+                "owner": format!("{:x}",Sha256::digest(b"alice@example.com")),
+                "expectedIp":"203.0.113.19","proxyYaml":"mode: rule"
+            }));
+        } else { assert!(result.is_err()); }
     }
 }

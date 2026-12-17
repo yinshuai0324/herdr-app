@@ -321,7 +321,9 @@ fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostMod
         });
     }
     if settings_frame {
-        module.function("openVmDesktop", |_| panic!("desktop must open only on click")).declarations(super::settings_frame_declarations())
+        module.function("openAccountBrowser", |_| panic!("browser must open only on click"))
+            .function("receiveEnvironment", |_| panic!("import requires a click"))
+            .function("openVmDesktop", |_| panic!("desktop must open only on click")).declarations(super::settings_frame_declarations())
     } else {
         module.declarations(DECLARATIONS)
     }
@@ -1648,6 +1650,8 @@ fn settings_vm_shows_current_disk_and_requires_confirmation(cx: &mut TestAppCont
     ] {
         calls.borrow_mut().image_status = Some(json!({ "status": status }));
         let mut dialog_props = p.clone();
+        if status == "available" { dialog_props["canProvision"] = json!(true); }
+        if status == "available" { dialog_props["receivedEnvironment"] = json!("pending"); }
         if let Some(dialog) = dialog { dialog_props["dialog"] = json!(dialog); }
         let mut values = fixture(false, dialog_props, updates("current", "current"));
         values.insert("unavailableLayoutOptions".into(), json!({}));
@@ -1663,6 +1667,9 @@ fn settings_vm_shows_current_disk_and_requires_confirmation(cx: &mut TestAppCont
             for text in expected { assert!(tree.contains(text), "missing {text}: {tree}"); }
             assert_eq!(tree.contains("st-vm-dialog"), matches!(dialog, Some("resize-resources" | "resize-disk")));
             assert_eq!(tree.contains("系统镜像"), dialog.is_none());
+            assert_eq!(tree.contains("st-vm-provision"), status == "available");
+            assert_eq!(tree.contains("st-vm-receive"), status == "available");
+            assert_eq!(tree.contains("开户虚拟机"), status == "available");
             assert!(!tree.contains("扩容…"));
             window.remove_window();
         }).unwrap();

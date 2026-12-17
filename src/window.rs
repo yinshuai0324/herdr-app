@@ -5009,6 +5009,16 @@ impl AppWindow {
         match req {
             Request::Run { name, args } => self.run(&name, args, window, cx),
             Request::OpenOverlay { id, spec } => self.open_overlay(id, spec, window, cx),
+            Request::OpenAccountBrowser => {
+                if crate::company_account::may_provision(cx) && vm_desktop::provisioning::show(false, window, cx).is_err() {
+                    self.command_error("开户虚拟机", "无法打开开户窗口。", window, cx);
+                }
+            }
+            Request::ReceiveEnvironment => {
+                if crate::company_account::received_state(cx).is_some() && vm_desktop::provisioning::show(true, window, cx).is_err() {
+                    self.command_error("接收虚拟机", "无法打开接收窗口。", window, cx);
+                }
+            }
             Request::OpenVmDesktop => {
                 if vm_desktop::show(window, cx).is_err() {
                     self.command_error("查看桌面", "无法打开虚拟机桌面窗口。", window, cx);

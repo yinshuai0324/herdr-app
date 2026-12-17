@@ -552,6 +552,8 @@ pub enum Request {
     Run { name: String, args: Value },
     OpenOverlay { id: String, spec: Value },
     OpenVmDesktop,
+    OpenAccountBrowser,
+    ReceiveEnvironment,
     CloseOverlay { id: String },
     /// The OS window's title; `None` restores the default.
     SetWindowTitle(Option<String>),
@@ -1382,7 +1384,7 @@ fn exec_future(command: String, args: Vec<String>, cwd: Option<String>, on: Opti
 }
 
 fn settings_frame_declarations() -> String {
-    format!("{DECLARATIONS}\nexport function unavailableLayoutOptions(): unknown;\nexport function openVmDesktop(): void;")
+    format!("{DECLARATIONS}\nexport function unavailableLayoutOptions(): unknown;\nexport function openVmDesktop(): void;\nexport function openAccountBrowser(): void;\nexport function receiveEnvironment(): void;")
 }
 
 fn module(inst: Instance, copy: u64) -> HostModule {
@@ -1732,6 +1734,18 @@ fn module(inst: Instance, copy: u64) -> HostModule {
         });
     if settings_frame {
         module
+            .function("openAccountBrowser", |_| {
+                if cfg!(target_os = "macos") && !checking() {
+                    request(Request::OpenAccountBrowser);
+                }
+                Ok(HostValue::Null)
+            })
+            .function("receiveEnvironment", |_| {
+                if cfg!(target_os = "macos") && !checking() {
+                    request(Request::ReceiveEnvironment);
+                }
+                Ok(HostValue::Null)
+            })
             .function("openVmDesktop", |_| {
                 if cfg!(target_os = "macos") && !checking() {
                     request(Request::OpenVmDesktop);
@@ -1837,6 +1851,10 @@ fn mod_policy(inst: &Instance, cx: &App) -> (u64, herdr_shell::policy::Policy) {
     });
     // The name is a presentation prop, independent of the mod's storage and layout identity.
     let mut view = inst.clone();
+    if view.name == "frame-settings" {
+        view.props["canProvision"] = json!(crate::company_account::may_provision(cx));
+        view.props["receivedEnvironment"] = json!(crate::company_account::received_state(cx));
+    }
     if view.name == "win98" && (view.props["role"] == "taskbar" ||
         (view.props["role"] == "dialog" && view.props["kind"] == "about")) {
         view.props["displayName"] = json!(cx.try_global::<crate::company_account::SignedInUser>()

@@ -95,7 +95,8 @@ mod tests {
         }
         COUNT.store(0, Ordering::SeqCst);
         let (first, second) = cx.update(|cx| {
-            cx.set_global(SignedInUser { username: "qa".into(), display_name: None, expected_ip: None });
+            cx.set_global(SignedInUser { can_provision: false, account_hash: String::new(), delivery_pending: Default::default(),
+                username: "qa".into(), display_name: None, expected_ip: None });
             (shared(cx, probe), shared(cx, probe))
         });
         cx.run_until_parked();

@@ -25,6 +25,31 @@ def prepare(password=b""):
         return guest.prepare_keyring()
 
 
+class DesktopLayerTests(unittest.TestCase):
+    def test_only_archives_matching_local_apt_index_are_reused(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "trusted.deb").write_bytes(b"trusted")
+            (root / "unmatched.deb").write_bytes(b"untrusted")
+            (root / "secrets.txt").write_bytes(b"do-not-export")
+            stream = io.BytesIO()
+            guest.write_layer(root, stream)
+            self.assertNotIn(b"do-not-export", stream.getvalue())
+            sha = hashlib.sha256(b"trusted").hexdigest()
+            index = dict(guest.cache_names(io.StringIO(
+                f"Package: xfwm4\nVersion: 1:2.3\nArchitecture: arm64\nSHA256: {sha}\n\n"
+                "Package: ../../escape\nVersion: 4\nArchitecture: arm64\nSHA256: fake\n\n")))
+            self.assertEqual(index, {sha: "xfwm4_1%3a2.3_arm64.deb"})
+            restored = root / "restored"
+            restored.mkdir()
+            stream.seek(0)
+            guest.read_layer(stream, restored, index)
+            self.assertEqual([path.read_bytes() for path in restored.iterdir()], [b"trusted"])
+            for invalid in [b"", stream.getvalue()[:-1], stream.getvalue() + b"extra", bytes([255]) * 8]:
+                with self.assertRaises(RuntimeError):
+                    guest.read_layer(io.BytesIO(invalid), restored, index)
+
+
 class CindyTests(unittest.TestCase):
     def setUp(self):
         stack = ExitStack()

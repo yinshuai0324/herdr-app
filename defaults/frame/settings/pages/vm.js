@@ -1,6 +1,6 @@
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { exec, openVmDesktop, panes, spaces, run, shared, setShared, appHome, pickFolder, readTextFile, openOverlay, notify, window, props } from "herdr";
+import { exec, openVmDesktop, openAccountBrowser, receiveEnvironment, panes, spaces, run, shared, setShared, appHome, pickFolder, readTextFile, openOverlay, notify, window, props } from "herdr";
 
 const VM_ALLOCATIONS = [
   { key: "cpus", max: "maxCpus", unit: "核", label: "CPU 核数" },
@@ -483,6 +483,17 @@ export const vmPage = {
       this.row(t, "CPU 和内存", info?.cpus && info.memoryGiB ? `当前分配 ${allocationSummary(info)}` : reading, allocationAction),
       this.row(t, "虚拟磁盘", info ? diskSummary(info) : reading, diskAction),
       this.desktopRow(t, busy),
+      ...(props()?.canProvision === true ? [
+        this.row(t, "开户虚拟机", "创建独立环境，交付给已授权的账号。",
+          this.button(t, "st-vm-provision", "管理", () => openAccountBrowser())),
+      ] : []),
+      ...(props()?.receivedEnvironment === "pending" ? [
+        this.row(t, "接收虚拟机", "有一台待接收的虚拟机，导入后独立运行。",
+          this.button(t, "st-vm-receive", "导入并打开", () => receiveEnvironment())),
+      ] : props()?.receivedEnvironment === "local" ? [
+        this.row(t, "已接收的虚拟机", "使用当前账号的网络代理。",
+          this.button(t, "st-vm-receive", "打开", () => receiveEnvironment())),
+      ] : []),
       this.cindyRow(t, busy),
       this.row(t, "目录映射", "在虚拟环境中读写选定的 Mac 文件夹。",
         this.button(t, "st-vm-mappings", "管理", (_e, cx) => {
