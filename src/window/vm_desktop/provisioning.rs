@@ -78,7 +78,7 @@ enum Event {
     Failed(&'static str),
 }
 
-fn progress(stage: &str) -> &'static str {
+fn progress(stage: &str, receiving: bool) -> &'static str {
     match stage {
         "image" => "正在校验镜像并创建独立虚拟机…",
         "disk" => "正在准备虚拟磁盘…",
@@ -97,12 +97,13 @@ fn progress(stage: &str) -> &'static str {
         "install" => "正在安装桌面和浏览器，首次安装需要几分钟…",
         "browser" => "正在打开浏览器…",
         "desktop" => "正在打开已接收的桌面…",
+        "delete" if receiving => "正在删除已接收的虚拟机…",
         "delete" => "正在删除开户虚拟机…",
         _ => "正在准备开户环境…",
     }
 }
 
-fn failure(stage: &str) -> &'static str {
+fn failure(stage: &str, receiving: bool) -> &'static str {
     match stage {
         "other" => "这台开户机属于其他账号。请先删除，再为新账号创建。",
         "image" => "基础镜像校验或创建失败，请检查可用空间与镜像缓存。",
@@ -125,6 +126,7 @@ fn failure(stage: &str) -> &'static str {
         "browser" => "浏览器启动失败，请重试。",
         "desktop" => "桌面启动失败，请重试。",
         "stopping" => "虚拟机关机失败，请稍后重试。",
+        "delete" if receiving => "删除失败，请等待虚拟机关机后重试。",
         "delete" => "删除失败，请等待开户机关机后重试。",
         _ => "无法确认虚拟机归属，操作已停止。",
     }
@@ -137,6 +139,7 @@ const BUSY: &str = "虚拟机正在使用或关机，请稍后重试。";
 // line. The child gets only the validated grant, through its private pipe.
 fn worker(
     op: Operation,
+    receiving: bool,
     actor: String,
     email: String,
     password: String,
@@ -166,7 +169,9 @@ fn worker(
         }
     };
     drop(password);
-    let base = if op == Operation::Receive {
+    // The receiving window always works inside its own inbox: that directory holds
+    // both the markers and the delivered guest disk its environment was built from.
+    let base = if receiving {
         let path = base.join(format!("received-{actor}"));
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
@@ -231,9 +236,9 @@ fn worker(
             continue;
         };
         if let Some(stage) = value["stage"].as_str() {
-            let _ = events.send_blocking(Event::Progress(progress(stage)));
+            let _ = events.send_blocking(Event::Progress(progress(stage, receiving)));
         } else if let Some(stage) = value["error"].as_str() {
-            result = Err(failure(stage));
+            result = Err(failure(stage, receiving));
         } else if let Some(state) = value["delivery"].as_str() {
             if op == Operation::Receive {
                 let _ = events.send_blocking(Event::Delivery(state.into()));
@@ -283,10 +288,16 @@ struct Form {
     task: Option<Task<()>>,
 }
 
-fn exists() -> bool {
-    crate::account_profile::base()
-        .join("account-browser.json")
-        .is_file()
+// Whether this window's own environment exists: the 开户机 at the account base, or
+// the received copy inside its inbox.
+fn exists(receiving: bool, actor: &str) -> bool {
+    let base = crate::account_profile::base();
+    let base = if receiving {
+        base.join(format!("received-{actor}"))
+    } else {
+        base
+    };
+    base.join("account-browser.json").is_file()
 }
 
 impl Form {
@@ -312,6 +323,10 @@ impl Form {
             }
         })
         .detach();
+        let actor = cx
+            .try_global::<SignedInUser>()
+            .map(|user| user.account_hash.clone())
+            .unwrap_or_default();
         let mut form = Self {
             receiving,
             delivery: None,
@@ -321,7 +336,7 @@ impl Form {
             busy: None,
             error: None,
             confirm: false,
-            exists: exists(),
+            exists: exists(receiving, &actor),
             lease: None,
             desktop: None,
             task: None,
@@ -340,8 +355,15 @@ impl Form {
         } else {
             may_provision(cx)
         };
+        // Each window only manages its own environment. Deleting works in both,
+        // against the base that window was opened with.
+        let scoped = match op {
+            Operation::Receive => self.receiving,
+            Operation::Delete => true,
+            _ => !self.receiving,
+        };
         if !allowed
-            || self.receiving != (op == Operation::Receive)
+            || !scoped
             || self.busy.is_some()
             || self.desktop.is_some()
             || (op == Operation::Delete) != self.confirm
@@ -350,6 +372,7 @@ impl Form {
             return;
         }
         let actor = cx.global::<SignedInUser>().account_hash.clone();
+        let receiving = self.receiving;
         let email = self.email.read(cx).value().to_string();
         let password = if op == Operation::Open {
             self.password.read(cx).value().to_string()
@@ -362,7 +385,7 @@ impl Form {
         self.confirm = false;
         self.error = None;
         self.busy = Some(if op == Operation::Delete {
-            progress("delete")
+            progress("delete", receiving)
         } else {
             "正在验证账号并获取代理配置…"
         });
@@ -371,7 +394,7 @@ impl Form {
         if std::thread::Builder::new()
             .name("account-browser".into())
             .spawn(move || {
-                if let Err(error) = worker(op, actor, email, password, &tx) {
+                if let Err(error) = worker(op, receiving, actor, email, password, &tx) {
                     let _ = tx.send_blocking(Event::Failed(error));
                 }
             })
@@ -434,7 +457,11 @@ impl Form {
                                 this.lease = None;
                                 this.desktop = None;
                                 this.busy = None;
-                                this.exists = exists();
+                                let actor = cx
+                                    .try_global::<SignedInUser>()
+                                    .map(|user| user.account_hash.clone())
+                                    .unwrap_or_default();
+                                this.exists = exists(this.receiving, &actor);
                                 if let Event::Failed(reason) = event {
                                     this.error = Some(reason);
                                 } else {
@@ -533,11 +560,26 @@ impl Render for Form {
                     .child(
                         div()
                             .text_color(c("blocked"))
-                            .child(self.error.unwrap_or("环境暂不可用。")),
+                            .child(self.error.unwrap_or(if self.exists {
+                                "可以重新打开这台虚拟机，或删除本机副本。"
+                            } else {
+                                "环境暂不可用。"
+                            })),
                     )
-                    .child(actions.child(button("重试", true).on_click(
-                        cx.listener(|this, _, w, cx| this.go(Operation::Receive, w, cx)),
-                    ))),
+                    .child(
+                        actions
+                            .when(self.exists, |a| {
+                                a.child(button("删除已接收的虚拟机", false).on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.confirm = true;
+                                        cx.notify();
+                                    },
+                                )))
+                            })
+                            .child(button("重试", true).on_click(
+                                cx.listener(|this, _, w, cx| this.go(Operation::Receive, w, cx)),
+                            )),
+                    ),
             );
         }
         if self.sending {
@@ -548,8 +590,13 @@ impl Render for Form {
                   .child(button("加密并上传",true).on_click(cx.listener(|this,_,w,cx|this.go(Operation::Send,w,cx))))));
         }
         if self.confirm {
-            return root.child(form.child(title("删除开户虚拟机？"))
-                .child("这会永久删除开户机内的浏览记录、下载文件和虚拟磁盘。开发虚拟机与工作区会保留。")
+            let (heading, body) = if self.receiving {
+                ("删除已接收的虚拟机？", "这会永久删除本机保存的整块虚拟磁盘，包括其中的浏览器登录状态和文件。需要对方重新交付才能再次导入。")
+            } else {
+                ("删除开户虚拟机？", "这会永久删除开户机内的浏览记录、下载文件和虚拟磁盘。开发虚拟机与工作区会保留。")
+            };
+            return root.child(form.child(title(heading))
+                .child(body)
                 .child(actions.child(button("取消", false).on_click(cx.listener(|this, _, _, cx| {
                     this.confirm = false; cx.notify();
                 }))).child(button("确认删除", true).on_click(cx.listener(|this, _, w, cx| this.go(Operation::Delete, w, cx))))));

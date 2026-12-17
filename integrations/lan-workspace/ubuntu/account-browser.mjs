@@ -188,10 +188,17 @@ export async function accountBrowser(op, { base, ctl, image, template, protect, 
     }
     if (op === 'delete') {
       progress('delete')
+      // A received environment also owns the delivered copy outside its VM home:
+      // the whole guest disk is gigabytes, so deleting the environment removes it
+      // too. Only a real directory of our own is swept, never a planted link.
+      const packaged = join(base, 'imported')
+      const delivered = await metadata(packaged)
+      if (delivered && !delivered.isDirectory()) fail('check')
       if (present) {
         await stop()
         await ctl('delete', '--tty=false', 'ubuntu')
       }
+      if (delivered) await rm(packaged, { recursive: true, force: true })
       await rm(dir, { recursive: true, force: true })
       await rm(file)
       send({ deleted: true })

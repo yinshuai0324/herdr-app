@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
@@ -125,5 +125,32 @@ test('refuses deletion when the managed directory points elsewhere or its marker
   await rm(join(dir, '.duodian-browser'))
   assert.equal(await accountBrowser('delete', deps), false)
   assert.equal(await readFile(other, 'utf8'), 'keep')
+  assert.deepEqual(calls, [])
+})
+
+test('deleting the environment also clears the delivered whole disk', async t => {
+  const { deps, dir } = await fixture(t)
+  await accountBrowser('open', deps)
+  // The imported guest disk is what a whole-delivery environment really is, and it
+  // sits beside the markers rather than inside the VM home.
+  const packaged = join(deps.base, 'imported')
+  await mkdir(packaged)
+  await writeFile(join(packaged, 'disk.img'), 'delivered')
+  await accountBrowser('delete', deps)
+  for (const left of [join(packaged, 'disk.img'), join(deps.base, 'account-browser.json'), join(dir, '.duodian-browser')]) {
+    await assert.rejects(readFile(left), { code: 'ENOENT' })
+  }
+})
+
+test('a delivered path that is not a real directory of its own is never swept away', async t => {
+  const { deps, dir, calls } = await fixture(t)
+  await ownership(deps.base, grant.owner, deps.home)
+  const keep = join(deps.base, 'elsewhere')
+  await mkdir(keep)
+  await writeFile(join(keep, 'disk.img'), 'keep')
+  await symlink(keep, join(deps.base, 'imported'))
+  assert.equal(await accountBrowser('delete', deps), false)
+  assert.equal(await readFile(join(keep, 'disk.img'), 'utf8'), 'keep')
+  assert.ok(await readFile(join(dir, '.duodian-browser'), 'utf8'))
   assert.deepEqual(calls, [])
 })

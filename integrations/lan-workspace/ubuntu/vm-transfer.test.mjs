@@ -250,6 +250,15 @@ test('only an IP-verified, displayed desktop can acknowledge, and a delivered di
   assert.equal(boot.user.name, 'li-si')
   assert.equal(boot.user.uid, 501)
   assert.ok(boot.provision[0].script.includes("old='zhang-san'"))
+  // Deleting the environment takes the delivered disk with it: that copy, not the
+  // VM home, is where the gigabytes are. The stable client id is kept for re-claim.
+  await accountBrowser('delete', {
+    base: inbox, home, input: new PassThrough(), source, fetcher, ctl, template, sshConfig: 'fixture',
+    protect: async () => {}, proxy: async () => {}, quiesce: async () => {}, online: async () => null,
+    desktop: async () => ({ status: 'installed' }), send: () => {},
+  })
+  assert.deepEqual(await readdir(inbox), ['receiver.json'])
+  await assert.rejects(readFile(join(browserHome(inbox, home), 'ubuntu', 'lima.yaml')), { code: 'ENOENT' })
 })
 
 test('sender packs the stopped 开户 disk once and refuses wrong recipient, an open VM or a fresh account', async t => {
