@@ -72,7 +72,7 @@ test('verified session powers down at viewer EOF and persists only until explici
   assert.deepEqual(calls, ['create','list','start','firewall','proxy','install','browser','list','offline','stop'])
   assert.equal(await readFile(join(dir, '.duodian-browser'), 'utf8'), grant.owner)
   const manifest = JSON.parse(await readFile(join(dir, 'environment.json'), 'utf8'))
-  assert.equal(manifest.format, 'duodian-account-browser-v2')
+  assert.equal(manifest.format, 'duodian-account-browser-v1')
   assert.equal(manifest.guestUser, guest)
   assert.equal(manifest.hardware.arch, 'aarch64')
   assert.equal(manifest.browser, 'epiphany-browser')
@@ -128,16 +128,15 @@ test('refuses deletion when the managed directory points elsewhere or its marker
   assert.deepEqual(calls, [])
 })
 
-test('deleting the environment also clears the delivered whole disk', async t => {
+test('deleting the sender never touches an unrelated imported directory', async t => {
   const { deps, dir } = await fixture(t)
   await accountBrowser('open', deps)
-  // The imported guest disk is what a whole-delivery environment really is, and it
-  // sits beside the markers rather than inside the VM home.
   const packaged = join(deps.base, 'imported')
   await mkdir(packaged)
   await writeFile(join(packaged, 'disk.img'), 'delivered')
   await accountBrowser('delete', deps)
-  for (const left of [join(packaged, 'disk.img'), join(deps.base, 'account-browser.json'), join(dir, '.duodian-browser')]) {
+  assert.equal(await readFile(join(packaged, 'disk.img'), 'utf8'), 'delivered')
+  for (const left of [join(deps.base, 'account-browser.json'), join(dir, '.duodian-browser')]) {
     await assert.rejects(readFile(left), { code: 'ENOENT' })
   }
 })
@@ -149,7 +148,7 @@ test('a delivered path that is not a real directory of its own is never swept aw
   await mkdir(keep)
   await writeFile(join(keep, 'disk.img'), 'keep')
   await symlink(keep, join(deps.base, 'imported'))
-  assert.equal(await accountBrowser('delete', deps), false)
+  assert.equal(await accountBrowser('delete-received', deps), false)
   assert.equal(await readFile(join(keep, 'disk.img'), 'utf8'), 'keep')
   assert.ok(await readFile(join(dir, '.duodian-browser'), 'utf8'))
   assert.deepEqual(calls, [])

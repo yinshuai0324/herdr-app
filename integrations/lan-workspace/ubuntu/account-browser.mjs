@@ -1,13 +1,13 @@
 // A disposable Lima instance. Never select, log out, resize or mount a
-// workbench profile here. The 开户机 ships its whole guest disk, so whatever the
-// operator does in the browser and the terminal is what the recipient receives.
+// workbench profile here. Cross-account delivery uses the pinned base image and
+// the package cache collected before a user has access to the VM.
 import { createHash, randomUUID } from 'node:crypto'
 import { isIP } from 'node:net'
 import { lstat, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { diskFormat, transferClient } from './vm-transfer.mjs'
+import { diskFormat, prepareRemoval, transferClient } from './vm-transfer.mjs'
 import { loginName, renameBoot } from './identity.mjs'
 
 const digest = value => createHash('sha256').update(value).digest('hex')
@@ -127,6 +127,8 @@ export async function accountBrowser(op, { base, ctl, image, template, protect, 
   }
   try {
     let grant, transfer, received, recipient
+    const inbox = /\/received-[a-f0-9]{64}$/.test(base)
+    if (inbox !== ['receive', 'delete-received'].includes(op)) fail('check')
     if (['open', 'send', 'status', 'receive'].includes(op)) {
       input.once('end', end).once('error', end).once('close', end)
       let line = ''
@@ -156,9 +158,18 @@ export async function accountBrowser(op, { base, ctl, image, template, protect, 
           check()
         }
       }
-    } else if (op !== 'delete') throw Error('invalid operation')
+    } else if (!['delete', 'delete-received'].includes(op)) throw Error('invalid operation')
+    const removeImport = op === 'delete-received' ? await prepareRemoval(base) : null
+    if (removeImport && !await metadata(join(base, 'account-browser.json'))) {
+      // Download was committed but first boot never created the VM.
+      if (await metadata(browserHome(base, home))) fail('check')
+      progress('delete')
+      await removeImport()
+      send({ deleted: true })
+      return
+    }
     // A whole disk carries its own desktop; the older package delivery rebuilds it.
-    const whole = op === 'receive' ? received.format === diskFormat : true
+    const whole = received?.format === diskFormat
     const owned = await ownership(base, grant?.owner, home, received?.deploymentId)
     if (!owned) fail('other')
     const { dir, file } = owned
@@ -167,45 +178,41 @@ export async function accountBrowser(op, { base, ctl, image, template, protect, 
     if (instance && !instance.isDirectory()) fail('check')
     const present = await metadata(config)
     if (present && !present.isFile()) fail('check')
-    const guest = present ? await packagedUser(config)
-      : op === 'receive' && !whole ? 'provisioner' : grant?.guestUser ?? 'provisioner'
+    const guest = present ? await packagedUser(config) : grant?.guestUser ?? 'provisioner'
     if (op === 'status' || op === 'send') {
       const assignment = JSON.parse(await readFile(file, 'utf8'))
+      const layer = await metadata(join(dir, 'desktop.pkg'))
       if (op === 'status') {
-        send({ delivery: await transfer.outgoing(assignment) })
+        const state = await transfer.status(dir, assignment)
+        const needsLayer = ['unsent', 'expired', 'uploading'].includes(state)
+        send({ delivery: needsLayer && !layer?.isFile() ? 'noLayer' : state })
         return
       }
       if (recipient !== assignment.owner) fail('recipient')
       if (!present || !(await metadata(join(dir, '.prepared')))?.isFile()) fail('incomplete')
+      if (!layer?.isFile()) fail('noLayer')
       progress('stopping')
       const info = await stop()
       if (!matchesPreset(info, guest)) fail('check')
       if (JSON.parse(await ctl('list', '--json', 'ubuntu')).status !== 'Stopped') fail('stopping')
-      const uid = Number(info.config?.user?.uid)
-      if (!Number.isInteger(uid) || uid < 1 || uid > 65534) fail('check')
-      send({ delivery: await transfer.uploadDisk(dir, assignment, join(dir, 'ubuntu', 'disk'), { guestUser: guest, uid }) })
+      progress('image')
+      send({ delivery: await transfer.upload(dir, assignment, await image()) })
       return
     }
-    if (op === 'delete') {
+    if (op === 'delete' || op === 'delete-received') {
       progress('delete')
-      // A received environment also owns the delivered copy outside its VM home:
-      // the whole guest disk is gigabytes, so deleting the environment removes it
-      // too. Only a real directory of our own is swept, never a planted link.
-      const packaged = join(base, 'imported')
-      const delivered = await metadata(packaged)
-      if (delivered && !delivered.isDirectory()) fail('check')
       if (present) {
         await stop()
         await ctl('delete', '--tty=false', 'ubuntu')
       }
-      if (delivered) await rm(packaged, { recursive: true, force: true })
       await rm(dir, { recursive: true, force: true })
       await rm(file)
+      if (removeImport) await removeImport()
       send({ deleted: true })
       return
     }
     if (!present) {
-      progress(whole && op === 'receive' ? 'disk' : 'image')
+      progress(whole ? 'disk' : 'image')
       const source = join(dir, 'browser.yaml')
       const verifiedImage = await image()
       const { deploymentId } = JSON.parse(await readFile(file, 'utf8'))
@@ -217,7 +224,7 @@ export async function accountBrowser(op, { base, ctl, image, template, protect, 
         hardware: preset, desktop: { width: 1360, height: 850, depth: 24 }, browser: 'epiphany-browser',
       }
       await writeFile(join(dir, 'environment.json'), JSON.stringify(manifest, null, 2), { mode: 0o600 })
-      const boot = op === 'receive' && whole
+      const boot = whole
         ? { name: guest, uid: received.guest.uid, rename: received.guest.name }
         : { name: guest }
       await writeFile(source, JSON.stringify(browserTemplate(template, verifiedImage, boot)), { mode: 0o600 })
@@ -248,9 +255,9 @@ export async function accountBrowser(op, { base, ctl, image, template, protect, 
       }
       progress('install')
       const prepared = await metadata(join(dir, '.prepared'))
-      // A delivered whole disk already carries the desktop stack, so it needs no
-      // package restore. The 开户机 still installs it onto the base image once.
-      let job = whole && received ? null : await desktop(received ? 'restore' : 'install', received?.layer)
+      // Never derive an installation layer from a guest that has been used.
+      const capture = source && !received && !prepared && !await metadata(join(dir, 'desktop.pkg'))
+      let job = whole ? null : await desktop(received ? 'restore' : capture ? 'capture' : 'install', received?.layer)
       if (job?.status === 'installing') {
         const timeout = Date.now() + 45 * 60000
         while (job.status === 'installing') {
@@ -262,6 +269,10 @@ export async function accountBrowser(op, { base, ctl, image, template, protect, 
         }
       }
       if (job && job.status !== 'installed') fail('install')
+      if (capture) {
+        progress('capture')
+        await desktop('export-layer', join(dir, 'desktop.pkg'))
+      }
       progress(received ? 'desktop' : 'browser')
       if (!await verified()) fail('ip')
       await desktop(received ? 'received' : 'browser')

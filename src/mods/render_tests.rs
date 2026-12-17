@@ -1647,11 +1647,14 @@ fn settings_vm_shows_current_disk_and_requires_confirmation(cx: &mut TestAppCont
             "桌面环境", "st-vm-desktop-view", "查看桌面", "Cindy 桌面版", "已安装国际版 1.0.1", "st-vm-update-cindy", "st-vm-uninstall-cindy", "卸载", "安装大陆版",
             "st-vm-mappings", "目录映射", "SSH 连接", "alice@127.0.0.1:51007", "st-vm-agent", "自动加载 SSH 密钥", "已加载到 Mac 的 SSH Agent", "启用别名", "ssh -p 51007 -i ~/.duodian-vm/0123456789abcdef/_config/user alice@127.0.0.1", "st-vm-ssh-copy"]),
         (None, "available", vec!["新镜像已下载并通过校验", "用户主目录和项目挂载", "st-image-later", "重建并迁移"]),
+        (None, "local", vec!["已接收的虚拟机", "使用当前账号的网络代理", "管理"]),
+        (None, "local-pending", vec!["已接收的虚拟机", "有待处理的交付，本机副本已保留", "管理"]),
     ] {
         calls.borrow_mut().image_status = Some(json!({ "status": status }));
         let mut dialog_props = p.clone();
         if status == "available" { dialog_props["canProvision"] = json!(true); }
         if status == "available" { dialog_props["receivedEnvironment"] = json!("pending"); }
+        if matches!(status, "local" | "local-pending") { dialog_props["receivedEnvironment"] = json!(status); }
         if let Some(dialog) = dialog { dialog_props["dialog"] = json!(dialog); }
         let mut values = fixture(false, dialog_props, updates("current", "current"));
         values.insert("unavailableLayoutOptions".into(), json!({}));
@@ -1668,7 +1671,7 @@ fn settings_vm_shows_current_disk_and_requires_confirmation(cx: &mut TestAppCont
             assert_eq!(tree.contains("st-vm-dialog"), matches!(dialog, Some("resize-resources" | "resize-disk")));
             assert_eq!(tree.contains("系统镜像"), dialog.is_none());
             assert_eq!(tree.contains("st-vm-provision"), status == "available");
-            assert_eq!(tree.contains("st-vm-receive"), status == "available");
+            assert_eq!(tree.contains("st-vm-receive"), matches!(status, "available" | "local" | "local-pending"));
             assert_eq!(tree.contains("开户虚拟机"), status == "available");
             assert!(!tree.contains("扩容…"));
             window.remove_window();

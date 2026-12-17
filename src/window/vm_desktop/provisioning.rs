@@ -85,9 +85,11 @@ fn progress(stage: &str, receiving: bool) -> &'static str {
         "boot" => "正在启动独立虚拟机…",
         "status" => "正在查询交付状态…",
         "stopping" => "正在确认虚拟机已关机…",
-        "packing" => "正在打包、校验并加密整块虚拟磁盘…",
+        "capture" => "正在保存桌面安装包…",
+        "packing" => "正在校验并加密环境包…",
         "upload" => "正在上传加密虚拟机…",
         "complete" => "正在确认上传结果…",
+        "verifying" => "上传已完成，正在等待服务器校验…",
         "claim" => "正在领取分配给你的虚拟机…",
         "download" => "正在下载加密虚拟机…",
         "verify" => "正在验证文件完整性并解密…",
@@ -105,7 +107,12 @@ fn progress(stage: &str, receiving: bool) -> &'static str {
 
 fn failure(stage: &str, receiving: bool) -> &'static str {
     match stage {
+        "other" if receiving => "本机副本与交付记录不匹配，已停止操作。",
         "other" => "这台开户机属于其他账号。请先删除，再为新账号创建。",
+        "local" => "本机副本已变更，请关闭窗口后重新进入管理页。",
+        "unsupported" => "服务端不支持此交付格式，未替换本机副本。",
+        "noLayer" => "此开户机没有首次启动前的桌面安装包，无法交付基础环境。原虚拟机已保留。",
+        "verifying" => "服务器尚未确认校验结果，请稍后刷新状态。无需重新上传。",
         "image" => "基础镜像校验或创建失败，请检查可用空间与镜像缓存。",
         "boot" => "虚拟机启动失败，请重试。",
         "incomplete" => "请先完成开户机首次启动，再交付。",
@@ -140,6 +147,7 @@ const BUSY: &str = "虚拟机正在使用或关机，请稍后重试。";
 fn worker(
     op: Operation,
     receiving: bool,
+    local: bool,
     actor: String,
     email: String,
     password: String,
@@ -154,8 +162,13 @@ fn worker(
             "open",
             Some(serde_json::to_value(browser_grant(&email, &password)?).map_err(|_| UNAVAILABLE)?),
         ),
+        Operation::Delete if receiving => ("delete-received", None),
         Operation::Delete => ("delete", None),
-        Operation::Receive => ("receive", Some(transfer_request(&actor, true)?)),
+        Operation::Receive => {
+            let mut request = transfer_request(&actor, true)?;
+            request["localOnly"] = local.into();
+            ("receive", Some(request))
+        }
         Operation::Status => ("status", Some(transfer_request(&actor, false)?)),
         Operation::Send => {
             use sha2::{Digest, Sha256};
@@ -274,6 +287,7 @@ fn worker(
 }
 
 struct Form {
+    actor: String,
     receiving: bool,
     delivery: Option<String>,
     sending: bool,
@@ -298,6 +312,7 @@ fn exists(receiving: bool, actor: &str) -> bool {
         base
     };
     base.join("account-browser.json").is_file()
+        || (receiving && base.join("imported/receipt.json").is_file())
 }
 
 impl Form {
@@ -337,13 +352,14 @@ impl Form {
             error: None,
             confirm: false,
             exists: exists(receiving, &actor),
+            actor,
             lease: None,
             desktop: None,
             task: None,
         };
-        if receiving {
+        if receiving && !form.exists {
             form.go(Operation::Receive, window, cx);
-        } else if form.exists {
+        } else if !receiving && form.exists {
             form.go(Operation::Status, window, cx);
         }
         form
@@ -372,7 +388,14 @@ impl Form {
             return;
         }
         let actor = cx.global::<SignedInUser>().account_hash.clone();
+        if actor != self.actor {
+            self.error = Some("账号已切换，请关闭窗口后重试。");
+            self.confirm = false;
+            cx.notify();
+            return;
+        }
         let receiving = self.receiving;
+        let local = self.exists;
         let email = self.email.read(cx).value().to_string();
         let password = if op == Operation::Open {
             self.password.read(cx).value().to_string()
@@ -394,7 +417,7 @@ impl Form {
         if std::thread::Builder::new()
             .name("account-browser".into())
             .spawn(move || {
-                if let Err(error) = worker(op, receiving, actor, email, password, &tx) {
+                if let Err(error) = worker(op, receiving, local, actor, email, password, &tx) {
                     let _ = tx.send_blocking(Event::Failed(error));
                 }
             })
@@ -414,6 +437,14 @@ impl Form {
                             Event::Progress(message) => this.busy = Some(message),
                             Event::Delivery(state) => {
                                 this.busy = None;
+                                if this.receiving
+                                    && state == "imported"
+                                    && let Some(user) = cx.try_global::<SignedInUser>()
+                                    && user.account_hash == this.actor
+                                {
+                                    user.delivery_pending
+                                        .store(false, std::sync::atomic::Ordering::Relaxed);
+                                }
                                 if let Some(desktop) = &this.desktop {
                                     if state == "retryAck" {
                                         desktop.update(cx, |view, cx| {
@@ -457,13 +488,12 @@ impl Form {
                                 this.lease = None;
                                 this.desktop = None;
                                 this.busy = None;
-                                let actor = cx
-                                    .try_global::<SignedInUser>()
-                                    .map(|user| user.account_hash.clone())
-                                    .unwrap_or_default();
-                                this.exists = exists(this.receiving, &actor);
+                                this.exists = exists(this.receiving, &this.actor);
                                 if let Event::Failed(reason) = event {
                                     this.error = Some(reason);
+                                } else if this.receiving {
+                                    window.remove_window();
+                                    return;
                                 } else {
                                     this.delivery = None;
                                     this.email.update(cx, |s, cx| s.set_value("", window, cx));
@@ -554,14 +584,22 @@ impl Render for Form {
             );
         }
         let actions = div().flex().items_center().gap(z(8.)).justify_end();
-        if self.receiving {
+        if self.receiving && !self.confirm {
+            let pending = received_state(cx) == Some("local-pending");
+            let action = if self.exists {
+                "打开本机副本"
+            } else {
+                "重试"
+            };
             return root.child(
                 form.child(title("接收虚拟机"))
                     .child(
                         div()
-                            .text_color(c("blocked"))
-                            .child(self.error.unwrap_or(if self.exists {
-                                "可以重新打开这台虚拟机，或删除本机副本。"
+                            .text_color(c(if self.error.is_some() { "blocked" } else { "muted" }))
+                            .child(self.error.unwrap_or(if pending {
+                                "有待处理的交付。打开本机副本会重试未完成的回执。如需接收新环境，请先备份文件并删除旧副本。"
+                            } else if self.exists {
+                                "已保存到本机。打开时使用当前账号的网络代理。"
                             } else {
                                 "环境暂不可用。"
                             })),
@@ -569,37 +607,52 @@ impl Render for Form {
                     .child(
                         actions
                             .when(self.exists, |a| {
-                                a.child(button("删除已接收的虚拟机", false).on_click(cx.listener(
+                                a.child(button("删除本机副本", false).on_click(cx.listener(
                                     |this, _, _, cx| {
                                         this.confirm = true;
                                         cx.notify();
                                     },
                                 )))
                             })
-                            .child(button("重试", true).on_click(
+                            .child(button(action, true).on_click(
                                 cx.listener(|this, _, w, cx| this.go(Operation::Receive, w, cx)),
                             )),
                     ),
             );
         }
         if self.sending {
-            return root.child(form.child(title("交付虚拟机"))
-                .child("请确认接收账号邮箱。交付的是整块虚拟磁盘：开户机里的浏览器登录状态、终端记录和文件都会一并带走，请先删掉不想交给对方的内容。")
+            return root.child(form.child(title("交付基础环境"))
+                .child("请确认接收邮箱。当前交付仅包含基础镜像和桌面安装包。浏览器登录状态、终端数据和个人文件不会上传，接收人需要自行登录。")
                 .child(field(&self.email,cx))
                 .child(actions.child(button("取消",false).on_click(cx.listener(|this,_,_,cx|{this.sending=false;cx.notify();})))
                   .child(button("加密并上传",true).on_click(cx.listener(|this,_,w,cx|this.go(Operation::Send,w,cx))))));
         }
         if self.confirm {
             let (heading, body) = if self.receiving {
-                ("删除已接收的虚拟机？", "这会永久删除本机保存的整块虚拟磁盘，包括其中的浏览器登录状态和文件。需要对方重新交付才能再次导入。")
+                (
+                    "删除已接收的虚拟机？",
+                    "这会永久删除本机副本及其文件。已确认的交付无法再次下载，请先备份。开发虚拟机和工作区会保留。",
+                )
             } else {
-                ("删除开户虚拟机？", "这会永久删除开户机内的浏览记录、下载文件和虚拟磁盘。开发虚拟机与工作区会保留。")
+                (
+                    "删除开户虚拟机？",
+                    "这会永久删除开户机内的浏览记录、下载文件和虚拟磁盘。开发虚拟机与工作区会保留。",
+                )
             };
-            return root.child(form.child(title(heading))
-                .child(body)
-                .child(actions.child(button("取消", false).on_click(cx.listener(|this, _, _, cx| {
-                    this.confirm = false; cx.notify();
-                }))).child(button("确认删除", true).on_click(cx.listener(|this, _, w, cx| this.go(Operation::Delete, w, cx))))));
+            return root.child(
+                form.child(title(heading)).child(body).child(
+                    actions
+                        .child(
+                            button("取消", false).on_click(cx.listener(|this, _, _, cx| {
+                                this.confirm = false;
+                                cx.notify();
+                            })),
+                        )
+                        .child(button("确认删除", true).on_click(
+                            cx.listener(|this, _, w, cx| this.go(Operation::Delete, w, cx)),
+                        )),
+                ),
+            );
         }
         root.child(
             form.child(title("开户虚拟机"))
@@ -618,10 +671,12 @@ impl Render for Form {
                         Some("imported") => ("对方已打开桌面，可以手动删除本机副本。", false),
                         Some("ready") => ("已上传，等待对方接收。", false),
                         Some("claimed") => ("对方正在导入，请保留本机副本。", false),
+                        Some("verifying") => ("服务器正在校验上传结果，请稍后刷新状态。", false),
                         Some("revoked") => ("交付已撤销。", false),
+                        Some("noLayer") => (failure("noLayer", false), false),
                         Some("expired") => ("交付已过期，可重新上传。", true),
                         Some("uploading") => ("上次上传未完成，可重试。", true),
-                        _ => ("关闭开户机后可交付给原账号。", true),
+                        _ => ("可向原账号交付基础镜像和桌面安装包。", true),
                     };
                     form.child(
                         div()
@@ -640,7 +695,7 @@ impl Render for Form {
                                 cx.listener(|this, _, w, cx| this.go(Operation::Status, w, cx)),
                             ))
                             .when(send, |a| {
-                                a.child(button("交付虚拟机", false).on_click(cx.listener(
+                                a.child(button("交付基础环境", false).on_click(cx.listener(
                                     |this, _, w, cx| {
                                         this.password.update(cx, |s, cx| s.set_value("", w, cx));
                                         this.email.update(cx, |s, cx| s.focus(w, cx));

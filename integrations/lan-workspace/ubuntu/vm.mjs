@@ -338,7 +338,7 @@ async function main() {
   const data = join(profile, 'ubuntu')
   await mkdir(data, { recursive: true, mode: 0o700 })
   const base = baseFor(profile)
-  const receiving = action === 'account-browser' && args[0] === 'receive'
+  const receiving = action === 'account-browser' && ['receive', 'delete-received'].includes(args[0])
   if (receiving && !/^received-[a-f0-9]{64}$/.test(basename(base))) throw Error('接收目录不正确。')
   const cache = join(receiving ? dirname(base) : base, 'ubuntu')
   await mkdir(cache, { recursive: true, mode: 0o700 })

@@ -490,9 +490,10 @@ export const vmPage = {
       ...(props()?.receivedEnvironment === "pending" ? [
         this.row(t, "接收虚拟机", "有一台待接收的虚拟机，导入后独立运行。",
           this.button(t, "st-vm-receive", "导入并打开", () => receiveEnvironment())),
-      ] : props()?.receivedEnvironment === "local" ? [
-        this.row(t, "已接收的虚拟机", "使用当前账号的网络代理。",
-          this.button(t, "st-vm-receive", "打开", () => receiveEnvironment())),
+      ] : ["local", "local-pending"].includes(props()?.receivedEnvironment) ? [
+        this.row(t, "已接收的虚拟机", props().receivedEnvironment === "local-pending"
+          ? "有待处理的交付，本机副本已保留。" : "使用当前账号的网络代理。",
+          this.button(t, "st-vm-receive", "管理", () => receiveEnvironment())),
       ] : []),
       this.cindyRow(t, busy),
       this.row(t, "目录映射", "在虚拟环境中读写选定的 Mac 文件夹。",

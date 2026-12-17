@@ -1,10 +1,9 @@
 // DVM1: a pinned boot image + authenticated Ubuntu desktop packages. The
 // client never inspects a writable guest disk for that format.
-// DVM2: the whole guest disk, so the browser and terminal state survives. Only
-// the disposable 开户机 disk is packed, and only while that VM is stopped.
+// DVM2 is a private disk format. It must not be used for cross-account delivery.
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from 'node:crypto'
 import { createReadStream, createWriteStream } from 'node:fs'
-import { lstat, mkdir, mkdtemp, open, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, mkdtemp, open, readFile, readdir, rename, rm, rmdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
@@ -38,8 +37,80 @@ const json = async path => {
 }
 async function record(file, value) {
   const tmp = file + '.' + randomUUID()
-  await writeFile(tmp, JSON.stringify(value), { mode: 0o600, flag: 'wx' })
-  await rename(tmp, file)
+  try {
+    await writeFile(tmp, JSON.stringify(value), { mode: 0o600, flag: 'wx' })
+    await rename(tmp, file)
+  } finally { await rm(tmp, { force: true }) }
+}
+
+// Called under the profile's lockf. An interrupted worker cannot run alongside
+// us. Only remove known regular files in staging folders carrying our marker.
+const stageMarker = '.duodian-stage'
+async function staging(root, type, id) {
+  const dir = await mkdtemp(join(root, '.' + type + '-'))
+  await writeFile(join(dir, stageMarker), id, { mode: 0o600, flag: 'wx' })
+  return dir
+}
+async function recoverStaging(root, type, id) {
+  if (!(await metadata(root))?.isDirectory()) return
+  const pattern = type === 'upload' ? /^\.upload-[a-zA-Z0-9]{6}$/ : /^\.receive-[a-zA-Z0-9]{6}$/
+  const allowed = type === 'upload' ? ['package', 'container']
+    : ['package', 'disk.img', 'system.img', 'desktop.pkg', 'receipt.json']
+  for (const name of await readdir(root)) {
+    if (!pattern.test(name)) continue
+    const dir = join(root, name)
+    if (!(await metadata(dir))?.isDirectory()) continue
+    const marker = join(dir, stageMarker)
+    const mark = await metadata(marker)
+    if (!mark?.isFile() || mark.size !== id.length || await readFile(marker, 'utf8') !== id) continue
+    const files = (await readdir(dir)).filter(f => f !== stageMarker)
+    if (files.some(f => !allowed.includes(f))) continue
+    const stats = await Promise.all(files.map(f => metadata(join(dir, f))))
+    if (stats.some(info => !info?.isFile())) continue
+    for (const f of files) await rm(join(dir, f))
+    await rm(marker)
+    await rmdir(dir)
+  }
+}
+
+const validReceipt = (receipt, owner) => receipt?.owner === owner && uuid(receipt.deploymentId) &&
+  uuid(receipt.transferId) && uuid(receipt.clientId) && typeof receipt.confirmed === 'boolean' &&
+  hash(receipt.imageSha256) && formats.includes(receipt.format ?? format) &&
+  ((receipt.format ?? format) === format || Number.isSafeInteger(receipt.capacity) && hash(receipt.diskSha256) &&
+    typeof receipt.guestUser === 'string' && Number.isInteger(receipt.uid) && receipt.uid >= 1 && receipt.uid <= 65534)
+
+async function localReceipt(root, owner) {
+  const dir = join(root, 'imported')
+  const info = await metadata(dir)
+  if (!info) return null
+  requireValid(info.isDirectory())
+  const receipt = await json(join(dir, 'receipt.json'))
+  const client = await json(join(root, 'receiver.json'))
+  requireValid(validReceipt(receipt, owner) && client?.owner === owner && client.clientId === receipt.clientId)
+  return receipt
+}
+
+// Validate everything before stopping the VM. Never recursively sweep an inbox:
+// even a valid delivery may have unrelated files next to it.
+export async function prepareRemoval(root) {
+  const owner = /\/received-([a-f0-9]{64})$/.exec(root)?.[1]
+  requireValid(owner && (await lstat(root)).isDirectory())
+  const assignment = await json(join(root, 'account-browser.json'))
+  const receipt = await localReceipt(root, owner)
+  requireValid(receipt && (!assignment || (assignment.owner === owner &&
+    assignment.deploymentId === receipt.deploymentId)))
+  const dir = join(root, 'imported')
+  const files = receipt.format === diskFormat ? ['disk.img'] : ['system.img', 'desktop.pkg']
+  for (const name of await readdir(dir)) {
+    requireValid((name === 'receipt.json' || files.includes(name)) && (await lstat(join(dir, name))).isFile())
+  }
+  return async () => {
+    const current = await localReceipt(root, owner)
+    requireValid(current?.transferId === receipt.transferId && current.deploymentId === receipt.deploymentId)
+    for (const name of files) await rm(join(dir, name), { force: true })
+    await rm(join(dir, 'receipt.json'))
+    await rmdir(dir)
+  }
 }
 
 function oss(url) {
@@ -73,7 +144,7 @@ function manifestBlock(state) {
   head.writeUInt32LE(body.length, 4)
   return Buffer.concat([head, body])
 }
-async function packDisk(disk, out, manifest, signal, step) {
+async function packDisk(disk, out, manifest, signal, step, scratch) {
   const source = await open(disk, 'r')
   let target
   try {
@@ -82,11 +153,13 @@ async function packDisk(disk, out, manifest, signal, step) {
     // `write` caps the packed container instead.
     requireValid(info.isFile() && info.size > blockSize)
     const state = { manifest: { capacity: info.size, blockSize, ...manifest }, offset: headBytes, bytes: 0 }
-    target = await open(out, 'w', 0o600)
+    target = await open(out, 'wx', 0o600)
     const empty = zeros(blockSize)
     const block = Buffer.allocUnsafe(blockSize)
     const write = async buffer => {
-      await target.write(buffer, 0, buffer.length, state.offset)
+      const data = scratch.update(buffer)
+      requireValid(data.length === buffer.length &&
+        (await target.write(data, 0, data.length, state.offset)).bytesWritten === data.length)
       state.offset += buffer.length
       if (state.offset + tailBytes > maxDiskBytes) throw Error('disk too large')
     }
@@ -114,7 +187,7 @@ async function packDisk(disk, out, manifest, signal, step) {
       }
       index++
     }
-    requireValid(state.offset > headBytes)
+    requireValid(state.offset > headBytes && !scratch.final().length)
     // sealDisk overwrites the reserved head and appends the tag, so this is the
     // final object length: the container plus 16 tag bytes.
     return state.offset + tailBytes
@@ -126,7 +199,7 @@ async function packDisk(disk, out, manifest, signal, step) {
 
 // AES-256-GCM is a stream mode here: ciphertext is as long as the plaintext, so
 // the container is encrypted over itself and never copied a second time.
-async function sealDisk(path, meta, signal, step) {
+async function sealDisk(path, meta, signal, step, scratch) {
   const file = await open(path, 'r+')
   try {
     const iv = randomBytes(12)
@@ -141,13 +214,14 @@ async function sealDisk(path, meta, signal, step) {
       aborted(signal)
       const { bytesRead } = await file.read(buffer, 0, buffer.length, written)
       if (!bytesRead) break
-      const data = cipher.update(buffer.subarray(0, bytesRead))
+      const data = cipher.update(scratch.update(buffer.subarray(0, bytesRead)))
       requireValid(data.length === bytesRead)
-      await file.write(data, 0, data.length, written)
+      requireValid((await file.write(data, 0, data.length, written)).bytesWritten === data.length)
       digest.update(data)
       written += data.length
       step(written)
     }
+    requireValid(!scratch.final().length)
     const tail = Buffer.concat([cipher.final(), cipher.getAuthTag()])
     requireValid(tail.length === tailBytes && written + tail.length === meta.bytes)
     await file.write(tail, 0, tail.length, written)
@@ -231,7 +305,7 @@ async function unpackDisk(path, meta, dir, signal) {
         requireValid(index > last && raw >= 1 && raw <= blockSize && packed >= 1 && packed <= raw &&
           (kind === 0 ? packed === raw : kind === 1) && index * blockSize + raw <= capacity)
         const body = await take(packed)
-        const data = kind === 0 ? body : inflateRawSync(body)
+        const data = kind === 0 ? body : inflateRawSync(body, { maxOutputLength: raw })
         requireValid(data.length === raw)
         const pos = index * blockSize
         await target.write(data, 0, raw, pos)
@@ -311,19 +385,23 @@ async function unseal(path, dir, meta, source, signal) {
 
 // The native login supplies the API origin and a short-lived access token
 // over stdin. OSS never receives either. Errors exposed to UI are enum keys.
-export function transferClient({ auth, source, progress, signal, fetcher = fetch }) {
+export function transferClient({ auth, source, progress, signal, fetcher = fetch, claimFormat = format }) {
   const { owner, accessToken, base } = auth
+  requireValid(formats.includes(claimFormat))
   requireValid(hash(owner) && accessToken && hash(source.sha256) && Number.isSafeInteger(source.size) && source.size > 0)
-  async function api(route, body) {
+  async function api(route, body, timeoutMs = 25000) {
     const res = await fetcher(base + '/vm-transfers/' + route, {
       redirect: 'error', method: body ? 'POST' : 'GET',
       headers: { Authorization: 'Bearer ' + accessToken, ...(body && { 'Content-Type': 'application/json' }) },
-      body: body && JSON.stringify(body), signal: AbortSignal.any([signal, AbortSignal.timeout(25000)]),
+      body: body && JSON.stringify(body), signal: AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]),
     })
     if (res.status === 404) progress('unavailable')
     if (res.status === 401 || res.status === 403) progress('denied')
     if (res.status === 409 || res.status === 410) progress('conflict')
-    requireValid(res.ok)
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {})
+      throw Object.assign(Error('transfer request failed'), { status: res.status })
+    }
     let length = 0
     const chunks = []
     for await (const chunk of res.body) {
@@ -360,17 +438,64 @@ export function transferClient({ auth, source, progress, signal, fetcher = fetch
     await response.body?.cancel()
     requireValid(response.ok && sent === meta.bytes)
   }
-  async function outgoing(assignment) {
+  async function outgoing(assignment, stage = 'status') {
     requireValid(uuid(assignment.deploymentId) && hash(assignment.owner))
-    progress('status')
-    const data = await api('outgoing/' + assignment.deploymentId)
+    progress(stage)
+    const data = await api('outgoing?deploymentId=' + assignment.deploymentId)
     if (data === null) return 'unsent'
     requireValid(data?.recipientEmailSha256 === assignment.owner && data.deploymentId === assignment.deploymentId &&
-      ['uploading', 'ready', 'claimed', 'imported', 'expired', 'revoked'].includes(data.state))
+      ['uploading', 'verifying', 'ready', 'claimed', 'imported', 'expired', 'revoked'].includes(data.state))
     return data.state
   }
-  async function upload(dir, assignment, image) {
+
+  // A gateway timeout during the server's copy + SHA check doesn't invalidate
+  // the PUT. Save only the idempotent completion request, never the key or URL.
+  async function complete(dir, assignment, ticket) {
+    const file = join(dir, '.verification.json')
+    requireValid(ticket.deploymentId === assignment.deploymentId && ticket.owner === assignment.owner &&
+      uuid(ticket.transferId) && hash(ticket.sha256) && Number.isSafeInteger(ticket.bytes) &&
+      (ticket.format === diskFormat ? ticket.owner === owner && ticket.bytes > 64 && ticket.bytes <= maxDiskBytes
+        : ticket.format === format && ticket.bytes > source.size + 32 && ticket.bytes <= maxBytes))
+    progress('complete')
+    let result
+    try {
+      result = await api('complete?transferId=' + ticket.transferId, { bytes: ticket.bytes, sha256: ticket.sha256 }, 10 * 60000)
+    } catch (error) {
+      aborted(signal)
+      if (error.status && error.status < 500 && error.status !== 408) {
+        if ([400, 409, 410].includes(error.status)) await rm(file, { force: true })
+        throw error
+      }
+      const state = await outgoing(assignment, 'verifying')
+      if (['uploading', 'verifying', 'unsent'].includes(state)) return 'verifying'
+      result = { state }
+    }
+    if (result?.state === 'verifying') return 'verifying'
+    requireValid(['ready', 'claimed', 'imported', 'expired', 'revoked'].includes(result?.state))
+    await rm(file, { force: true })
+    return result.state
+  }
+  async function status(dir, assignment) {
+    requireValid(uuid(assignment.deploymentId))
+    await recoverStaging(dir, 'upload', assignment.deploymentId)
     const state = await outgoing(assignment)
+    const file = join(dir, '.verification.json')
+    const ticket = await json(file)
+    if (!ticket) return state
+    if (state === 'uploading') return complete(dir, assignment, ticket)
+    if (state !== 'verifying') await rm(file, { force: true })
+    return state
+  }
+  async function finishUpload(dir, assignment, file, meta, url, sha256) {
+    progress('upload')
+    await put(url, file, meta)
+    const ticket = { deploymentId: assignment.deploymentId, owner: assignment.owner,
+      transferId: meta.transferId, format: meta.format, bytes: meta.bytes, sha256 }
+    await record(join(dir, '.verification.json'), ticket)
+    return complete(dir, assignment, ticket)
+  }
+  async function upload(dir, assignment, image) {
+    const state = await status(dir, assignment)
     if (!['unsent', 'uploading', 'expired'].includes(state)) return state
     progress('packing')
     const environment = await json(join(dir, 'environment.json'))
@@ -384,63 +509,61 @@ export function transferClient({ auth, source, progress, signal, fetcher = fetch
     const init = await api('init', request)
     const meta = { ...request, transferId: init.transferId, key: init.key }
     check(meta)
-    const temp = await mkdtemp(join(dir, '.upload-'))
+    const temp = await staging(dir, 'upload', assignment.deploymentId)
     try {
       const file = join(temp, 'package')
       const sha256 = await seal(file, meta, image, layer, signal)
-      progress('upload')
-      await put(init.uploadUrl, file, meta)
-      progress('complete')
-      const result = await api(meta.transferId + '/complete', { bytes: meta.bytes, sha256 })
-      requireValid(result?.state === 'ready')
-      return 'ready'
+      return await finishUpload(dir, assignment, file, meta, init.uploadUrl, sha256)
     } finally { await rm(temp, { recursive: true, force: true }) }
   }
 
-  // The disk never leaves the machine as plaintext: packing writes one staged
-  // container, which is then encrypted over itself before the presigned PUT.
+  // No plaintext intermediate, even if the process dies while awaiting init.
+  // The scratch key and tag exist only for this run, never in a file or API.
   async function uploadDisk(dir, assignment, diskPath, guest) {
-    const state = await outgoing(assignment)
+    requireValid(assignment.owner === owner)
+    const state = await status(dir, assignment)
     if (!['unsent', 'uploading', 'expired'].includes(state)) return state
     const environment = await json(join(dir, 'environment.json'))
     requireValid(environment?.deploymentId === assignment.deploymentId && hash(environment.imageSha256))
-    const temp = await mkdtemp(join(dir, '.upload-'))
+    const temp = await staging(dir, 'upload', assignment.deploymentId)
+    const scratchKey = randomBytes(32)
     try {
       progress('packing')
       const container = join(temp, 'container')
+      const iv = randomBytes(12)
+      const scratch = createCipheriv('aes-256-gcm', scratchKey, iv)
       let last = 0
       const bytes = await packDisk(diskPath, container, { ...guest, baseImageSha256: environment.imageSha256 },
-        signal, packed => { if (packed - last >= 268435456) { last = packed; progress('packing', { packed }) } })
+        signal, packed => { if (packed - last >= 268435456) { last = packed; progress('packing', { packed }) } }, scratch)
       const request = { deploymentId: assignment.deploymentId, recipientEmailSha256: assignment.owner,
         format: diskFormat, imageSha256: environment.imageSha256, bytes }
       const init = await api('init', request)
       const meta = { ...request, transferId: init.transferId, key: init.key }
       check(meta)
       let sealed = 0
-      const sha256 = await sealDisk(container, meta, signal, done => { if (done - sealed >= 536870912) { sealed = done; progress('packing', { sealed: done }) } })
-      progress('upload')
-      await put(init.uploadUrl, container, meta)
-      progress('complete')
-      const result = await api(meta.transferId + '/complete', { bytes: meta.bytes, sha256 })
-      requireValid(result?.state === 'ready')
-      return 'ready'
-    } finally { await rm(temp, { recursive: true, force: true }) }
+      const unstage = createDecipheriv('aes-256-gcm', scratchKey, iv)
+      unstage.setAuthTag(scratch.getAuthTag())
+      const sha256 = await sealDisk(container, meta, signal, done => {
+        if (done - sealed >= 536870912) { sealed = done; progress('packing', { sealed: done }) }
+      }, unstage)
+      return await finishUpload(dir, assignment, container, meta, init.uploadUrl, sha256)
+    } finally {
+      scratchKey.fill(0)
+      await rm(temp, { recursive: true, force: true })
+    }
   }
 
-  const validReceipt = receipt => receipt?.owner === owner && uuid(receipt.deploymentId) &&
-    uuid(receipt.transferId) && uuid(receipt.clientId) && typeof receipt.confirmed === 'boolean' &&
-    hash(receipt.imageSha256) && formats.includes(receipt.format ?? format) &&
-    ((receipt.format ?? format) === format || Number.isSafeInteger(receipt.capacity) && hash(receipt.diskSha256) &&
-      typeof receipt.guestUser === 'string' && Number.isInteger(receipt.uid) && receipt.uid >= 1 && receipt.uid <= 65534)
-
   async function receive(root) {
+    await recoverStaging(root, 'receive', owner)
     const dest = join(root, 'imported')
-    const existing = await metadata(dest)
-    if (existing) requireValid(existing.isDirectory())
-    let receipt = await json(join(dest, 'receipt.json'))
-    if (existing) {
-      requireValid(validReceipt(receipt))
-    } else {
+    let receipt = await localReceipt(root, owner)
+    if (auth.localOnly !== undefined && auth.localOnly !== Boolean(receipt)) {
+      progress('local')
+      throw Error('local delivery changed')
+    }
+    if (!receipt) {
+      // Do not claim a new object into a partially removed or unrelated VM.
+      requireValid(!await metadata(join(root, 'account-browser.json')))
       progress('claim')
       // Stable across retries including a crash after the server grants the lease.
       const idFile = join(root, 'receiver.json')
@@ -450,14 +573,16 @@ export function transferClient({ auth, source, progress, signal, fetcher = fetch
         await record(idFile, client)
       }
       requireValid(client.owner === owner && uuid(client.clientId))
-      // The newest package the account can claim wins, so an older
-      // image-plus-packages delivery still imports after this client updates.
-      const meta = await api('claim', { clientId: client.clientId, formats })
+      const meta = await api('claim', { clientId: client.clientId, format: claimFormat })
       if (meta === null) progress('empty')
+      if (meta && meta.format !== claimFormat) {
+        progress('unsupported')
+        throw Error('unsupported transfer')
+      }
       check(meta)
       requireValid(meta.recipientEmailSha256 === owner && hash(meta.sha256))
       const whole = meta.format === diskFormat
-      const tmp = await mkdtemp(join(root, '.receive-'))
+      const tmp = await staging(root, 'receive', owner)
       try {
         progress('download')
         const response = await fetcher(oss(meta.downloadUrl), {
@@ -483,20 +608,21 @@ export function transferClient({ auth, source, progress, signal, fetcher = fetch
         if (whole) {
           const unpacked = await unpackDisk(path, meta, tmp, signal)
           const { capacity, guestUser, uid } = unpacked.manifest
-          requireValid(validReceipt({ ...receipt, capacity, diskSha256: unpacked.sha256, guestUser, uid }))
+          requireValid(validReceipt({ ...receipt, capacity, diskSha256: unpacked.sha256, guestUser, uid }, owner))
           Object.assign(receipt, { capacity, diskSha256: unpacked.sha256, guestUser, uid })
         } else {
           await unseal(path, tmp, meta, source, signal)
         }
         await rm(path)
-        requireValid(validReceipt(receipt))
+        requireValid(validReceipt(receipt, owner))
         await record(join(tmp, 'receipt.json'), receipt)
         requireValid(!await metadata(dest))
+        await rm(join(tmp, stageMarker))
         await rename(tmp, dest)
       } finally { await rm(tmp, { recursive: true, force: true }) }
     }
     const ack = receipt.confirmed ? null : async () => {
-      const result = await api(receipt.transferId + '/ack', { clientId: receipt.clientId, deploymentId: receipt.deploymentId })
+      const result = await api('ack?transferId=' + receipt.transferId, { clientId: receipt.clientId, deploymentId: receipt.deploymentId })
       requireValid(result?.state === 'imported')
       await record(join(dest, 'receipt.json'), { ...receipt, confirmed: true })
     }
@@ -525,5 +651,5 @@ export function transferClient({ auth, source, progress, signal, fetcher = fetch
       },
     }
   }
-  return { upload, uploadDisk, outgoing, receive }
+  return { upload, uploadDisk, outgoing, status, receive }
 }

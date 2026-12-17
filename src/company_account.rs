@@ -131,6 +131,8 @@ pub(crate) struct Network {
     #[serde(skip)]
     email: String,
     #[serde(skip)]
+    received_guest: String,
+    #[serde(skip)]
     pub(crate) delivery_pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub(crate) username: String, // Stable profile key used by the existing account registry.
     pub(crate) guest_username: String,
@@ -158,7 +160,8 @@ impl Config {
         let display_name = self.user.real_name.as_deref().map(str::trim).filter(|name| !name.is_empty()).map(str::to_owned);
         let username = store.vm_user(&email, session.legacy_guest.as_deref())?;
         let guest_username = crate::account_profile::guest_login(&email, &username);
-        Ok(Network { email, username, guest_username, display_name, claude_oauth_token,
+        let received_guest = crate::account_profile::guest_user(&email, self.user.username.as_deref());
+        Ok(Network { email, username, guest_username, received_guest, display_name, claude_oauth_token,
             delivery_pending: std::sync::Arc::new(self.vm_transfer_pending.into()),
             token: format!("{:x}", Sha256::digest(identity)), proxy_yaml: yaml,
             expected_ip: host.and_then(|ip| ip.trim().parse().ok()) })
@@ -179,9 +182,14 @@ pub(crate) fn may_provision(cx: &gpui::App) -> bool {
 pub(crate) fn received_state(cx: &gpui::App) -> Option<&'static str> {
     let user = cx.try_global::<SignedInUser>()?;
     if !cfg!(target_os = "macos") { return None }
-    if crate::account_profile::base().join(format!("received-{}", user.account_hash))
-        .join("imported/receipt.json").is_file() { return Some("local") }
-    user.delivery_pending.load(std::sync::atomic::Ordering::Relaxed).then_some("pending")
+    let inbox = crate::account_profile::base().join(format!("received-{}", user.account_hash));
+    let local = inbox.join("imported/receipt.json").is_file() || inbox.join("account-browser.json").is_file();
+    match (local, user.delivery_pending.load(std::sync::atomic::Ordering::Relaxed)) {
+        (true, true) => Some("local-pending"),
+        (true, false) => Some("local"),
+        (false, true) => Some("pending"),
+        (false, false) => None,
+    }
 }
 
 impl Network {
@@ -468,11 +476,9 @@ impl Client<'_> {
                 .ok_or("当前账号未分配有效的代理 IP，请联系管理员。")?;
             request["expectedIp"] = serde_json::json!(ip);
             request["proxyYaml"] = net.proxy_yaml.into();
-            // The delivered disk boots as this Linux account. The same derivation
-            // runs on the operator's machine from the same login reply, so a
-            // recipient whose name cannot be reused is renamed on first boot.
-            request["guestUser"] =
-                crate::account_profile::guest_user(&net.email, session.user.username.as_deref()).into();
+            // Keychain sessions intentionally omit username. Use the verified
+            // config response, as we do for browser_grant.
+            request["guestUser"] = net.received_guest.into();
         }
         Ok(request)
     }

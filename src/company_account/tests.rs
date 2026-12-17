@@ -82,6 +82,7 @@ fn saved() -> Memory { Memory(RefCell::new(Some(tokens("a1","r1").to_string())))
 fn delivery_requires_the_active_owner_refreshes_and_excludes_subscription_secrets() {
     let mut data = config("v2");
     data["vmTransferPending"] = true.into();
+    data["user"]["username"] = "alice-dev".into();
     let (base, handle) = serve(vec![
         get("a1", 401, 4012, Value::Null), refresh(200, 0, tokens("a2", "r2")),
         get("a2", 200, 0, data.clone()), get("a2", 200, 0, data.clone()),
@@ -95,7 +96,7 @@ fn delivery_requires_the_active_owner_refreshes_and_excludes_subscription_secret
     assert!(client.transfer(&store, &actor, false).is_err());
     assert!(client.transfer(&store, "someone-else", true).is_err());
     let request = client.transfer(&store, &actor, true).unwrap();
-    assert_eq!(request, json!({"base":base, "accessToken":"a2", "owner":actor, "guestUser":"alice",
+    assert_eq!(request, json!({"base":base, "accessToken":"a2", "owner":actor, "guestUser":"alice-dev",
         "expectedIp":"203.0.113.19", "proxyYaml":"mode: rule"}));
     handle.join().unwrap();
 }
@@ -335,7 +336,10 @@ fn temporary_login_only_returns_a_validated_network_grant() {
         ]);
         let result = Client { base: &base }.browser_grant("ALICE@example.com", "test");
         server.join().unwrap();
-        if !variant.ends_with("-name") { assert!(result.is_err()); continue }
+        if !matches!(variant, "ok" | "login-name" | "display-name") {
+            assert!(result.is_err(), "{variant}");
+            continue
+        }
         assert_eq!(serde_json::to_value(result.unwrap()).unwrap(), json!({
             "owner": format!("{:x}",Sha256::digest(b"alice@example.com")),
             "expectedIp":"203.0.113.19","proxyYaml":"mode: rule",
