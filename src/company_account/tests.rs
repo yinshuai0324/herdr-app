@@ -95,7 +95,7 @@ fn delivery_requires_the_active_owner_refreshes_and_excludes_subscription_secret
     assert!(client.transfer(&store, &actor, false).is_err());
     assert!(client.transfer(&store, "someone-else", true).is_err());
     let request = client.transfer(&store, &actor, true).unwrap();
-    assert_eq!(request, json!({"base":base, "accessToken":"a2", "owner":actor,
+    assert_eq!(request, json!({"base":base, "accessToken":"a2", "owner":actor, "guestUser":"alice",
         "expectedIp":"203.0.113.19", "proxyYaml":"mode: rule"}));
     handle.join().unwrap();
 }
@@ -233,6 +233,13 @@ fn vm_bindings_survive_logout_and_do_not_claim_another_emails_workspace() {
     assert_eq!(guest_login("sam@a.example", "old_guest"), "old_guest");
     assert_eq!(guest_login("sam@b.example", &other), "sam");
     assert_eq!(guest_login("sam@c.example", &third), "sam");
+    // The name carried into a delivered 开户 disk: the login reply when it is a safe
+    // Linux account, otherwise the same email-derived name on both machines.
+    use crate::account_profile::guest_user;
+    assert_eq!(guest_user("sam@b.example", Some("zhang-san")), "zhang-san");
+    for name in [Some(" 张三 "), Some("Root"), Some("ubuntu"), Some(""), None] {
+        assert_eq!(guest_user("sam@b.example", name), "sam");
+    }
     for (email, expected) in [("longer-than-fifteen-letters@a.example", "longer-than-fifteen-letters"),
         ("sam.lee@a.example", "sam-lee"), ("root@a.example", "developer")] {
         assert_eq!(guest_login(email, &bind(email, None)), expected);
@@ -311,10 +318,12 @@ fn provisioning_never_grants_by_display_name_or_email_prefix() {
 
 #[test]
 fn temporary_login_only_returns_a_validated_network_grant() {
-    for variant in ["ok", "wrong-account", "no-ip", "no-yaml"] {
+    for variant in ["ok", "login-name", "display-name", "wrong-account", "no-ip", "no-yaml"] {
         let mut cfg = config("1");
         cfg["accounts"] = json!([{"serviceType":"Claude","sk":"not-for-the-guest","password":"private"}]);
         match variant {
+            "login-name" => cfg["user"]["username"] = json!("zhang-san"),
+            "display-name" => cfg["user"]["username"] = json!("张三"),
             "wrong-account" => cfg["user"]["email"] = json!("other@example.com"),
             "no-ip" => cfg["proxies"][1]["host"] = json!("not-an-ip"),
             "no-yaml" => cfg["proxies"] = json!([]),
@@ -326,11 +335,11 @@ fn temporary_login_only_returns_a_validated_network_grant() {
         ]);
         let result = Client { base: &base }.browser_grant("ALICE@example.com", "test");
         server.join().unwrap();
-        if variant == "ok" {
-            assert_eq!(serde_json::to_value(result.unwrap()).unwrap(), json!({
-                "owner": format!("{:x}",Sha256::digest(b"alice@example.com")),
-                "expectedIp":"203.0.113.19","proxyYaml":"mode: rule"
-            }));
-        } else { assert!(result.is_err()); }
+        if !variant.ends_with("-name") { assert!(result.is_err()); continue }
+        assert_eq!(serde_json::to_value(result.unwrap()).unwrap(), json!({
+            "owner": format!("{:x}",Sha256::digest(b"alice@example.com")),
+            "expectedIp":"203.0.113.19","proxyYaml":"mode: rule",
+            "guestUser": if variant == "login-name" { "zhang-san" } else { "alice" }
+        }));
     }
 }

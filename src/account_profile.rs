@@ -29,19 +29,36 @@ pub(crate) fn guest_login(email: &str, profile: &str) -> String {
     if !profile.ends_with(&format!("-{}", &hash[..16])) {
         return profile.to_owned(); // Previously bound, explicitly named Linux account.
     }
-    let local = email.split('@').next().unwrap_or("");
-    let name: String = local.chars().map(|c| if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' { c } else { '-' })
-        .take(32).collect();
-    let name = name.trim_matches('-');
-    // Avoid pre-existing system users and privileged groups in the Ubuntu base image.
-    if !valid_guest(name) || matches!(name, "daemon" | "bin" | "sys" | "sync" | "games" | "man" | "lp" | "mail" |
+    guest_from_email(email)
+}
+
+// Names already used by the Ubuntu base image or by this app's own guest services.
+fn reserved(name: &str) -> bool {
+    matches!(name, "daemon" | "bin" | "sys" | "sync" | "games" | "man" | "lp" | "mail" |
         "news" | "uucp" | "proxy" | "www-data" | "backup" | "list" | "irc" | "_apt" | "nobody" | "nogroup" |
         "dhcpcd" | "messagebus" | "sshd" | "pollinate" | "postgres" | "ubuntu" | "admin" | "sudo" | "adm" |
         "tty" | "disk" | "kmem" | "dialout" | "fax" | "voice" | "cdrom" | "floppy" | "tape" | "audio" | "dip" |
         "operator" | "src" | "shadow" | "utmp" | "video" | "sasl" | "plugdev" | "staff" | "users" | "input" |
-        "sgx" | "kvm" | "render" | "lxd" | "_ssh" | "netdev") || name.starts_with("systemd-") {
-        "developer".into()
-    } else { name.into() }
+        "sgx" | "kvm" | "render" | "lxd" | "_ssh" | "netdev") || name.starts_with("systemd-")
+}
+
+// The short Linux name this email always gets, avoiding those pre-existing
+// system users and privileged groups in the Ubuntu base image.
+fn guest_from_email(email: &str) -> String {
+    let local = email.split('@').next().unwrap_or("");
+    let name: String = local.chars().map(|c| if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' { c } else { '-' })
+        .take(32).collect();
+    let name = name.trim_matches('-');
+    if !valid_guest(name) || reserved(name) { "developer".into() } else { name.into() }
+}
+
+// The Linux account inside a delivered 开户 disk. The operator and the recipient
+// run this on their own machine with the same login reply, so the packaged name
+// usually already matches and the first boot needs no account rename.
+pub(crate) fn guest_user(email: &str, username: Option<&str>) -> String {
+    let name = username.unwrap_or("").trim();
+    if valid_guest(name) && !reserved(name) { return name.to_owned() }
+    guest_from_email(email)
 }
 
 // Called under company-login.lock, after /config confirms the account.

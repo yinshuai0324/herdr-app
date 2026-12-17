@@ -1,12 +1,14 @@
 // A disposable Lima instance. Never select, log out, resize or mount a
-// workbench profile here. The only shared input is a verified base image.
+// workbench profile here. The 开户机 ships its whole guest disk, so whatever the
+// operator does in the browser and the terminal is what the recipient receives.
 import { createHash, randomUUID } from 'node:crypto'
 import { isIP } from 'node:net'
 import { lstat, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { transferClient } from './vm-transfer.mjs'
+import { diskFormat, transferClient } from './vm-transfer.mjs'
+import { loginName, renameBoot } from './identity.mjs'
 
 const digest = value => createHash('sha256').update(value).digest('hex')
 const metadata = path => lstat(path).catch(e => { if (e.code !== 'ENOENT') throw e })
@@ -16,6 +18,9 @@ export const browserHome = (base, home = homedir()) =>
 // Pin the deployment recipe independently of a developer's adjustable VM.
 // A deployment ID identifies the environment, never a browser or a device
 // credential. Each new VM still gets new machine identities and SSH keys.
+// The disk size is also the whole-disk delivery's capacity contract: a receiver
+// cannot grow or shrink a delivered guest filesystem.
+export const diskBytes = 20 * 1024 ** 3
 export const preset = Object.freeze({
   vmType: 'vz', os: 'Linux', arch: 'aarch64', cpus: 2, memory: '2GiB', disk: '20GiB',
   nestedVirtualization: false, timezone: 'Asia/Singapore',
@@ -24,23 +29,32 @@ export const preset = Object.freeze({
   networks: [], networkOpts: { hostLoopback: false }, additionalDisks: [], blockDevices: [],
 })
 
-export function browserTemplate(template, image) {
-  return {
-    ...template(image, image.disk, [], 'provisioner', 0), ...preset,
+// `guest.name` is the Linux account inside the delivered disk. A disk packed for
+// another name is renamed on first boot instead of being refused.
+export function browserTemplate(template, image, guest) {
+  const name = loginName(guest?.name)
+  // Lima's own guest uid on a Mac host is 501, so only a plain positive uid is required.
+  const uid = Number.isInteger(guest?.uid) && guest.uid >= 1 && guest.uid <= 65534 ? guest.uid : undefined
+  const vm = {
+    ...template(image, image.disk, [], name, 0), ...preset,
     // No developer callbacks, published guest ports or Mac project mounts.
-    user: { name: 'provisioner', home: '/home/provisioner', comment: 'Duodian', shell: '/bin/bash' },
+    user: { name, home: '/home/' + name, comment: 'Duodian', shell: '/bin/bash', ...(uid === undefined ? {} : { uid }) },
     portForwards: [{ guestIP: '0.0.0.0', guestIPMustBeZero: false, proto: 'any', ignore: true }],
   }
+  if (guest?.rename && guest.rename !== name) {
+    vm.provision = [{ mode: 'boot', script: renameBoot(guest.rename, name, uid) }, ...vm.provision]
+  }
+  return vm
 }
 
 // Verify Lima's effective configuration before boot. Local Lima defaults
 // and previous edits must not silently change this machine or expose mounts.
-export function matchesPreset(info) {
+export function matchesPreset(info, user = 'provisioner') {
   const cfg = info.config
   const forward = cfg?.portForwards?.[0]
   return info.vmType === preset.vmType && info.arch === preset.arch && info.cpus === preset.cpus &&
-    info.memory === 2 * 1024 ** 3 && info.disk === 20 * 1024 ** 3 &&
-    cfg?.os === preset.os && cfg.timezone === preset.timezone && cfg.user?.name === 'provisioner' &&
+    info.memory === 2 * 1024 ** 3 && info.disk === diskBytes &&
+    cfg?.os === preset.os && cfg.timezone === preset.timezone && cfg.user?.name === loginName(user) &&
     cfg.nestedVirtualization === false && cfg.vmOpts?.vz?.diskImageFormat === 'raw' &&
     cfg.vmOpts.vz.rosetta?.enabled === false && !cfg.audio?.device && !cfg.audio?.microphone &&
     cfg.video?.display === 'none' && cfg.networkOpts?.hostLoopback === false &&
@@ -54,7 +68,17 @@ export function checkGrant(grant) {
   if (typeof grant?.owner !== 'string' || !/^[a-f0-9]{64}$/.test(grant.owner) || !isIP(grant.expectedIp) ||
       typeof grant.proxyYaml !== 'string' || !grant.proxyYaml.trim() ||
       Buffer.byteLength(grant.proxyYaml) > 4194304) throw Error('invalid grant')
+  // The delivered disk boots as this account, so its name must be a safe Linux
+  // login name. An unusable name falls back to the generic guest account.
+  try { grant.guestUser = loginName(grant.guestUser) } catch { grant.guestUser = 'developer' }
   return grant
+}
+
+// The account baked into an existing guest disk, read back from the config this
+// client wrote. Older 开户机 instances still carry the generic provisioner name.
+async function packagedUser(config) {
+  try { return loginName(JSON.parse(await readFile(config, 'utf8'))?.user?.name) }
+  catch { return 'provisioner' }
 }
 
 // A pair of markers also guards the partial-create/partial-delete cases.
@@ -91,7 +115,7 @@ export async function accountBrowser(op, { base, ctl, image, template, protect, 
   let end
   const finished = new Promise(resolve => { end = () => { closed = true; controller.abort(); resolve() } })
   const check = () => { if (closed) throw Error('window closed') }
-  const progress = value => { check(); stage = value; send({ stage }) }
+  const progress = (value, detail) => { check(); stage = value; send({ stage, ...detail }) }
   const fail = value => { stage = value; throw Error(value) }
   const stop = async () => {
     const info = JSON.parse(await ctl('list', '--json', 'ubuntu'))
@@ -133,6 +157,8 @@ export async function accountBrowser(op, { base, ctl, image, template, protect, 
         }
       }
     } else if (op !== 'delete') throw Error('invalid operation')
+    // A whole disk carries its own desktop; the older package delivery rebuilds it.
+    const whole = op === 'receive' ? received.format === diskFormat : true
     const owned = await ownership(base, grant?.owner, home, received?.deploymentId)
     if (!owned) fail('other')
     const { dir, file } = owned
@@ -141,6 +167,8 @@ export async function accountBrowser(op, { base, ctl, image, template, protect, 
     if (instance && !instance.isDirectory()) fail('check')
     const present = await metadata(config)
     if (present && !present.isFile()) fail('check')
+    const guest = present ? await packagedUser(config)
+      : op === 'receive' && !whole ? 'provisioner' : grant?.guestUser ?? 'provisioner'
     if (op === 'status' || op === 'send') {
       const assignment = JSON.parse(await readFile(file, 'utf8'))
       if (op === 'status') {
@@ -150,10 +178,12 @@ export async function accountBrowser(op, { base, ctl, image, template, protect, 
       if (recipient !== assignment.owner) fail('recipient')
       if (!present || !(await metadata(join(dir, '.prepared')))?.isFile()) fail('incomplete')
       progress('stopping')
-      if (!matchesPreset(await stop())) fail('check')
+      const info = await stop()
+      if (!matchesPreset(info, guest)) fail('check')
       if (JSON.parse(await ctl('list', '--json', 'ubuntu')).status !== 'Stopped') fail('stopping')
-      progress('image')
-      send({ delivery: await transfer.upload(dir, assignment, await image()) })
+      const uid = Number(info.config?.user?.uid)
+      if (!Number.isInteger(uid) || uid < 1 || uid > 65534) fail('check')
+      send({ delivery: await transfer.uploadDisk(dir, assignment, join(dir, 'ubuntu', 'disk'), { guestUser: guest, uid }) })
       return
     }
     if (op === 'delete') {
@@ -168,28 +198,32 @@ export async function accountBrowser(op, { base, ctl, image, template, protect, 
       return
     }
     if (!present) {
-      progress('image')
+      progress(whole && op === 'receive' ? 'disk' : 'image')
       const source = join(dir, 'browser.yaml')
       const verifiedImage = await image()
       const { deploymentId } = JSON.parse(await readFile(file, 'utf8'))
       // Only allowlisted, non-secret reproducibility metadata leaves the VM
-      // configuration. Do not serialize the grant or copy a guest home.
+      // configuration. Do not serialize the grant or copy the proxy assignment.
       const manifest = {
-        format: 'duodian-account-browser-v1', deploymentId, imageSha256: verifiedImage.sha256,
+        format: whole ? 'duodian-account-browser-v2' : 'duodian-account-browser-v1',
+        deploymentId, imageSha256: received?.imageSha256 ?? verifiedImage.sha256, guestUser: guest,
         hardware: preset, desktop: { width: 1360, height: 850, depth: 24 }, browser: 'epiphany-browser',
       }
       await writeFile(join(dir, 'environment.json'), JSON.stringify(manifest, null, 2), { mode: 0o600 })
-      await writeFile(source, JSON.stringify(browserTemplate(template, verifiedImage)), { mode: 0o600 })
+      const boot = op === 'receive' && whole
+        ? { name: guest, uid: received.guest.uid, rename: received.guest.name }
+        : { name: guest }
+      await writeFile(source, JSON.stringify(browserTemplate(template, verifiedImage, boot)), { mode: 0o600 })
       check()
       await ctl('create', '--tty=false', '--name=ubuntu', source)
     }
     progress('boot')
-    if (!matchesPreset(await stop())) fail('check')
+    if (!matchesPreset(await stop(), guest)) fail('check')
     check()
     try {
       await ctl('start', '--tty=false', '--timeout=5m', 'ubuntu')
       progress('protect')
-      await protect()
+      await protect(guest)
       progress('proxy')
       await proxy(grant)
       grant.proxyYaml = ''
@@ -206,29 +240,27 @@ export async function accountBrowser(op, { base, ctl, image, template, protect, 
         await sleep(1200)
       }
       progress('install')
-      // Only collect packages on the first install, never after a user has
-      // had access to a browser or a shell in this guest.
-      const capture = source && !received && !await metadata(join(dir, '.prepared'))
-      let job = await desktop(received ? 'restore' : capture ? 'capture' : 'install', received?.layer)
-      const timeout = Date.now() + 45 * 60000
-      while (job.status === 'installing') {
-        check()
-        if (Date.now() >= timeout) fail('install')
-        await sleep(2200)
-        check()
-        job = await desktop('status')
+      const prepared = await metadata(join(dir, '.prepared'))
+      // A delivered whole disk already carries the desktop stack, so it needs no
+      // package restore. The 开户机 still installs it onto the base image once.
+      let job = whole && received ? null : await desktop(received ? 'restore' : 'install', received?.layer)
+      if (job?.status === 'installing') {
+        const timeout = Date.now() + 45 * 60000
+        while (job.status === 'installing') {
+          check()
+          if (Date.now() >= timeout) fail('install')
+          await sleep(2200)
+          check()
+          job = await desktop('status')
+        }
       }
-      if (job.status !== 'installed') fail('install')
-      if (capture && !await metadata(join(dir, 'desktop.pkg'))) {
-        progress('capture')
-        await desktop('export-layer', join(dir, 'desktop.pkg'))
-      }
+      if (job && job.status !== 'installed') fail('install')
       progress(received ? 'desktop' : 'browser')
       if (!await verified()) fail('ip')
       await desktop(received ? 'received' : 'browser')
       check()
       if (!await verified()) fail('ip')
-      if (capture) await writeFile(join(dir, '.prepared'), '', { mode: 0o600, flag: 'wx' })
+      if (!prepared) await writeFile(join(dir, '.prepared'), '', { mode: 0o600, flag: 'wx' })
       if (received?.ack) {
         // The host confirms after the first RFB frame, not merely sshd startup.
         const displayed = new Promise(resolve => {

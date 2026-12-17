@@ -409,7 +409,8 @@ impl Client<'_> {
             .ok_or("该账号未分配网络代理，请联系管理员。")?;
         let expected_ip = proxy.host.and_then(|ip| ip.trim().parse().ok()).ok_or("该账号未分配有效的代理 IP。")?;
         let proxy_yaml = proxy.config.filter(|s| s.len() <= MAX_YAML).ok_or(Error::Response.message())?;
-        Ok(BrowserGrant { owner: format!("{:x}", Sha256::digest(identity.as_bytes())), expected_ip, proxy_yaml })
+        Ok(BrowserGrant { owner: format!("{:x}", Sha256::digest(identity.as_bytes())), expected_ip, proxy_yaml,
+            guest_user: crate::account_profile::guest_user(&identity, reply.user.username.as_deref()) })
     }
 
     fn configuration(&self, store: &impl Store) -> Result<Option<Network>, Error> {
@@ -467,6 +468,11 @@ impl Client<'_> {
                 .ok_or("当前账号未分配有效的代理 IP，请联系管理员。")?;
             request["expectedIp"] = serde_json::json!(ip);
             request["proxyYaml"] = net.proxy_yaml.into();
+            // The delivered disk boots as this Linux account. The same derivation
+            // runs on the operator's machine from the same login reply, so a
+            // recipient whose name cannot be reused is renamed on first boot.
+            request["guestUser"] =
+                crate::account_profile::guest_user(&net.email, session.user.username.as_deref()).into();
         }
         Ok(request)
     }
@@ -492,6 +498,9 @@ pub(crate) struct BrowserGrant {
     owner: String,
     pub expected_ip: std::net::IpAddr,
     proxy_yaml: String,
+    // The Linux account the delivered disk boots as, taken from the recipient's
+    // own login reply so the imported VM usually needs no first-boot rename.
+    guest_user: String,
 }
 
 pub(crate) fn browser_grant(email: &str, password: &str) -> Result<BrowserGrant, &'static str> {

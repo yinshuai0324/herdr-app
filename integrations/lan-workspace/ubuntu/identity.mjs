@@ -72,6 +72,15 @@ touch "$donefile"
 )`
 }
 
+// Reusable first-boot account rename for a delivered guest disk whose Linux
+// account was packed under another name. Same marker and donefile as the
+// workbench rename, so an interrupted migration is never applied twice.
+export function renameBoot(oldName, name, uid) {
+  const from = loginName(oldName), to = loginName(name)
+  if (!Number.isInteger(uid) || uid < 1 || uid > 65534) throw new Error('Ubuntu 登录账号的 UID 无效，请联系管理员。')
+  return bootScript(from, to, String(uid))
+}
+
 export function guestIdentity({ ctl, instance, config, state, saveState }) {
   const directory = dirname(config)
   const backup = join(directory, '.duodian-short-login-backup')

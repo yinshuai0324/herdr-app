@@ -7,10 +7,11 @@ import test from 'node:test'
 import { accountBrowser, browserHome, browserTemplate, checkGrant, ownership, matchesPreset } from './account-browser.mjs'
 import { template } from './vm.mjs'
 
-const grant = { owner: 'a'.repeat(64), expectedIp: '192.0.2.1', proxyYaml: 'fixture' }
+const guest = 'zhang-san'
+const grant = { owner: 'a'.repeat(64), expectedIp: '192.0.2.1', proxyYaml: 'fixture', guestUser: guest }
 const image = { disk: '/fixture.img', sha256: 'b'.repeat(64) }
 const info = { vmType: 'vz', arch: 'aarch64', cpus: 2, memory: 2 * 1024 ** 3, disk: 20 * 1024 ** 3,
-  config: browserTemplate(template, image) }
+  config: browserTemplate(template, image, { name: guest, uid: 501 }) }
 const valid = { connected: true, ip: grant.expectedIp }
 
 async function fixture(t) {
@@ -39,18 +40,29 @@ async function fixture(t) {
 }
 
 test('fixed separate guest has no host mounts, forwarded agent, automatic ports or pinned dev SSH port', () => {
-  const vm = browserTemplate(template, image)
+  const vm = browserTemplate(template, image, { name: guest, uid: 501 })
   assert.deepEqual(vm.mounts, [])
   assert.deepEqual(vm.ssh, { localPort: 0, loadDotSSHPubKeys: false, forwardAgent: false })
   assert.deepEqual(vm.portForwards, [{ guestIP: '0.0.0.0', guestIPMustBeZero: false, proto: 'any', ignore: true }])
   assert.deepEqual([vm.cpus, vm.memory, vm.disk], [2, '2GiB', '20GiB'])
   assert.equal(vm.propagateProxyEnv, false)
-  assert.ok(matchesPreset(info))
+  // The delivered disk boots as the recipient's own account, with Lima's guest uid.
+  assert.deepEqual([vm.user.name, vm.user.uid], [guest, 501])
+  assert.ok(!vm.provision.some(step => step.script.includes('duodian-short-login')))
+  const renamed = browserTemplate(template, image, { name: 'li-si', uid: 501, rename: guest })
+  assert.equal(renamed.user.name, 'li-si')
+  assert.match(renamed.provision[0].script, /old='zhang-san'/)
+  assert.ok(matchesPreset(info, guest))
+  assert.ok(!matchesPreset({ ...info, config: { ...info.config, user: { name: 'someone-else' } } }, guest))
   assert.ok(!matchesPreset({ ...info, cpus: 4 }))
   assert.ok(!matchesPreset({ ...info, config: { ...vm, mounts: [{ location: '~' }] } }))
   for (const override of [{ owner: '../guest' }, { proxyYaml: ' ' }, { expectedIp: 'invalid' }]) {
     assert.throws(() => checkGrant({ ...grant, ...override }))
   }
+  // A name the backend cannot guarantee stays inside the generic guest account.
+  assert.equal(checkGrant({ ...grant, guestUser: ' 尹帅 ' }).guestUser, 'developer')
+  assert.equal(checkGrant({ ...grant, guestUser: undefined }).guestUser, 'developer')
+  assert.equal(checkGrant({ ...grant, guestUser: guest }).guestUser, guest)
 })
 
 test('verified session powers down at viewer EOF and persists only until explicit deletion', async t => {
@@ -60,6 +72,8 @@ test('verified session powers down at viewer EOF and persists only until explici
   assert.deepEqual(calls, ['create','list','start','firewall','proxy','install','browser','list','offline','stop'])
   assert.equal(await readFile(join(dir, '.duodian-browser'), 'utf8'), grant.owner)
   const manifest = JSON.parse(await readFile(join(dir, 'environment.json'), 'utf8'))
+  assert.equal(manifest.format, 'duodian-account-browser-v2')
+  assert.equal(manifest.guestUser, guest)
   assert.equal(manifest.hardware.arch, 'aarch64')
   assert.equal(manifest.browser, 'epiphany-browser')
   assert.ok(!JSON.stringify(manifest).includes(grant.owner))

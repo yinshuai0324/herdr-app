@@ -670,10 +670,11 @@ def session(browser=False):
         raise RuntimeError("虚拟显示器启动超时。")
     if browser:
         # Never start the workbench desktop or unlock a persistent keyring here.
-        # This display, DBus session and private browser live in the disposable guest.
+        # The browser keeps its profile in this guest home: the whole disk is what
+        # the recipient imports, so the sessions opened here travel with it.
         client = sp.Popen(["dbus-run-session", "--", "/bin/sh", "-ec", """
             xfwm4 --compositor=off &
-            exec /usr/bin/epiphany --private-instance about:blank
+            exec /usr/bin/epiphany about:blank
         """])
         while client.poll() is None and server.poll() is None:
             time.sleep(.5)

@@ -464,8 +464,10 @@ async function main() {
         if (!await matchesDigest(image.disk, image.sha256)) throw Error('invalid image')
         return image
       },
-      protect: async () => {
-        if ((await guestControl(['id', '-un'])).trim() !== 'provisioner') throw Error('invalid guest')
+      protect: async user => {
+        // The delivered disk carries the recipient's own account name, so check
+        // against the guest this instance was created with rather than a fixed one.
+        if ((await guestControl(['id', '-un'])).trim() !== loginName(user)) throw Error('invalid guest')
         await ensureFirewall()
       },
       quiesce: () => guestNetwork('quiesce', [], undefined, AbortSignal.timeout(12000)),

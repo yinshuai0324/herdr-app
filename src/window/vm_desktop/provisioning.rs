@@ -81,15 +81,15 @@ enum Event {
 fn progress(stage: &str) -> &'static str {
     match stage {
         "image" => "正在校验镜像并创建独立虚拟机…",
+        "disk" => "正在准备虚拟磁盘…",
         "boot" => "正在启动独立虚拟机…",
-        "capture" => "正在保存桌面安装包…",
         "status" => "正在查询交付状态…",
         "stopping" => "正在确认虚拟机已关机…",
-        "packing" => "正在校验并加密环境包…",
-        "upload" => "正在上传加密环境包…",
+        "packing" => "正在打包、校验并加密整块虚拟磁盘…",
+        "upload" => "正在上传加密虚拟机…",
         "complete" => "正在确认上传结果…",
         "claim" => "正在领取分配给你的虚拟机…",
-        "download" => "正在下载加密环境包…",
+        "download" => "正在下载加密虚拟机…",
         "verify" => "正在验证文件完整性并解密…",
         "protect" => "正在配置网络保护…",
         "proxy" => "正在连接账号分配的网络代理…",
@@ -107,14 +107,14 @@ fn failure(stage: &str) -> &'static str {
         "other" => "这台开户机属于其他账号。请先删除，再为新账号创建。",
         "image" => "基础镜像校验或创建失败，请检查可用空间与镜像缓存。",
         "boot" => "虚拟机启动失败，请重试。",
-        "capture" => "无法保存桌面组件，请重新创建开户机。",
         "incomplete" => "请先完成开户机首次启动，再交付。",
         "recipient" => "邮箱与创建这台虚拟机时的账号不一致。",
         "unavailable" => "后台暂未开放虚拟机交付服务。",
         "denied" => "登录已失效或没有交付权限，请重新登录。",
         "conflict" => "交付已过期、撤销或已由其他设备接收。",
         "status" => "暂时无法查询交付状态，请稍后重试。",
-        "packing" => "镜像或桌面组件不匹配，无法交付。",
+        "disk" => "虚拟磁盘写入失败，未启动虚拟机。请检查可用空间后重试。",
+        "packing" => "虚拟磁盘无法打包，可能已超过交付体积上限或环境不匹配。",
         "upload" | "complete" => "上传未确认，请先刷新状态。开户机已保留。",
         "empty" => "当前账号没有待接收的虚拟机。",
         "claim" => "无法领取环境，请检查账号和客户端版本。",
@@ -542,7 +542,7 @@ impl Render for Form {
         }
         if self.sending {
             return root.child(form.child(title("交付虚拟机"))
-                .child("请确认接收账号邮箱。交付包包含系统镜像和桌面组件，不含用户文件、密钥和登录状态。")
+                .child("请确认接收账号邮箱。交付的是整块虚拟磁盘：开户机里的浏览器登录状态、终端记录和文件都会一并带走，请先删掉不想交给对方的内容。")
                 .child(field(&self.email,cx))
                 .child(actions.child(button("取消",false).on_click(cx.listener(|this,_,_,cx|{this.sending=false;cx.notify();})))
                   .child(button("加密并上传",true).on_click(cx.listener(|this,_,w,cx|this.go(Operation::Send,w,cx))))));
